@@ -296,7 +296,69 @@ static void check_injected_exit(const char *mode) {
     CHECK(g_pad2.buttons == a);
 }
 
+static void check_menu_circle_overlap(int physical_first) {
+    const uint32_t circle = PS5_BTN_CIRCLE, held = physical_first ? circle : 0;
+    const u64 a = 1ULL << SW_A;
+    step(0, 0);
+    orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode();
+    if (physical_first) step(circle, 0);
+    else inject("CIRCLE 200", 0);
+    CHECK(g_pad.buttons == a);
+    step(held, PS5_BTN_L3 | PS5_BTN_R3);  /* P2 opens the deck while P1 holds Circle. */
+    for (int i = 0; i < 10; ++i) step(held, circle);
+    CHECK(orbitals_hud_menu_open() && !g_pad.buttons && g_pad2.buttons == a);
+
+    if (physical_first) inject("CIRCLE 200", held);
+    else step(circle, 0);
+    CHECK(!orbitals_hud_menu_open() && !g_pad.buttons);
+    step(circle, 0);
+    CHECK(g_pad.buttons == a);  /* The source held before the menu is still allowed. */
+    if (physical_first) step(0, 0);
+    else { tick += 200000000; step(circle, 0); }
+    CHECK(!g_pad.buttons);  /* Only the source that closed the menu is still held. */
+}
+
+static void check_menu_circle_deadline(int elapsed_ms) {
+    step(0, 0);
+    orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode();
+    inject("CIRCLE 300", 0);
+    u64 start = tick;
+    step(0, PS5_BTN_L3 | PS5_BTN_R3);
+    CHECK(orbitals_hud_menu_open());
+
+    /* inject() advances the final 10 ms. No release is sampled between commands. */
+    tick = start + (elapsed_ms - 10) * 1000000ULL;
+    inject("CIRCLE 300", 0);
+    CHECK(orbitals_hud_menu_open() == (elapsed_ms < 300) && !g_pad.buttons);
+    step(0, 0);
+    CHECK(!g_pad.buttons);
+}
+
+static void check_menu_circle_debounce(void) {
+    step(PS5_BTN_CIRCLE, 0);
+    orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode();
+    step(PS5_BTN_CIRCLE, PS5_BTN_L3 | PS5_BTN_R3);
+    step(PS5_BTN_CIRCLE | PS5_BTN_DOWN, 0);
+    inject("CIRCLE 100", PS5_BTN_CIRCLE);  /* Inside the navigation debounce window. */
+    for (int i = 0; i < 12; ++i) step(PS5_BTN_CIRCLE, 0);
+    CHECK(orbitals_hud_menu_open() && !g_pad.buttons);
+    inject("CIRCLE 100", PS5_BTN_CIRCLE);  /* A fresh press after the window. */
+    CHECK(!orbitals_hud_menu_open() && !g_pad.buttons);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "circle-overlap")) {
+        check_menu_circle_overlap(atoi(argv[2]));
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "circle-deadline")) {
+        check_menu_circle_deadline(atoi(argv[2]));
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "circle-debounce")) {
+        check_menu_circle_debounce();
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "injected-exit")) {
         check_injected_exit(argv[2]);
         return 0;
@@ -396,3 +458,18 @@ def test_menu_exit_press_stays_out_of_gameplay(poll_gyro, tmp_path, close_with_c
 @pytest.mark.parametrize("mode", ["physical", "replacement", "expiry"])
 def test_injected_and_physical_menu_presses_are_independent(poll_gyro, tmp_path, mode):
     subprocess.run([poll_gyro, "injected-exit", mode], cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("physical_first", [False, True], ids=["injected-held", "physical-held"])
+def test_menu_circle_from_second_source(poll_gyro, tmp_path, physical_first):
+    subprocess.run([poll_gyro, "circle-overlap", str(int(physical_first))],
+                   cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("elapsed_ms", [299, 300, 301], ids=["extended", "at-expiry", "after-expiry"])
+def test_menu_circle_at_command_deadline(poll_gyro, tmp_path, elapsed_ms):
+    subprocess.run([poll_gyro, "circle-deadline", str(elapsed_ms)], cwd=tmp_path, check=True, timeout=5)
+
+
+def test_overlapping_circle_obeys_menu_debounce(poll_gyro, tmp_path):
+    subprocess.run([poll_gyro, "circle-debounce"], cwd=tmp_path, check=True, timeout=5)

@@ -97,7 +97,6 @@ static uint64_t g_last_arena_ns = 0;
 /* Pad edge detection */
 static int g_combo_held = 0;
 static uint64_t g_last_combo_ns = 0;
-static uint32_t g_prev_p1_btns = 0;
 static uint64_t g_last_nav_ns = 0;
 
 /* ---- Orbitals.ini read/write ---- */
@@ -341,7 +340,8 @@ int orbitals_hud_took_stick_chord(int slot) {
     return (chord_players & (1 << slot)) != 0;
 }
 
-int orbitals_hud_update_pad(uint32_t p1_btns, int p1_conn, uint32_t p2_btns, int p2_conn, uint64_t now_ns) {
+int orbitals_hud_update_pad(uint32_t p1_btns, uint32_t p1_pressed, int p1_conn,
+                           uint32_t p2_btns, int p2_conn, uint64_t now_ns) {
     atomic_store(&g_p1_conn, p1_conn ? 1 : 0);
     atomic_store(&g_p2_conn, p2_conn ? 1 : 0);
 
@@ -359,28 +359,26 @@ int orbitals_hud_update_pad(uint32_t p1_btns, int p1_conn, uint32_t p2_btns, int
     g_combo_held = combo;
 
     int mode = atomic_load(&g_mode);
-    uint32_t rising = p1_btns & ~g_prev_p1_btns;
-    g_prev_p1_btns = p1_btns;
 
     if (mode != ORB_HUD_MENU) return was_menu;
 
-    if (rising && (now_ns - g_last_nav_ns > 90000000ULL)) {
+    if (p1_pressed && (now_ns - g_last_nav_ns > 90000000ULL)) {
         g_last_nav_ns = now_ns;
         int sel = atomic_load(&g_sel);
-        if (rising & HUD_BTN_UP) {
+        if (p1_pressed & HUD_BTN_UP) {
             sel = (sel + MENU_ITEMS - 1) % MENU_ITEMS;
             atomic_store(&g_sel, sel);
             atomic_store(&g_dirty, 1);
-        } else if (rising & HUD_BTN_DOWN) {
+        } else if (p1_pressed & HUD_BTN_DOWN) {
             sel = (sel + 1) % MENU_ITEMS;
             atomic_store(&g_sel, sel);
             atomic_store(&g_dirty, 1);
-        } else if (rising & HUD_BTN_CIRCLE) {
+        } else if (p1_pressed & HUD_BTN_CIRCLE) {
             save_orbitals_ini(now_ns);
             atomic_store(&g_mode, ORB_HUD_COMPACT);
             atomic_store(&g_dirty, 1);
-        } else if (rising & (HUD_BTN_LEFT | HUD_BTN_RIGHT | HUD_BTN_CROSS)) {
-            int dir = (rising & HUD_BTN_LEFT) ? -1 : 1;
+        } else if (p1_pressed & (HUD_BTN_LEFT | HUD_BTN_RIGHT | HUD_BTN_CROSS)) {
+            int dir = (p1_pressed & HUD_BTN_LEFT) ? -1 : 1;
             int changed_opt = 0;
             switch (sel) {
                 case 0: { /* Native Vulkan 2x Optical-Flow FrameGen (LIVE) */
@@ -432,10 +430,10 @@ int orbitals_hud_update_pad(uint32_t p1_btns, int p1_conn, uint32_t p2_btns, int
                     break;
                 }
                 case 6: /* Save to Orbitals.ini */
-                    if (rising & HUD_BTN_CROSS) save_orbitals_ini(now_ns);
+                    if (p1_pressed & HUD_BTN_CROSS) save_orbitals_ini(now_ns);
                     break;
                 case 7: /* Close Deck */
-                    if (rising & HUD_BTN_CROSS) {
+                    if (p1_pressed & HUD_BTN_CROSS) {
                         save_orbitals_ini(now_ns);
                         atomic_store(&g_mode, ORB_HUD_OFF);
                     }

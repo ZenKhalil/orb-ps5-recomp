@@ -39,7 +39,7 @@ void ini_set(const char *k, const char *v) {}
 void logf_(int level, const char *fmt, ...) {}
 void orbitals_ps5_klog(const char *msg) {}
 void hid_rumble_update(int player, u32 id, int enabled) {}
-int orbitals_hud_update_pad(u32 a, int b, u32 c, int d, u64 time) { return 0; }
+int orbitals_hud_update_pad(u32 a, u32 pressed, int b, u32 c, int d, u64 time) { return 0; }
 int32_t sceUserServiceInitialize(const void *p) { return 0; }
 int32_t sceUserServiceGetInitialUser(int32_t *uid) { *uid = 1; return 0; }
 int32_t sceUserServiceGetLoginUserIdList(OrbPs5UserIdList *list) {

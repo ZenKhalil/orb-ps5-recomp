@@ -434,7 +434,8 @@ void video_poll(void) {
     PadState staged[2];
     int staged_conn[2] = { 0, 0 };
     uint32_t raw_btns[2] = { 0, 0 };
-    uint32_t pressed[2] = { 0, 0 };
+    uint32_t physical_pressed[2] = { 0, 0 };
+    uint32_t injected_pressed[2] = { 0, 0 };
     uint32_t injected_buttons[2] = { 0, 0 };
     PadMotion samples[2];
     bool have_sample[2] = {false, false};
@@ -481,13 +482,14 @@ void video_poll(void) {
                 g_slots[s].menu_buttons = 0;
                 previous_buttons = 0;
             }
-            pressed[s] = raw_btns[s] & ~previous_buttons;
+            physical_pressed[s] = raw_btns[s] & ~previous_buttons;
         }
         /* Apply Golden Rule live test input injection & keepalive on Player 1 / Player 2 */
         if (now < g_inj[s].keepalive_ns) {
             connected = 1;
             if (now < g_inj[s].end_ns) {
                 injected_buttons[s] = g_inj[s].ps5_btns;
+                injected_pressed[s] = injected_buttons[s] & ~g_inj[s].previous_buttons;
                 raw_btns[s] |= injected_buttons[s];
                 if (g_inj[s].lx || g_inj[s].ly) { ps.lx = g_inj[s].lx; ps.ly = g_inj[s].ly; }
                 if (g_inj[s].rx || g_inj[s].ry) { ps.rx = g_inj[s].rx; ps.ry = g_inj[s].ry; }
@@ -510,7 +512,9 @@ void video_poll(void) {
     }
 
     /* L3+R3 toggles Orbitals HUD / Control Deck; swallow 1P input while Control Deck menu is open */
-    int consume_p1 = orbitals_hud_update_pad(raw_btns[0], staged_conn[0], raw_btns[1], staged_conn[1], now);
+    uint32_t p1_pressed = physical_pressed[0] | injected_pressed[0];
+    int consume_p1 = orbitals_hud_update_pad(raw_btns[0], p1_pressed, staged_conn[0],
+                                             raw_btns[1], staged_conn[1], now);
     if (consume_p1) {
         memset(&staged[0], 0, sizeof staged[0]);
     }
@@ -521,7 +525,7 @@ void video_poll(void) {
         const OrbPs5PadData *d = &g_slots[s].state;
         /* A press used by the deck stays out of gameplay until release. */
         g_slots[s].menu_buttons &= d->buttons;
-        if (!allowed) g_slots[s].menu_buttons |= pressed[s];
+        if (!allowed) g_slots[s].menu_buttons |= physical_pressed[s];
         if (g_slots[s].menu_buttons) {
             staged[s].buttons &= ~map_ps5_to_switch_buttons(g_slots[s].menu_buttons, 0, 0);
         }
@@ -530,7 +534,7 @@ void video_poll(void) {
         OrbInjState *inj = &g_inj[s];
         uint32_t injected = injected_buttons[s];
         inj->menu_buttons &= injected;
-        if (!allowed) inj->menu_buttons |= injected & ~inj->previous_buttons;
+        if (!allowed) inj->menu_buttons |= injected_pressed[s];
         inj->previous_buttons = injected;
         if (allowed && injected)
             staged[s].buttons |= map_ps5_to_switch_buttons(injected & ~inj->menu_buttons, 0, 0);

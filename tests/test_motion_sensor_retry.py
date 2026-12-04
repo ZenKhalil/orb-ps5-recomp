@@ -31,7 +31,7 @@ volatile int g_quit;
 static int calls[4], samples[2], second_user = 2, physical = 1, read_result;
 void orbitals_ps5_klog(const char *msg) {}
 void hid_rumble_update(int p, u32 id, int enabled) {}
-int orbitals_hud_update_pad(uint32_t a, int b, uint32_t c, int d, uint64_t t) { return 0; }
+int orbitals_hud_update_pad(uint32_t a, uint32_t pressed, int b, uint32_t c, int d, uint64_t t) { return 0; }
 int orbitals_gyro_wanted(void) { return 1; }
 void orbitals_gyro_pad(int s, u32 id, u16 vid, u16 pid, u32 buttons, u16 zl,
                        const PadMotion *m, int n, int has_gyro, int allowed) { samples[s] += n; }
