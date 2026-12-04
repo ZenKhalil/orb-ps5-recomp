@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ftplib
 import posixpath
+import re
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -251,6 +252,14 @@ def assert_safe_remote(remote_path: str) -> str:
         raise ValueError(f"Dot traversal segments are not allowed in remote path: {remote_path!r}")
 
     norm = posixpath.normpath(remote_path)
+    # A staged package sits beside the final file under homebrew.
+    title, marker, suffix = norm.partition(".ffpkg.")
+    if (
+        marker
+        and f"{title}.ffpkg" in ALLOWED_REMOTE_PREFIXES
+        and re.fullmatch(r"[0-9a-f]{32}\.part", suffix)
+    ):
+        return norm
     if not any(norm == prefix or norm.startswith(prefix + "/") for prefix in ALLOWED_REMOTE_PREFIXES):
         raise ValueError(
             f"Remote path {norm!r} is outside allowed prefixes {ALLOWED_REMOTE_PREFIXES}"
@@ -410,11 +419,14 @@ class DkbFullFtpDeployer:
 
     def upload_staged(self, source: Path, remote: str) -> str:
         remote = _assert_writable_remote(remote)
+        expected = source.stat().st_size
+        if expected == 0:
+            raise ValueError(f"Empty deployment artifact: {source}")
         temporary = f"{remote}.{uuid.uuid4().hex}.part"
         try:
             self.upload_file(source, temporary)
             received = self.size_if_exists(temporary)
-            if received is not None and received != source.stat().st_size:
+            if source.stat().st_size != expected or (received is not None and received != expected):
                 raise OSError(f"FTP transfer size mismatch: {remote}")
             self._require_ftp().rename(temporary, remote)
         except BaseException:
@@ -677,6 +689,10 @@ def deploy_ffpkg(
     if not src.is_file():
         raise FileNotFoundError(f"Missing .ffpkg image: {src}")
 
+    size_bytes = src.stat().st_size
+    if size_bytes == 0:
+        raise ValueError(f"Empty .ffpkg image: {src}")
+
     remote_ffpkg = _assert_writable_remote(f"{storage_root}/homebrew/{TITLE_ID}.ffpkg")
     if dry_run:
         return DeployResult(uploaded=[remote_ffpkg], skipped=[], dirs=[], dry_run=True)
@@ -694,12 +710,11 @@ def deploy_ffpkg(
                 client._ftp.mkd(f"{storage_root}/homebrew")
             except Exception:
                 pass
-        size_bytes = src.stat().st_size
         if not force and client.size_if_exists(remote_ffpkg) == size_bytes:
             emit(f"[ftp] Skipping unchanged {src.name} ({size_bytes / (1024 * 1024):.1f} MiB)")
             return DeployResult(uploaded=[], skipped=[remote_ffpkg], dirs=[], dry_run=False)
         emit(f"[ftp] Uploading {src.name} ({size_bytes / (1024 * 1024):.1f} MiB) -> {remote_ffpkg} ...")
-        client.upload_file(src, remote_ffpkg)
+        client.upload_staged(src, remote_ffpkg)
         return DeployResult(
             uploaded=[remote_ffpkg],
             skipped=[],

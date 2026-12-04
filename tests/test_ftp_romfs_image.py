@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from builder import TITLE_ID
-from builder.ftp_deploy import SUPPORTED_STORAGE_ROOTS, deploy_full_title
+from builder.ftp_deploy import SUPPORTED_STORAGE_ROOTS, assert_safe_remote, deploy_ffpkg, deploy_full_title
 
 
 @pytest.fixture
@@ -50,6 +50,99 @@ class Server:
     def deploy(self, layout, **kwargs):
         title, game = layout
         return deploy_full_title("localhost", title_dir=title, game_dir=game, ftp_factory=lambda: self.ftp, **kwargs)
+
+
+@pytest.mark.parametrize("failure", ["disk-full", "short-transfer", "rename-denied"])
+def test_failed_ffpkg_redeploy_keeps_installed_package_and_can_retry(tmp_path, failure):
+    package = tmp_path / "new.ffpkg"
+    package.write_bytes(b"rebuilt package")
+    remote = f"/mnt/ext1/homebrew/{TITLE_ID}.ffpkg"
+    server = Server()
+    installed = {remote: b"installed package", remote + "." + "a" * 32 + ".part": b"other upload"}
+    server.files.update(installed)
+    rename = server.ftp.rename.side_effect
+
+    def incomplete(command, source, blocksize):
+        server.files[command[5:]] = source.read(2)
+        if failure == "disk-full":
+            raise ftplib.error_temp("452 Insufficient storage")
+        return "226 Transfer complete"
+
+    if failure == "rename-denied":
+        server.ftp.rename.side_effect = ftplib.error_perm("550 Cannot replace destination")
+    else:
+        server.ftp.storbinary.side_effect = incomplete
+    with pytest.raises((ftplib.Error, OSError)):
+        deploy_ffpkg("localhost", ffpkg_path=package, ftp_factory=lambda: server.ftp)
+    assert server.files == installed
+
+    server.ftp.rename.side_effect = rename
+    server.ftp.storbinary.side_effect = server.store
+    result = deploy_ffpkg("localhost", ffpkg_path=package, ftp_factory=lambda: server.ftp)
+    assert result.uploaded == [remote]
+    assert server.files == {**installed, remote: package.read_bytes()}
+    first, retry = [call.args[0] for call in server.ftp.storbinary.call_args_list]
+    assert first != retry
+    assert all(call.args[0] != remote for call in server.ftp.delete.call_args_list)
+
+
+@pytest.mark.parametrize("mount", SUPPORTED_STORAGE_ROOTS)
+def test_ffpkg_skips_equal_size_only_if_requested_and_supports_servers_without_size(tmp_path, mount):
+    package = tmp_path / "new.ffpkg"
+    package.write_bytes(b"new")
+    remote = f"{mount}/homebrew/{TITLE_ID}.ffpkg"
+    server = Server()
+    server.files[remote] = b"old"
+    options = dict(ffpkg_path=package, storage_root=mount, ftp_factory=lambda: server.ftp)
+    assert deploy_ffpkg("localhost", force=False, **options).skipped == [remote]
+    server.ftp.storbinary.assert_not_called()
+    server.ftp.delete.assert_not_called()
+    assert server.files == {remote: b"old"}
+
+    server.ftp.size.side_effect = ftplib.error_perm("502 SIZE unsupported")
+    assert deploy_ffpkg("localhost", **options).uploaded == [remote]
+    assert server.files == {remote: b"new"}
+    published_from, published_to = server.ftp.rename.call_args.args
+    assert published_from.startswith(remote + ".") and published_from.endswith(".part")
+    assert published_to == remote
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_empty_ffpkg_is_rejected_before_connection(tmp_path, dry_run):
+    package = tmp_path / "empty.ffpkg"
+    package.touch()
+    server = Server()
+    with pytest.raises(ValueError, match="Empty .ffpkg"):
+        deploy_ffpkg("localhost", ffpkg_path=package, dry_run=dry_run, ftp_factory=lambda: server.ftp)
+    server.ftp.connect.assert_not_called()
+
+
+def test_package_staging_paths_do_not_grant_access_to_other_homebrew_files():
+    suffix = "a" * 32 + ".part"
+    package = f"/data/homebrew/{TITLE_ID}.ffpkg"
+    assert assert_safe_remote(f"{package}.{suffix}") == f"{package}.{suffix}"
+    for path in (f"{package}.notes.part", f"{package}.{suffix}/file", f"/data/homebrew/other.ffpkg.{suffix}"):
+        with pytest.raises(ValueError):
+            assert_safe_remote(path)
+
+
+def test_ffpkg_truncated_locally_during_transfer_keeps_installed_package(tmp_path):
+    package = tmp_path / "new.ffpkg"
+    package.write_bytes(b"rebuilt package")
+    remote = f"/mnt/ext1/homebrew/{TITLE_ID}.ffpkg"
+    server = Server()
+    server.files[remote] = b"installed"
+    server.ftp.size.side_effect = ftplib.error_perm("502 SIZE unsupported")
+
+    def truncate_source(command, source, blocksize):
+        package.write_bytes(b"")
+        return server.store(command, source, blocksize)
+
+    server.ftp.storbinary.side_effect = truncate_source
+    with pytest.raises(OSError, match="size mismatch"):
+        deploy_ffpkg("localhost", ffpkg_path=package, ftp_factory=lambda: server.ftp)
+    assert server.files == {remote: b"installed"}
+    server.ftp.rename.assert_not_called()
 
 
 @pytest.mark.parametrize("mount", SUPPORTED_STORAGE_ROOTS)

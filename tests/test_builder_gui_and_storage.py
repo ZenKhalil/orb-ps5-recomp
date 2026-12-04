@@ -251,6 +251,7 @@ def test_build_and_dry_deploy_ffpkg_shadowmountplus(tmp_path: Path) -> None:
 
     # Also test real upload codepath with a mock FTP client (catches upload_file signature mismatches)
     stored: list[str] = []
+    renamed: list[tuple[str, str]] = []
 
     class _MockUploadFtp(_FakeFtp):
         def mkd(self, path: str) -> None:
@@ -261,6 +262,9 @@ def test_build_and_dry_deploy_ffpkg_shadowmountplus(tmp_path: Path) -> None:
 
         def storbinary(self, cmd: str, fp: object, blocksize: int = 8192) -> None:
             stored.append(cmd)
+
+        def rename(self, source: str, destination: str) -> None:
+            renamed.append((source, destination))
 
         def sendcmd(self, cmd: str) -> str:
             return "200 OK"
@@ -274,7 +278,10 @@ def test_build_and_dry_deploy_ffpkg_shadowmountplus(tmp_path: Path) -> None:
         ftp_factory=lambda: _MockUploadFtp({"/mnt/ext1", "/mnt/ext1/homebrew"}),
     )
     assert dep_live.uploaded == ["/mnt/ext1/homebrew/PPSA99201.ffpkg"]
-    assert stored == ["STOR /mnt/ext1/homebrew/PPSA99201.ffpkg"]
+    assert len(renamed) == 1
+    temporary, published = renamed[0]
+    assert stored == [f"STOR {temporary}"]
+    assert temporary.endswith(".part") and published == dep_live.uploaded[0]
 
     tree = format_ps5_structure_tree("/mnt/ext1", "es", ffpkg=True)
     assert "/mnt/ext1/homebrew/PPSA99201.ffpkg" in tree
