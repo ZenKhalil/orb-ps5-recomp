@@ -7,6 +7,7 @@ orbitals_shaders.pack (fast 1-file FTP upload + O(log N) pread() lookup on PS5).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import struct
 import tempfile
@@ -89,8 +90,6 @@ def pack_cache(cache_dir: Path, out_pack: Path) -> tuple[int, int]:
             for k in keys:
                 spv_path = vk_dir / f"{k}.spv"
                 json_path = vk_dir / f"{k}.json"
-                spv_bytes = spv_path.read_bytes()
-                _check_spirv(spv_path, spv_bytes)
                 json_bytes = json_path.read_bytes()
                 try:
                     reflection = json.loads(json_bytes.decode("utf-8"))
@@ -100,11 +99,19 @@ def pack_cache(cache_dir: Path, out_pack: Path) -> tuple[int, int]:
                 if not isinstance(stage, str) or not stage:
                     raise ValueError(f"{json_path}: missing shader stage")
                 shader_chain = reflection.get("chain", chain_str)
+                metadata = reflection.get("cache")
                 if "cache" in reflection:
-                    metadata = reflection["cache"]
                     shader_chain = metadata.get("chain") if isinstance(metadata, dict) else None
                 if shader_chain != chain_str:
                     raise ValueError(f"{json_path}: expected shader cache chain {chain_str}, got {shader_chain!r}")
+                spv_bytes = spv_path.read_bytes()
+                if isinstance(metadata, dict) and "spv_sha256" in metadata:
+                    if hashlib.sha256(spv_bytes).hexdigest() != metadata["spv_sha256"]:
+                        raise ValueError(f"{spv_path}: module does not match its reflection digest")
+                elif json_path.read_bytes() != json_bytes:
+                    # Older entries have no digest. Detect a republish across the module read.
+                    raise ValueError(f"{json_path}: reflection changed while packing")
+                _check_spirv(spv_path, spv_bytes)
                 spv_off = off
                 fh.write(spv_bytes)
                 off += len(spv_bytes)

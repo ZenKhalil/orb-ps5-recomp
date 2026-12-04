@@ -15,7 +15,7 @@ the unchanged ones alike, and vk/CHAIN is written. Entries of another translator
 chain: nxs_live.py --offline translates them again from their captures. Before, the unchanged entries kept the old chain while the next live
 translator start wrote the new CHAIN: 389 of 1024 entries of a test cache were ignored, translated again live on Windows (stalls) and missing on
 the Steam Deck, which has no translator (draws and dispatches skipped; the GPU then ran garbage indirect work until a ring reset)."""
-import argparse, concurrent.futures as cf, json, os, sys, tempfile
+import argparse, concurrent.futures as cf, hashlib, json, os, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -85,6 +85,8 @@ def work(cache_root, extra_roots, keys, chain, tid, validate, dry_run):
             for x in ('c1', 'made_from'):
                 if x in meta: out[x] = meta[x]
             out['cache'] = dict(cinfo, d2=d2, **({'chain': chain} if current else {}))
+            if 'spv_sha256' in cinfo:
+                out['cache']['spv_sha256'] = hashlib.sha256(fspv).hexdigest()
             if not dry_run: cache.publish(k, fspv, out)
             redone.append((k, out.get('edits'), out.get('spirv_val')))
         except Exception as e:
