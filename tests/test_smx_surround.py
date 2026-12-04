@@ -23,6 +23,7 @@ def smx_runner(tmp_path_factory):
 #include <math.h>
 #include "rt.h"
 #include "orbitals_hud_ps5.h"
+#include "orbitals_smx_downmix.h"
 #include "smx.inc"
 
 static u8 memory[8192];
@@ -56,12 +57,19 @@ int main(int argc, char** argv) {
     return binary
 
 
-@pytest.mark.parametrize("channels", [1, 2, 6, 8])
-def test_stream_channel_impulses_reach_stereo(smx_runner, channels):
+@pytest.mark.parametrize("layout", [
+    "M", "L R", "L R LFE", "L R BL BR", "L R LFE BL BR",
+    "L R C LFE SL SR", "L R C LFE BC SL SR", "L R C LFE BL BR SL SR",
+])
+def test_stream_channel_impulses_reach_stereo(smx_runner, layout):
+    speakers = layout.split()
+    channels = len(speakers)
     run = subprocess.run([smx_runner, str(channels)], check=True, capture_output=True, text=True)
     surround = 2 ** -0.5
-    mapping = [(1, 0), (0, 1), (surround, surround), (0.5, 0.5),
-               (surround, 0), (0, surround), (surround, 0), (0, surround)]
-    pairs = [(1, 1)] if channels == 1 else mapping[:channels]
-    expected = [gain * 0.25 for pair in pairs for gain in pair]
+    gains = {
+        "M": (1, 1), "L": (1, 0), "R": (0, 1), "C": (surround, surround),
+        "LFE": (0.5, 0.5), "BL": (surround, 0), "BR": (0, surround),
+        "BC": (0.5, 0.5), "SL": (surround, 0), "SR": (0, surround),
+    }
+    expected = [gain * 0.25 for speaker in speakers for gain in gains[speaker]]
     assert list(map(float, run.stdout.split())) == pytest.approx(expected, abs=1e-7)
