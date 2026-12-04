@@ -68,6 +68,14 @@ PROTECTED_SAVE_PREFIX = f"{REMOTE_DATA_ROOT}/saves"
 PROTECTED_SAVE_PREFIXES: tuple[str, ...] = tuple(f"{root}/orbitals-ps5/saves" for root in SUPPORTED_STORAGE_ROOTS)
 
 
+# Same-size rebuilds of these artifacts must replace the installed file as a unit.
+STAGED_UPLOAD_PATHS = frozenset(
+    f"{root}/orbitals-ps5/{member}"
+    for root in SUPPORTED_STORAGE_ROOTS
+    for member in ("Orbitals_data/romfs.bin", "Orbitals_nvn/cache/orbitals_shaders.pack")
+)
+
+
 @dataclass(frozen=True)
 class PS5StorageTarget:
     """Detected PS5 storage mount point (Internal SSD, M.2 NVMe, or USB)."""
@@ -206,7 +214,7 @@ def should_skip_by_size(
     """
     if force or remote_size is None:
         return False
-    if local_size <= SIZE_SKIP_MIN_BYTES:
+    if local_size <= SIZE_SKIP_MIN_BYTES or remote_path in STAGED_UPLOAD_PATHS:
         return False
     if _always_upload(remote_path):
         return False
@@ -400,14 +408,14 @@ class DkbFullFtpDeployer:
         self.chmod_777(safe)
         return safe
 
-    def upload_romfs_image(self, source: Path, remote: str) -> str:
+    def upload_staged(self, source: Path, remote: str) -> str:
         remote = _assert_writable_remote(remote)
         temporary = f"{remote}.{uuid.uuid4().hex}.part"
         try:
             self.upload_file(source, temporary)
             received = self.size_if_exists(temporary)
             if received is not None and received != source.stat().st_size:
-                raise OSError(f"RomFS image transfer size mismatch: {remote}")
+                raise OSError(f"FTP transfer size mismatch: {remote}")
             self._require_ftp().rename(temporary, remote)
         except BaseException:
             with suppress(*ftplib.all_errors):
@@ -533,6 +541,8 @@ def _build_full_upload_plan(
         sc = Path(shader_cache_dir)
         pack = sc if sc.is_file() else (sc / "orbitals_shaders.pack")
         if pack.is_file():
+            if pack.stat().st_size == 0:
+                raise ValueError(f"Empty shader pack: {pack}")
             plan.append((pack, _assert_writable_remote(f"{data_remote}/Orbitals_nvn/cache/orbitals_shaders.pack")))
         elif sc.is_dir():
             extra_dirs, shader_uploads = _collect_tree_uploads(sc, f"{data_remote}/Orbitals_nvn/cache")
@@ -627,9 +637,9 @@ def deploy_full_title(
             _log(f"mkdir {remote_dir}")
 
         for local_path, remote_path in plan:
-            if remote_path == f"{data_dir}/romfs.bin":
-                _log(f"upload RomFS image: {remote_path}")
-                uploaded.append(deployer.upload_romfs_image(local_path, remote_path))
+            if remote_path in STAGED_UPLOAD_PATHS:
+                _log(f"upload ({local_path.stat().st_size:,} B): {remote_path}")
+                uploaded.append(deployer.upload_staged(local_path, remote_path))
                 continue
             local_size = local_path.stat().st_size
             if not force and local_size > SIZE_SKIP_MIN_BYTES and not _always_upload(remote_path):

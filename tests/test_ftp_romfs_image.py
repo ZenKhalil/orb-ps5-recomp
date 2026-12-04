@@ -153,3 +153,70 @@ def test_empty_image_rejected_before_connection(layout):
     with pytest.raises(ValueError, match="romfs.bin"):
         server.deploy(layout)
     server.ftp.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("mount", SUPPORTED_STORAGE_ROOTS)
+@pytest.mark.parametrize("direct", [True, False])
+def test_requested_shader_pack_replaces_equal_size_content(layout, tmp_path, mount, direct):
+    from builder.ftp_deploy import should_skip_by_size
+
+    _, game = layout
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    pack = cache / ("selected.pack" if direct else "orbitals_shaders.pack")
+    payload = b"A" * 70000
+    pack.write_bytes(payload)
+    remote = f"{mount}/orbitals-ps5/Orbitals_nvn/cache/orbitals_shaders.pack"
+    asset = game / "romfs" / "orbitals_shaders.pack"
+    asset.parent.mkdir()
+    asset.write_bytes(payload)
+    asset_remote = f"{mount}/orbitals-ps5/Orbitals_data/romfs/orbitals_shaders.pack"
+    server = Server()
+    previous = b"B" * len(payload)
+    server.files.update({remote: previous, asset_remote: previous})
+    source = pack if direct else cache
+
+    untouched = server.deploy(layout, storage_root=mount, shader_cache_dir=source, include_shaders=False)
+    assert remote not in untouched.uploaded and server.files[remote] == previous
+    result = server.deploy(layout, storage_root=mount, shader_cache_dir=source, include_shaders=True)
+    assert remote in result.uploaded and server.files[remote] == payload
+    assert asset_remote in result.skipped and server.files[asset_remote] == previous
+    assert result.uploaded[-1].endswith("/sce_sys/param.json")
+    assert not should_skip_by_size(remote, len(payload), len(payload))
+    assert should_skip_by_size(asset_remote, len(payload), len(payload))
+    assert not any(path.endswith(".part") for path in server.files)
+
+
+@pytest.mark.parametrize("failure", ["transfer", "truncated", "rename"])
+def test_failed_shader_pack_publish_preserves_installed_pack(layout, tmp_path, failure):
+    pack = tmp_path / "new.pack"
+    pack.write_bytes(b"new shader pack")
+    remote = "/data/orbitals-ps5/Orbitals_nvn/cache/orbitals_shaders.pack"
+    server = Server()
+    server.files[remote] = b"previous pack"
+
+    def store(command, source, blocksize):
+        if command.startswith("STOR " + remote + "."):
+            server.files[command[5:]] = source.read(2)
+            if failure == "transfer":
+                raise ftplib.error_temp("426 Transfer aborted")
+            return "226 Transfer complete"
+        return server.store(command, source, blocksize)
+
+    if failure == "rename":
+        server.ftp.rename.side_effect = ftplib.error_perm("550 Rename denied")
+    else:
+        server.ftp.storbinary.side_effect = store
+    with pytest.raises((OSError, ftplib.Error)):
+        server.deploy(layout, shader_cache_dir=pack, include_shaders=True)
+    assert server.files[remote] == b"previous pack"
+    assert not any(path.endswith((".part", "/param.json")) for path in server.files)
+
+
+def test_empty_selected_shader_pack_rejected_before_connection(layout, tmp_path):
+    pack = tmp_path / "empty.pack"
+    pack.touch()
+    server = Server()
+    with pytest.raises(ValueError, match="Empty shader pack"):
+        server.deploy(layout, shader_cache_dir=pack, include_shaders=True)
+    server.ftp.connect.assert_not_called()
