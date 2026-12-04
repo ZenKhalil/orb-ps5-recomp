@@ -214,7 +214,37 @@ static void check_replacement(void) {
     step(PS5_BTN_TOUCHPAD, 0);
     CHECK(P[0].toggled_off);
 }
+static void check_menu_exit_press(int close_with_cross) {
+    uint32_t close_button = close_with_cross ? PS5_BTN_CROSS : PS5_BTN_CIRCLE;
+    u64 guest = 1ULL << (close_with_cross ? SW_B : SW_A);
+    step(0, 0);
+    orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode();
+    CHECK(orbitals_hud_menu_open());
+    if (close_with_cross) {
+        step(PS5_BTN_UP, 0);  /* Wrap from the first item to Close Deck. */
+        for (int i = 0; i < 10; ++i) step(0, 0);
+    }
+    step(close_button, close_button);
+    CHECK(!orbitals_hud_menu_open() && !g_pad.buttons && g_pad2.buttons == guest);
+    for (int i = 0; i < 10; ++i) {
+        step(close_button | PS5_BTN_SQUARE, close_button);
+        CHECK(g_pad.buttons == (1ULL << SW_Y) && g_pad2.buttons == guest);
+    }
+    missing_p1 = 1;
+    step(close_button, 0);
+    missing_p1 = 0;
+    step(close_button, 0);
+    CHECK(!g_pad.buttons);
+    step(0, 0);
+    step(close_button, 0);
+    CHECK(g_pad.buttons == guest);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "menu-exit-press")) {
+        check_menu_exit_press(atoi(argv[2]));
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "policy")) {
         check_chord_policy(atoi(argv[2]), atoi(argv[3]));
         return 0;
@@ -294,4 +324,10 @@ def test_staggered_chord_restores_toggle(poll_gyro, tmp_path, opener, bound_firs
 @pytest.mark.parametrize("accepted", [False, True])
 def test_gyro_stick_respects_hud_debounce_and_pause_mode(poll_gyro, tmp_path, pause, accepted):
     subprocess.run([poll_gyro, "policy", str(int(pause)), str(int(accepted))],
+                   cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("close_with_cross", [False, True], ids=["circle", "close-deck-item"])
+def test_menu_exit_press_stays_out_of_gameplay(poll_gyro, tmp_path, close_with_cross):
+    subprocess.run([poll_gyro, "menu-exit-press", str(int(close_with_cross))],
                    cwd=tmp_path, check=True, timeout=5)
