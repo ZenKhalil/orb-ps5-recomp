@@ -111,8 +111,7 @@ static void *audio_drain_thread(void *arg) {
 int orbitals_audio_ps5_open(void) {
     if (g_handle >= 0) return 1;
     if (!g_inited) {
-        (void)sceAudioOutInit();
-        g_inited = 1;
+        g_inited = sceAudioOutInit() >= 0;
     }
     atomic_store_explicit(&g_wr, 0, memory_order_relaxed);
     atomic_store_explicit(&g_rd, 0, memory_order_relaxed);
@@ -127,6 +126,8 @@ int orbitals_audio_ps5_open(void) {
         orbitals_ps5_klog(buf);
         return 0;
     }
+    /* A usable port also confirms readiness when another client initialized AudioOut. */
+    g_inited = 1;
     pthread_attr_t attr;
     int err = pthread_attr_init(&attr);
     if (err == 0) {
