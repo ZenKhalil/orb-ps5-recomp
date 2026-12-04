@@ -21,6 +21,9 @@ def poll_gyro(tmp_path_factory):
     source.write_text(r"""
 #include <time.h>
 #include "orbitals_input.c"
+#include "orbitals_plat_ps5.h"
+#undef ORBITALS_PS5_INPUT_CMD
+#define ORBITALS_PS5_INPUT_CMD "cmd_input.txt"
 
 static u64 tick = 1000000000;
 static int pad_clock(clockid_t id, struct timespec *ts) {
@@ -74,9 +77,15 @@ int32_t scePadReadState(int32_t h, void *data) {
 }
 static void step(uint32_t p1, uint32_t p2) {
     tick += 10000000;
-    g_inj_last_poll_ns = tick;
     buttons[0] = p1; buttons[1] = p2;
     video_poll();
+}
+static void inject(const char *command, uint32_t physical) {
+    FILE *f = fopen(ORBITALS_PS5_INPUT_CMD, "w");
+    CHECK(f && fputs(command, f) >= 0 && fclose(f) == 0);
+    g_inj_last_poll_ns = 0;
+    step(physical, 0);
+    CHECK(access(ORBITALS_PS5_INPUT_CMD, F_OK) == -1);
 }
 static void poll(uint32_t p1, uint32_t p2) {
     Acc[0].pitch = Acc[1].pitch = 0;
@@ -240,7 +249,58 @@ static void check_menu_exit_press(int close_with_cross) {
     CHECK(g_pad.buttons == guest);
 }
 
+static void check_injected_exit(const char *mode) {
+    const u64 a = 1ULL << SW_A, y = 1ULL << SW_Y;
+    step(0, 0);
+    inject("P2: CIRCLE 1000", 0);
+    orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode(); orbitals_hud_cycle_mode();
+    CHECK(orbitals_hud_menu_open());
+    if (!strcmp(mode, "physical")) {
+        step(PS5_BTN_CIRCLE, 0);
+        CHECK(!orbitals_hud_menu_open() && !g_pad.buttons && g_pad2.buttons == a);
+        inject("CIRCLE 20", PS5_BTN_CIRCLE);
+        CHECK(g_pad.buttons == a);  /* New injection while the physical press is captured. */
+        step(PS5_BTN_CIRCLE, 0);
+        CHECK(g_pad.buttons == a);
+        step(PS5_BTN_CIRCLE, 0);
+        CHECK(!g_pad.buttons);  /* Injected press expired. Physical one is still held. */
+        step(0, 0);
+        step(PS5_BTN_CIRCLE, 0);
+        CHECK(g_pad.buttons == a);
+    } else {
+        missing_p1 = 1;
+        inject("P1: CIRCLE 100", 0);
+        CHECK(!orbitals_hud_menu_open() && !g_pad.buttons && g_pad2.buttons == a);
+        step(0, 0);
+        CHECK(!g_pad.buttons && g_pad1_connected);
+        if (!strcmp(mode, "replacement")) {
+            missing_p1 = 0;
+            ++connection_count[0];
+            step(PS5_BTN_SQUARE, 0);
+            CHECK(g_pad.buttons == y);
+            step(PS5_BTN_CIRCLE, 0);
+            CHECK(g_pad.buttons == a);  /* Independent physical press. */
+            step(0, 0);
+            CHECK(!g_pad.buttons);
+            inject("SQUARE 100", 0);
+            CHECK(g_pad.buttons == y);
+        } else {
+            inject("CIRCLE 30", 0);
+            CHECK(!g_pad.buttons);  /* Extending the same hold keeps it captured. */
+            step(0, 0); step(0, 0);
+            CHECK(!g_pad.buttons);
+            inject("CIRCLE 20", 0);  /* New command arrives exactly at the old deadline. */
+            CHECK(g_pad.buttons == a);
+        }
+    }
+    CHECK(g_pad2.buttons == a);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "injected-exit")) {
+        check_injected_exit(argv[2]);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "menu-exit-press")) {
         check_menu_exit_press(atoi(argv[2]));
         return 0;
@@ -331,3 +391,8 @@ def test_gyro_stick_respects_hud_debounce_and_pause_mode(poll_gyro, tmp_path, pa
 def test_menu_exit_press_stays_out_of_gameplay(poll_gyro, tmp_path, close_with_cross):
     subprocess.run([poll_gyro, "menu-exit-press", str(int(close_with_cross))],
                    cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("mode", ["physical", "replacement", "expiry"])
+def test_injected_and_physical_menu_presses_are_independent(poll_gyro, tmp_path, mode):
+    subprocess.run([poll_gyro, "injected-exit", mode], cwd=tmp_path, check=True, timeout=5)

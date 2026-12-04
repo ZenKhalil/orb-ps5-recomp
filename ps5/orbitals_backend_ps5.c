@@ -110,6 +110,7 @@ static int32_t g_last_logged_uids[4] = {-1, -1, -1, -1};
 /* Golden Rule live input injection (/data/orbitals-ps5/cmd_input.txt), supports optional "P2:" prefix */
 typedef struct OrbInjState {
     uint32_t ps5_btns;
+    uint32_t previous_buttons, menu_buttons;
     int32_t lx, ly, rx, ry;
     uint64_t end_ns;
     uint64_t keepalive_ns;
@@ -301,6 +302,11 @@ static void poll_injected_input(uint64_t now) {
         slot = (p[1] == '2') ? 1 : 0;
         p += 3;
     }
+    /* A new command can arrive after the previous hold expired between polls. */
+    if (now >= g_inj[slot].end_ns) {
+        g_inj[slot].previous_buttons = 0;
+        g_inj[slot].menu_buttons = 0;
+    }
 
     char cmd[64] = {0};
     int a1 = 0, a2 = 0, hold_ms = 200;
@@ -429,6 +435,7 @@ void video_poll(void) {
     int staged_conn[2] = { 0, 0 };
     uint32_t raw_btns[2] = { 0, 0 };
     uint32_t pressed[2] = { 0, 0 };
+    uint32_t injected_buttons[2] = { 0, 0 };
     PadMotion samples[2];
     bool have_sample[2] = {false, false};
 
@@ -480,8 +487,8 @@ void video_poll(void) {
         if (now < g_inj[s].keepalive_ns) {
             connected = 1;
             if (now < g_inj[s].end_ns) {
-                raw_btns[s] |= g_inj[s].ps5_btns;
-                ps.buttons |= map_ps5_to_switch_buttons(g_inj[s].ps5_btns, 0, 0);
+                injected_buttons[s] = g_inj[s].ps5_btns;
+                raw_btns[s] |= injected_buttons[s];
                 if (g_inj[s].lx || g_inj[s].ly) { ps.lx = g_inj[s].lx; ps.ly = g_inj[s].ly; }
                 if (g_inj[s].rx || g_inj[s].ry) { ps.rx = g_inj[s].rx; ps.ry = g_inj[s].ry; }
             }
@@ -518,6 +525,15 @@ void video_poll(void) {
         if (g_slots[s].menu_buttons) {
             staged[s].buttons &= ~map_ps5_to_switch_buttons(g_slots[s].menu_buttons, 0, 0);
         }
+        /* Filter each source before combining them: a fresh physical press can
+           share a button with a captured injected press, or vice versa. */
+        OrbInjState *inj = &g_inj[s];
+        uint32_t injected = injected_buttons[s];
+        inj->menu_buttons &= injected;
+        if (!allowed) inj->menu_buttons |= injected & ~inj->previous_buttons;
+        inj->previous_buttons = injected;
+        if (allowed && injected)
+            staged[s].buttons |= map_ps5_to_switch_buttons(injected & ~inj->menu_buttons, 0, 0);
         /* On a missed menu read, keep the last button state and clear pending aim with zero samples. */
         if (have_sample[s] || (!allowed && d->connected && g_slots[s].motion_on && orbitals_gyro_wanted())) {
             u16 zl = (u16)((uint32_t)d->l2 * 128u);
