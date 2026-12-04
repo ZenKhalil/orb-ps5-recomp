@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import ftplib
 import posixpath
+import struct
 from unittest.mock import Mock
 
 import pytest
@@ -143,7 +144,7 @@ def test_partial_upload_does_not_inspect_or_replace_installed_image(layout):
         assert remote not in result.uploaded and server.files[remote] == b"installed"
         assert any(p.endswith("/ent_table.bin") for p in result.uploaded)
     server.ftp.retrlines.assert_not_called()
-    server.ftp.rename.assert_not_called()
+    assert remote not in [call.args[1] for call in server.ftp.rename.call_args_list]
 
 
 def test_empty_image_rejected_before_connection(layout):
@@ -220,3 +221,108 @@ def test_empty_selected_shader_pack_rejected_before_connection(layout, tmp_path)
     with pytest.raises(ValueError, match="Empty shader pack"):
         server.deploy(layout, shader_cache_dir=pack, include_shaders=True)
     server.ftp.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("mount", SUPPORTED_STORAGE_ROOTS)
+def test_incremental_deploy_refreshes_exefs_modules_and_metadata(layout, mount):
+    _, game = layout
+    server = Server()
+    data = f"{mount}/orbitals-ps5/Orbitals_data"
+    modules = ["main", "rtld", "sdk", "main.npdm"] + [f"subsdk{i}" for i in range(10)]
+    selected = [f"exefs/{name}" for name in modules]
+    other = ["romfs/main", "exefs/notes", "exefs/subsdk10", "exefs/backup/main"]
+    previous = b"A" * 70000
+    updated = b"B" * len(previous)
+    for name in selected + other:
+        local = game / name
+        local.parent.mkdir(exist_ok=True, parents=True)
+        local.write_bytes(updated)
+        server.files[f"{data}/{name}"] = previous
+
+    partial = server.deploy(layout, storage_root=mount, include_romfs=False)
+    assert all(f"{data}/{name}" not in partial.uploaded for name in selected)
+    assert all(server.files[f"{data}/{name}"] == previous for name in selected)
+
+    result = server.deploy(layout, storage_root=mount)
+    for name in selected:
+        remote = f"{data}/{name}"
+        assert remote in result.uploaded and server.files[remote] == updated
+    for name in other:
+        remote = f"{data}/{name}"
+        assert remote in result.skipped and server.files[remote] == previous
+    assert result.uploaded[-1].endswith("/sce_sys/param.json")
+
+
+@pytest.mark.parametrize("name", ["exefs/main", "romfs/modules/later.NRO"])
+def test_failed_module_transfer_keeps_installed_bytes_for_retry(layout, name):
+    _, game = layout
+    updated = bytearray(70000)
+    updated[0x10:0x14] = b"NRO0"
+    previous = b"A" * len(updated)
+    local = game / name
+    local.parent.mkdir(exist_ok=True, parents=True)
+    local.write_bytes(updated)
+    remote = f"/data/orbitals-ps5/Orbitals_data/{name}"
+    server = Server()
+    server.files[remote] = previous
+
+    def abort_module(command, source, blocksize):
+        if command[5:].startswith(remote):
+            server.files[command[5:]] = source.read(256)
+            raise ftplib.error_temp("426 Transfer aborted")
+        return server.store(command, source, blocksize)
+
+    server.ftp.storbinary.side_effect = abort_module
+    with pytest.raises(ftplib.error_temp, match="Transfer aborted"):
+        server.deploy(layout)
+    assert server.files[remote] == previous
+    assert not any(path.endswith((".part", "/param.json")) for path in server.files)
+
+    server.ftp.storbinary.side_effect = server.store
+    assert remote in server.deploy(layout).uploaded
+    assert server.files[remote] == updated
+
+
+@pytest.mark.parametrize("suffix", [".nro", ".NRO"])
+def test_incremental_deploy_refreshes_deferred_romfs_modules(layout, suffix):
+    from third_party.upstream.nxloader import romfs_nros
+
+    _, game = layout
+    romfs = game / "romfs"
+    (romfs / "modules").mkdir(parents=True)
+    module = romfs / "modules" / ("later" + suffix)
+    payload = bytearray(70000)
+    payload[0x10:0x14] = b"NRO0"
+    struct.pack_into("<I", payload, 0x18, len(payload))
+    struct.pack_into("<6I", payload, 0x20, 128, 4, 132, 0, 132, 0)
+    struct.pack_into("<I", payload, 128, 0xD65F03C0)  # RET
+    payload[0x40:0x60] = b"A" * 32
+    module.write_bytes(payload)
+    (romfs / "plain.nro").write_bytes(bytes(len(payload)))
+    (romfs / "module.bin").write_bytes(payload)
+    (game / "exefs/extra.nro").write_bytes(payload)
+    large = romfs / "oversize.nro"
+    with large.open("wb") as stream:
+        stream.write(payload[:0x80])
+        stream.truncate((256 << 20) + 1)
+
+    data = "/data/orbitals-ps5/Orbitals_data"
+    remote = f"{data}/romfs/modules/{module.name}"
+    server = Server()
+    for name in ("romfs/plain.nro", "romfs/module.bin", "exefs/extra.nro"):
+        server.files[f"{data}/{name}"] = bytes(len(payload))
+    server.files[remote] = bytes(payload)
+    large_remote = f"{data}/romfs/{large.name}"
+    get_size = server.ftp.size.side_effect
+    server.ftp.size.side_effect = lambda path: large.stat().st_size if path == large_remote else get_size(path)
+    payload[0x40:0x60] = b"B" * 32
+    module.write_bytes(payload)
+    assert [(m.name, m.build_id) for m in romfs_nros(str(romfs))] == [
+        (f"romfs/modules/{module.name}", b"B" * 32)
+    ]
+
+    result = server.deploy(layout)
+    assert remote in result.uploaded and server.files[remote] == payload
+    assert set(result.skipped) == {
+        f"{data}/romfs/plain.nro", f"{data}/romfs/module.bin", f"{data}/exefs/extra.nro", large_remote
+    }

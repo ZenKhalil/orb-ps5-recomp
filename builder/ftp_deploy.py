@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from builder import PROJECT_ROOT, REMOTE_DATA_ROOT, REMOTE_TITLE_ROOT, TITLE_ID, bundled_pipeline_seed
+from builder.game_source import EXEFS_REQUIRED
 
 DEFAULT_TITLE_DIR = PROJECT_ROOT / "out" / TITLE_ID
 DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader_cache"
@@ -68,11 +69,18 @@ PROTECTED_SAVE_PREFIX = f"{REMOTE_DATA_ROOT}/saves"
 PROTECTED_SAVE_PREFIXES: tuple[str, ...] = tuple(f"{root}/orbitals-ps5/saves" for root in SUPPORTED_STORAGE_ROOTS)
 
 
+# nxloader loads the optional subsdk0 through subsdk9 alongside the required ExeFS files.
+_EXEFS_BOOT_FILES = (*EXEFS_REQUIRED, *(f"subsdk{i}" for i in range(10)))
+
 # Same-size rebuilds of these artifacts must replace the installed file as a unit.
 STAGED_UPLOAD_PATHS = frozenset(
     f"{root}/orbitals-ps5/{member}"
     for root in SUPPORTED_STORAGE_ROOTS
-    for member in ("Orbitals_data/romfs.bin", "Orbitals_nvn/cache/orbitals_shaders.pack")
+    for member in (
+        "Orbitals_data/romfs.bin",
+        "Orbitals_nvn/cache/orbitals_shaders.pack",
+        *(f"Orbitals_data/exefs/{name}" for name in _EXEFS_BOOT_FILES),
+    )
 )
 
 
@@ -198,6 +206,19 @@ def _always_upload(remote_path: str) -> bool:
         or remote_path in RUNTIME_BUILD_PATHS
         or posixpath.basename(remote_path) in ALWAYS_UPLOAD_NAMES
     )
+
+
+def _is_deferred_romfs_module(local: Path, remote: str, data_dir: str, size: int) -> bool:
+    # Match the candidate checks in nxloader.romfs_nros without reading the whole module.
+    if (
+        size > 256 << 20
+        or not remote.lower().endswith(".nro")
+        or not remote.startswith(f"{data_dir}/romfs/")
+    ):
+        return False
+    with local.open("rb") as source:
+        source.seek(0x10)
+        return source.read(4) == b"NRO0"
 
 
 def should_skip_by_size(
@@ -637,11 +658,13 @@ def deploy_full_title(
             _log(f"mkdir {remote_dir}")
 
         for local_path, remote_path in plan:
-            if remote_path in STAGED_UPLOAD_PATHS:
-                _log(f"upload ({local_path.stat().st_size:,} B): {remote_path}")
+            local_size = local_path.stat().st_size
+            if remote_path in STAGED_UPLOAD_PATHS or _is_deferred_romfs_module(
+                local_path, remote_path, data_dir, local_size
+            ):
+                _log(f"upload ({local_size:,} B): {remote_path}")
                 uploaded.append(deployer.upload_staged(local_path, remote_path))
                 continue
-            local_size = local_path.stat().st_size
             if not force and local_size > SIZE_SKIP_MIN_BYTES and not _always_upload(remote_path):
                 remote_size = deployer.size_if_exists(remote_path)
                 if should_skip_by_size(remote_path, local_size, remote_size, force=force):
