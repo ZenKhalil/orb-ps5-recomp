@@ -23,6 +23,11 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from builder.codegen_source import module_source, stage_exefs
+
 DEFAULT_UPSTREAM = PROJECT_ROOT / "third_party" / "upstream"
 SDK_ROOT = PROJECT_ROOT / "third_party" / "ps5-sdk"
 PS5_CODE_BASE = 0x40000000  # 1 GiB: keeps [0x400000, 1 GiB) free for PIE eboot.bin
@@ -116,6 +121,34 @@ def generate_c(
     *,
     discover: bool = True,
 ) -> Path:
+    sys.dont_write_bytecode = True
+    if str(upstream) not in sys.path:
+        sys.path.insert(0, str(upstream))
+    import nxloader  # type: ignore
+
+    import module_build  # type: ignore
+
+    if game_data.is_file() and game_data.suffix.lower() == ".nro":
+        fingerprint = module_build.digest({"nro": module_build.file_hash(game_data)})
+        return _generate_c(game_data, game_data, None, fingerprint, gen_dir, hints_file, discover)
+
+    found = nxloader.find_exefs(str(game_data))
+    if found is None:
+        raise ValueError(f"Cannot find exefs/main in {game_data}")
+    exefs = Path(found)
+    root = exefs.parent if exefs.name.lower() == "exefs" else exefs
+    with module_source(root, gen_dir.parent) as source:
+        romfs = source / "RomFS" if (source / "RomFS").is_dir() else source / "romfs"
+        fingerprint = module_build.digest(module_build.game_inputs(exefs, romfs))
+        return _generate_c(root, source, exefs, fingerprint, gen_dir, hints_file, discover)
+
+
+def _generate_c(
+    game_data: Path, source: Path, exefs: Path | None, fingerprint: str,
+    gen_dir: Path, hints_file: Path | None, discover: bool,
+) -> Path:
+    import nxloader  # type: ignore
+
     build_dir = gen_dir / "Orbitals_build"
     marker = build_dir / ".ps5_code_base.json"
     want_bid = _read_main_build_id(game_data)
@@ -125,7 +158,7 @@ def generate_c(
             meta = json.loads(marker.read_text(encoding="utf-8"))
             if (
                 meta.get("code_base") == PS5_CODE_BASE
-                and meta.get("main_build_id") == want_bid
+                and meta.get("game_inputs_sha256") == fingerprint
                 and meta.get("hints_sha256", "") == want_hints_sha
                 and bool(meta.get("discover", False)) == bool(discover)
                 and bool(want_bid)
@@ -140,14 +173,11 @@ def generate_c(
         shutil.rmtree(gen_dir)
     gen_dir.mkdir(parents=True, exist_ok=True)
 
-    # Import upstream switchrecomp cleanly in-process without modifying upstream files
-    sys.dont_write_bytecode = True
-    if str(upstream) not in sys.path:
-        sys.path.insert(0, str(upstream))
     import codegen  # type: ignore
-    import nxloader  # type: ignore
     import switchrecomp  # type: ignore
 
+    if exefs is not None and source != game_data:
+        stage_exefs(exefs, source / "exefs", nxloader.MODULE_ORDER)
     nxloader.CODE_BASE = PS5_CODE_BASE
 
     recorded_hints: list[int] = []
@@ -158,8 +188,8 @@ def generate_c(
     combined_hints = set(recorded_hints)
     if discover:
         cache_path = gen_dir.parent / "Orbitals.discovered"
-        mods = nxloader.load_program(str(game_data))[0]
-        key = discovery_key(mods, PS5_CODE_BASE)
+        mods = nxloader.load_program(str(source))[0]
+        key = f"{discovery_key(mods, PS5_CODE_BASE)} {fingerprint}:{want_hints_sha}"
         found = read_discovered(cache_path, key)
         if found is None:
             t0 = time.time()
@@ -182,8 +212,8 @@ def generate_c(
     old_argv = sys.argv
     try:
         sys.argv = [
-            str(upstream / "switchrecomp.py"),
-            str(game_data),
+            switchrecomp.__file__,
+            str(source),
             "-o",
             "Orbitals",
             "--outdir",
@@ -204,6 +234,7 @@ def generate_c(
             {
                 "code_base": PS5_CODE_BASE,
                 "main_build_id": want_bid,
+                "game_inputs_sha256": fingerprint,
                 "hints_sha256": want_hints_sha,
                 "discover": bool(discover),
                 "game_data": str(game_data),
@@ -618,13 +649,15 @@ def compile_code_archive(
     else:
         hot_tiers = load_chunk_tiers(hot_chunks_file) if hot_chunks_file else {}
 
-    # Invalidate cached .o files whenever flags, staged cpu.h, or main build_id change
-    sig = hashlib.sha256(
-        (" ".join(base_flags) + _read_main_build_id(game_data) + (ps5_inc / "cpu.h").read_text(encoding="utf-8")).encode("utf-8")
-    ).hexdigest()
+    # Invalidate compiled objects when any selected guest module changes.
+    sig = hashlib.sha256((
+        " ".join(base_flags)
+        + _sha256_file(build_dir / ".ps5_code_base.json")
+        + (ps5_inc / "cpu.h").read_text(encoding="utf-8")
+    ).encode("utf-8")).hexdigest()
     sig_file = obj_dir / ".flags_sig"
     if not sig_file.is_file() or sig_file.read_text(encoding="utf-8").strip() != sig:
-        print(f"[cc] Build flags/cpu.h changed -> clearing stale objects in {obj_dir}")
+        print(f"[cc] Compilation inputs changed -> clearing stale objects in {obj_dir}")
         for old_o in obj_dir.glob("*.o"):
             old_o.unlink(missing_ok=True)
         sig_file.write_text(sig + "\n", encoding="utf-8")
