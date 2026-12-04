@@ -628,6 +628,13 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
     # audio.c adaptive slowdown & 240-sample fade envelope work cleanly without crackling).
     svc_c = (rt / "svc_core.c").read_text(encoding="utf-8")
     svc_c = '#include "orbitals_hud_ps5.h"\n' + svc_c
+    # Include the last surround pair when an eight-channel stream is folded to stereo.
+    smx_surround = "    if(n>=6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; rr+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }\n"
+    svc_c = svc_c.replace(
+        smx_surround + "    l*=s->gain;",
+        smx_surround + "    if(n==8){ l+=.70710678f*ch[6]; rr+=.70710678f*ch[7]; }\n    l*=s->gain;",
+        1,
+    )
     svc_c = svc_c.replace(
         "  if(take<frames) s->underruns++;",
         "  if(take<frames){ s->underruns++; orbitals_hud_note_audio_underruns(s->underruns); }",
