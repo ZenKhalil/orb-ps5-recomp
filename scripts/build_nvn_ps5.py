@@ -1521,12 +1521,32 @@ static int pw_state_byte(const char *text, unsigned *value) {
             "    VkPipeline hud_pipe; VkFormat hud_pipe_fmt;\n"
             "    VkImage hud_img; VkImageView hud_view; vk_alloc hud_mem;\n"
             "    VkBuffer hud_stage; vk_alloc hud_stage_mem;\n"
+            "    frame_t *hud_upload_frame;\n"
             "    VkDescriptorSet hud_ds; VkDescriptorSet dummy_ds; int hud_ready; uint64_t hud_prev_ns;\n"
             "    VkDescriptorSet fg_pend_ds; int fg_pend_hud; uint64_t fg_last_p1_ns;\n"
             "} g_p;",
             1,
         )
+        text = text.replace(
+            "    if (f->used) { vkWaitForFences(g_vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX); vkResetFences(g_vk.dev, 1, &f->fence); }",
+            "    if (prepare_present_frame(f) != VK_SUCCESS) return -1;",
+            1,
+        )
         hud_helpers = """
+static VkResult prepare_present_frame(frame_t *f) {
+    if (f->used) {
+        VkResult r = vkWaitForFences(g_vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
+        if (r != VK_SUCCESS) {
+            vk_lost("present frame fence wait", r);
+            return r;
+        }
+        f->used = 0;
+    }
+    if (g_p.hud_upload_frame == f) g_p.hud_upload_frame = NULL;
+    /* A failed reset can be retried without waiting for another submission. */
+    return vkResetFences(g_vk.dev, 1, &f->fence);
+}
+
 static int make_hud_pipeline(VkFormat fmt) {
     if (g_p.hud_pipe && g_p.hud_pipe_fmt == fmt) return 0;
     if (g_p.hud_pipe) { vkDestroyPipeline(g_vk.dev, g_p.hud_pipe, NULL); g_p.hud_pipe = VK_NULL_HANDLE; }
@@ -1653,7 +1673,12 @@ free_stage:
             "    { uint64_t hnow_ = now_ns(); if (g_p.hud_prev_ns) orbitals_hud_note_present((double)(hnow_ - g_p.hud_prev_ns) / 1e6, g_p.ext.width, g_p.ext.height); g_p.hud_prev_ns = hnow_; }\n"
             "    orbitals_hud_sync_present_state(&g_p.upscale, &g_p.sharpness);\n"
             "    int hud_on_ = orbitals_hud_is_visible() && ensure_hud_resources();\n"
-            "    if (hud_on_ && orbitals_hud_render_rgba((uint8_t *)g_p.hud_stage_mem.map, now_ns())) {\n"
+            "    /* The CPU must not overwrite pixels that a queued transfer can still read. */\n"
+            "    frame_t *upload = g_p.hud_upload_frame;\n"
+            "    if (upload && (!upload->used || vkGetFenceStatus(g_vk.dev, upload->fence) == VK_SUCCESS))\n"
+            "        g_p.hud_upload_frame = NULL;\n"
+            "    if (hud_on_ && !g_p.hud_upload_frame && orbitals_hud_render_rgba((uint8_t *)g_p.hud_stage_mem.map, now_ns())) {\n"
+            "        g_p.hud_upload_frame = f;\n"
             "        static int hud_up_logged_ = 0;\n"
             "        if (!hud_up_logged_) { hud_up_logged_ = 1; uint32_t nz_ = 0; const uint8_t *hp_ = (const uint8_t *)g_p.hud_stage_mem.map; for (size_t hi_ = 3; hi_ < (size_t)ORBITALS_HUD_W * ORBITALS_HUD_H * 4u; hi_ += 4) if (hp_[hi_]) nz_++; VKLOG(\"present: HUD first upload nz_alpha=%u\", nz_); }\n"
             "        vk_mem_barrier(f->cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);\n"
@@ -1751,7 +1776,7 @@ free_stage:
             "    if (!fg_curr_ds_ || g_p.stale || !g_p.sc) return;\n"
             "    float W = (float)g_p.ext.width, H = (float)g_p.ext.height;\n"
             "    frame_t *f2_ = &g_p.fr[g_p.fi]; g_p.fi = (g_p.fi + 1) % NFR;\n"
-            "    if (f2_->used) { vkWaitForFences(g_vk.dev, 1, &f2_->fence, VK_TRUE, UINT64_MAX); vkResetFences(g_vk.dev, 1, &f2_->fence); }\n"
+            "    if (prepare_present_frame(f2_) != VK_SUCCESS) return;\n"
             "    uint32_t idx2_ = 0;\n"
             "    VkResult r2_ = vkAcquireNextImageKHR(g_vk.dev, g_p.sc, 250000000ull, f2_->acq, VK_NULL_HANDLE, &idx2_);\n"
             "    if (r2_ == VK_SUCCESS || r2_ == VK_SUBOPTIMAL_KHR) {\n"
