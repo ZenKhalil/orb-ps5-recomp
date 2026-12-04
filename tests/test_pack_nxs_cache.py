@@ -16,7 +16,7 @@ def test_pack_nxs_cache_roundtrip(tmp_path: Path, compute_shader) -> None:
     (vk / "CHAIN").write_text(chain + "\n", encoding="utf-8")
 
     samples = {
-        "bbbbbbbbbbbbbbbb": (compute_shader(1), b'{"chain": "22b345f84eb58352", "stage": "cs"}'),
+        "bbbbbbbbbbbbbbbb": (compute_shader(1), b'{"stage": "cs", "cache": {"chain": "22b345f84eb58352"}}'),
         "aaaaaaaaaaaaaaaa": (compute_shader(2), b'{"chain": "22b345f84eb58352", "stage": "cs"}'),
     }
     for k, (spv, js) in samples.items():
@@ -110,6 +110,10 @@ SPIRV_HEADER = struct.pack("<5I", 0x07230203, 0x00010000, 0, 1, 0)
     ("spv", SPIRV_HEADER + struct.pack("<I", 0x00010000)),    # no entry point
     ("json", b""), ("json", b"{"), ("json", b"[]"), ("json", b"{}"),
     ("json", b'{"stage":1}'), ("json", b'{"stage":""}'), ("json", b"\xff"),
+    ("json", b'{"stage":"cs","cache":{"chain":"0000000000000000"}}'),
+    ("json", b'{"stage":"cs","chain":"22b345f84eb58352","cache":{"chain":"0000000000000000"}}'),
+    ("json", b'{"stage":"cs","cache":{}}'), ("json", b'{"stage":"cs","cache":null}'),
+    ("json", b'{"stage":"cs","chain":"0000000000000000"}'),
 ])
 def test_bad_entry_preserves_published_pack(tmp_path: Path, compute_shader, extension: str, bad: bytes) -> None:
     cache = _make_cache(tmp_path / "cache", compute_shader(1))

@@ -99,6 +99,12 @@ def pack_cache(cache_dir: Path, out_pack: Path) -> tuple[int, int]:
                 stage = reflection.get("stage") if isinstance(reflection, dict) else None
                 if not isinstance(stage, str) or not stage:
                     raise ValueError(f"{json_path}: missing shader stage")
+                shader_chain = reflection.get("chain", chain_str)
+                if "cache" in reflection:
+                    metadata = reflection["cache"]
+                    shader_chain = metadata.get("chain") if isinstance(metadata, dict) else None
+                if shader_chain != chain_str:
+                    raise ValueError(f"{json_path}: expected shader cache chain {chain_str}, got {shader_chain!r}")
                 spv_off = off
                 fh.write(spv_bytes)
                 off += len(spv_bytes)
