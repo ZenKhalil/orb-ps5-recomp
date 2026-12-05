@@ -232,13 +232,17 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     aq_step = "    if(q->phase>=1){ q->phase-=1; swr_aq_pop(q); }"
     assert aq_step in aq_h, "audio_queue.h phase step anchor missing"
     aq_h = aq_h.replace(aq_step, "    while(q->phase>=1){ q->phase-=1; if(q->count) swr_aq_pop(q); }", 1)
-    aq_wait_anchor = "      if(q->count && (q->count>=q->prime || q->waiting>=q->prime)){"
-    assert aq_wait_anchor in aq_h, "audio_queue.h prime wait timeout anchor missing"
-    aq_h = aq_h.replace(
-        aq_wait_anchor,
-        "      if(q->count && (q->count>=q->prime || q->waiting>=9600u)){",
-        1,
-    )
+    # Keep the longer fallback for normal playback. Low-latency streams should
+    # resume a partial burst within their configured priming interval.
+    policy = {
+        "  unsigned reserve,prime;": "  unsigned prime_timeout; unsigned reserve,prime;",
+        "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
+        "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
+    }
+    for old, new in policy.items():
+        if aq_h.count(old) != 1:
+            raise ValueError(f"Expected one audio queue priming anchor: {old}")
+        aq_h = aq_h.replace(old, new)
     aq_reprime_anchor = "      q->envelope-=1.f/240.f; if(q->envelope<0) q->envelope=0; continue;"
     assert aq_reprime_anchor in aq_h, "audio_queue.h re-prime anchor missing"
     aq_h = aq_h.replace(
@@ -274,6 +278,10 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     audio_c = '#include "orbitals_plat_ps5.h"\n' + audio_c
     assert "int g_opt_audio_slowdown=1;" in audio_c, "audio.c g_opt_audio_slowdown anchor missing"
     audio_c = audio_c.replace("int g_opt_audio_slowdown=1;", "int g_opt_audio_slowdown=0;", 1)
+    prime_mode = "output_queue.prime= on? 960 : 2400;"
+    if audio_c.count(prime_mode) != 1:
+        raise ValueError("Expected one low-latency audio configuration")
+    audio_c = audio_c.replace(prime_mode, prime_mode + "\n  output_queue.prime_timeout=on ? output_queue.prime : 9600u;")
     audio_c = re.sub(
         r"/\* SDL2 is optional and loaded at run time.*?\n#endif",
         "static void device_close(void){ orbitals_audio_ps5_close(); }\n"
