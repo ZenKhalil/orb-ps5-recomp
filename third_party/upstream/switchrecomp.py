@@ -119,6 +119,8 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
     if cur: chunks.append(cur)
     files = []
     t0 = time.time()
+    last_report = t0
+    say(f'[detail] 0/{len(chunks)} Generating C chunks: 0/{len(chunks):,}')
     for ci, ch in enumerate(chunks):
         text = '\n'.join(codegen.emit_function(prog, f, funcs) for f in ch)
         # only prototype what this chunk references
@@ -127,9 +129,11 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
         p = os.path.join(outdir, 'code_%03d.c' % ci)
         write_if_changed(p, '#include "cpu.h"\n' + protos + text + '\n')
         files.append(p)
-        if ci % 20 == 0 or ci == len(chunks) - 1:
+        if ci % 20 == 0 or ci == len(chunks) - 1 or time.time() - last_report >= 2:
+            last_report = time.time()
             say('  C generated: %d/%d chunks (%.0fs)' % (ci + 1, len(chunks), time.time() - t0))
     # main module: tables + interpreter
+    say("[detail] 0/0 Generating module tables and interpreter...")
     ents = []
     for a in order:
         f = funcs[a]

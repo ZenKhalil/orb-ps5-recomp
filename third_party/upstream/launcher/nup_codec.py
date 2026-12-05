@@ -65,6 +65,11 @@ def load_zstd(cache, on_download):
     try:
         from compression import zstd
     except ImportError:
+        try:
+            return importlib.import_module("backports.zstd")
+        except ImportError:
+            if Path("/etc/orbitals-builder-image").is_file():
+                raise CodecError("Offline image is missing its preinstalled Zstandard decoder.") from None
         if sys.implementation.name != "cpython" or sysconfig.get_config_var("Py_GIL_DISABLED"):
             raise CodecError("Use Python 3.14+ with Zstandard to open compressed NUP archives.") from None
         tag = f"cp{sys.version_info.major}{sys.version_info.minor}"

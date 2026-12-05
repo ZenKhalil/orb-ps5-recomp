@@ -85,7 +85,7 @@ def test_gui_strings_bilingual_and_no_xci_keys_or_mods() -> None:
     assert "saves/" in tree
 
 
-def test_gui_verify_kit_and_connected_reconnect_labels() -> None:
+def test_gui_verify_kit_and_connected_reconnect_labels(monkeypatch) -> None:
     import os
 
     pyqt6 = pytest.importorskip("PyQt6.QtWidgets")
@@ -94,7 +94,17 @@ def test_gui_verify_kit_and_connected_reconnect_labels() -> None:
 
     app = pyqt6.QApplication.instance() or pyqt6.QApplication([])
     win = PS5OrbitalsBuilderWindow(lang="en", auto_connect_modal=False)
+    if os.name == "nt":
+        from builder import cli, wsl_backend
+
+        def invoke(action, options, progress=None, cancel_file=None):
+            assert action == "check"
+            return cli.collect_readiness(**options)
+
+        monkeypatch.setattr(wsl_backend, "_invoke", invoke)
+
     win._on_verify()
+    _wait_for_verification(win)
     assert "SDK" in win.log_box.toPlainText() or "kit" in win.log_box.toPlainText().lower()
 
     win._connected = True
@@ -128,6 +138,7 @@ def test_gui_apply_artwork_reports_unusable_output(tmp_path: Path, monkeypatch: 
         window.out_edit.setText(str(target))
 
         window._on_apply_artwork()
+        _wait_for_artwork_result(window)
 
         log = window.log_box.toPlainText()
         assert "[err] Artwork failed:" in log and str(target) in log
@@ -402,6 +413,7 @@ def test_resolve_sdk_from_appimage_out_dir_and_apply_artwork(
     win.cover_edit.setText(str(cov))
     win.logo_edit.setText(str(log))
     win._on_apply_artwork()
+    _wait_for_artwork_result(win)
     sce_sys = tmp_path / "out_art" / "PPSA99201" / "sce_sys"
     assert (sce_sys / "icon0.png").is_file()
     assert (sce_sys / "pic0.dds").is_file()
@@ -459,3 +471,33 @@ def test_appimage_desktop_icon_matches_gui_master(tmp_path):
         assert master.getpixel((0, 0))[3] == 0
         expected = master.resize((256, 256), Image.Resampling.LANCZOS)
         assert linux_icon.tobytes() == expected.tobytes()
+
+
+def _wait_for_artwork_result(window):
+    import time
+    from PyQt6.QtTest import QTest
+
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        log = window.log_box.toPlainText()
+        if (
+            "Applied auto-sized PS5 artwork" in log
+            or "[err] Artwork failed:" in log
+        ):
+            return
+        QTest.qWait(25)
+
+    raise AssertionError("Artwork worker did not report completion.")
+
+
+def _wait_for_verification(window):
+    import time
+    from PyQt6.QtTest import QTest
+
+    deadline = time.monotonic() + 10
+    while window._is_busy():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Verify Kit worker timed out")
+        QTest.qWait(20)
+
+    assert "[err]" not in window.log_box.toPlainText()

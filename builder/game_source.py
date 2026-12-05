@@ -17,6 +17,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from builder.progress_detail import make_nup_progress
+
 NUP_SUFFIXES: tuple[str, ...] = (".nup", ".nx")
 ENCRYPTED_SWITCH_SUFFIXES: tuple[str, ...] = (".xci", ".nsp")
 ARCHIVE_SUFFIXES: tuple[str, ...] = (
@@ -296,7 +298,7 @@ def resolve_game_source(
             def _get_zstd() -> Any:
                 return _nup_codec.load_zstd(work_dir / "zstd_cache", lambda *_a: None)
 
-            _nup.extract_base(src, extract_root, _get_zstd, lambda *_a: None)
+            _nup.extract_base(src, extract_root, _get_zstd, make_nup_progress(_log) if log_cb else lambda *_a: None)
         elif upstream_root is not None and (upstream_root / "tools" / "extract_nup.py").is_file():
             extract_root.mkdir(parents=True, exist_ok=True)
             _log(f"Extracting Switch 2 container ({src.name}) -> {extract_root} ...")

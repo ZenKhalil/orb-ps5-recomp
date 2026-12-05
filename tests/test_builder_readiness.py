@@ -50,6 +50,19 @@ def test_verify_kit_follows_gui_output_selection(tmp_path, monkeypatch):
 
     app = qt.QApplication.instance() or qt.QApplication([])
     window = PS5OrbitalsBuilderWindow(lang="en", auto_connect_modal=False)
+    import sys
+
+    if sys.platform == "win32":
+        from builder import wsl_backend
+
+        def invoke(action, options, progress=None, cancel_file=None):
+            assert action == "check"
+            assert options["title_dir"] == window._bundle_paths()[0]
+            assert options["shader_cache_dir"] == window._bundle_paths()[1]
+            return cli.collect_readiness(**options)
+
+        monkeypatch.setattr(wsl_backend, "_invoke", invoke)
+
     built = tmp_path / "completed output"
     for path in (built / TITLE_ID / "eboot.bin", built / "shader_cache/orbitals_shaders.pack"):
         path.parent.mkdir(parents=True)
@@ -59,6 +72,7 @@ def test_verify_kit_follows_gui_output_selection(tmp_path, monkeypatch):
             window.out_edit.setText(str(directory))
             window.log_box.clear()
             window.btn_verify.click()
+            _wait_for_verification(window)
             lines = window.log_box.toPlainText().splitlines()
             for filename in ("eboot.bin", "orbitals_shaders.pack"):
                 assert any(line.strip().startswith(status) and filename in line for line in lines)
@@ -137,8 +151,25 @@ def test_offline_startup_sdk_picker_and_small_window(tmp_path, monkeypatch):
             captured.append(sdk_dir)
             return cli.collect_readiness(*paths, sdk_dir=sdk_dir)
 
-        monkeypatch.setattr(gui, "collect_readiness", check)
+        import sys
+
+        if sys.platform == "win32":
+            from builder import wsl_backend
+
+            def invoke(action, options, progress=None, cancel_file=None):
+                assert action == "check"
+                return check(
+                    options["title_dir"],
+                    options["shader_cache_dir"],
+                    sdk_dir=options["sdk_dir"],
+                )
+
+            monkeypatch.setattr(wsl_backend, "_invoke", invoke)
+        else:
+            monkeypatch.setattr(gui, "collect_readiness", check)
+
         window.btn_verify.click()
+        _wait_for_verification(window)
         assert captured == [sdk]
         window.resize(1280, 780)
         app.processEvents()
@@ -149,3 +180,16 @@ def test_offline_startup_sdk_picker_and_small_window(tmp_path, monkeypatch):
     finally:
         window.close()
         app.processEvents()
+
+
+def _wait_for_verification(window):
+    import time
+    from PyQt6.QtTest import QTest
+
+    deadline = time.monotonic() + 10
+    while window._is_busy():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Verify Kit worker timed out")
+        QTest.qWait(20)
+
+    assert "[err]" not in window.log_box.toPlainText()

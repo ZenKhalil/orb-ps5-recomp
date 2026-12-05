@@ -40,8 +40,11 @@ def image_extractions(image, write_chunks, max_bytes):
                 result.mkdir()
                 report = write_chunks(RomfsFile(stream, *toc_span), toc_span[1],
                                       RomfsFile(stream, *data_span), data_span[1], result, max_bytes)
-                if image_version(path, path.stat()) != version:
-                    raise ValueError(f'RomFS image changed during shader extraction: {path}')
+                # Reopen by name to detect replacements. Use handle metadata on
+                # both sides because Windows path and handle stat fields can differ.
+                with path.open('rb') as current:
+                    if image_version(path, os.fstat(current.fileno())) != version:
+                        raise ValueError(f'RomFS image changed during shader extraction: {path}')
                 result.rename(out)
                 return report
 

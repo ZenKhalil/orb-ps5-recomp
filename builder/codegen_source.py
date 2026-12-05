@@ -10,6 +10,14 @@ from pathlib import Path, PureWindowsPath
 from builder.romfs_image import RomfsFile, iter_romfs_files
 
 
+
+def _is_windows_reserved(name: str) -> bool:
+    checker = getattr(os.path, "isreserved", None)
+    if os.name == "nt" and checker is not None:
+        return checker(name)
+    return PureWindowsPath(name).is_reserved()
+
+
 def stage_exefs(exefs: Path, dest: Path, module_order) -> None:
     dest.mkdir()
     for name in (*module_order, "main.npdm"):
@@ -45,7 +53,7 @@ def module_source(game: Path, work: Path):
                     continue
                 member.seek(0)
                 windows_path = PureWindowsPath(name)
-                if os.name == "nt" and (":" in name or any(PureWindowsPath(p).is_reserved() for p in windows_path.parts)):
+                if os.name == "nt" and (":" in name or any(_is_windows_reserved(p) for p in windows_path.parts)):
                     raise ValueError(f"Invalid RomFS module path: {name}")
                 names.add(name)
                 path = romfs / name

@@ -30,37 +30,149 @@ def write_if_changed(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def stage_vulkan_headers(include_dir: Path, upstream: Path) -> Path:
-    include_dir.mkdir(parents=True, exist_ok=True)
-    candidates = [
-        upstream / "runtime" / "edenvk" / "deps" / "vulkan-headers" / "include" / "vulkan",
-        Path("/usr/include/vulkan"),
-    ]
-    vk_src = next((c for c in candidates if (c / "vulkan.h").is_file()), None)
-    if vk_src is None:
-        raise FileNotFoundError("Could not locate vulkan/vulkan.h")
-    dst = include_dir / "vulkan"
-    if dst.is_symlink():
-        if dst.readlink() != vk_src:
-            dst.unlink()
-            dst.symlink_to(vk_src)
-    elif not dst.exists():
-        dst.symlink_to(vk_src)
+VULKAN_REQUIRED_SYMBOLS = (
+    "VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME",
+    "VkPhysicalDeviceLineRasterizationFeaturesKHR",
+    "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR",
+    "VkPhysicalDeviceIndexTypeUint8FeaturesKHR",
+    "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR",
+    "VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME",
+)
 
-    vk_video_candidates = [
-        vk_src.parent / "vk_video",
-        Path("/usr/include/vk_video"),
-    ]
-    vv_src = next((c for c in vk_video_candidates if c.is_dir()), None)
-    if vv_src is not None:
-        vv_dst = include_dir / "vk_video"
-        if vv_dst.is_symlink():
-            if vv_dst.readlink() != vv_src:
-                vv_dst.unlink()
-                vv_dst.symlink_to(vv_src)
-        elif not vv_dst.exists():
-            vv_dst.symlink_to(vv_src)
+
+def select_vulkan_headers(upstream: Path, *, candidates=None) -> Path:
+    if candidates is None:
+        candidates = [
+            Path("/usr/local/include"),
+            upstream / "runtime/edenvk/deps/vulkan-headers/include",
+            Path("/usr/include"),
+        ]
+        if bundled := os.environ.get("ORBITALS_VULKAN_INCLUDE"):
+            candidates.insert(0, Path(bundled))
+
+    diagnostics = []
+
+    for root in candidates:
+        root = Path(root).resolve()
+        header = root / "vulkan/vulkan.h"
+        core = root / "vulkan/vulkan_core.h"
+
+        if not header.is_file() or not core.is_file():
+            diagnostics.append(f"{root}: missing Vulkan headers")
+            continue
+
+        content = core.read_text(encoding="utf-8")
+        missing = [s for s in VULKAN_REQUIRED_SYMBOLS if s not in content]
+
+        if missing:
+            diagnostics.append(f"{root}: outdated headers: {', '.join(missing)}")
+            continue
+
+        if not (root / "vk_video").is_dir():
+            diagnostics.append(f"{root}: missing vk_video headers")
+            continue
+
+        return root
+
+    raise RuntimeError(
+        "Compatible Vulkan headers not found. "
+        "Use the updated offline Builder image or install compatible Khronos headers. "
+        + "; ".join(diagnostics)
+    )
+
+
+def verify_vulkan_headers(upstream: Path, sdk_root: Path) -> Path:
+    root = select_vulkan_headers(upstream)
+    kit = sdk_root / "kit"
+    info = json.loads((kit / "kit.json").read_text(encoding="utf-8"))
+    flags = [f.replace("{kit}", str(kit)) for f in info["target_flags"]]
+
+    fixture = """
+#include <vulkan/vulkan.h>
+
+int main(void) {
+    VkPhysicalDeviceLineRasterizationFeaturesKHR line = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR
+    };
+    VkPhysicalDeviceIndexTypeUint8FeaturesKHR index = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR
+    };
+    return sizeof(line) + sizeof(index)
+        + sizeof(VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME)
+        + sizeof(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME);
+}
+"""
+
+    result = subprocess.run(
+        [
+            str(sdk_root / "tools/bin/clang"),
+            *flags,
+            "-isystem", str(root),
+            "-fsyntax-only", "-x", "c", "-"
+        ],
+        input=fixture,
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode:
+        raise RuntimeError(
+            f"Vulkan compatibility check failed for {root}: "
+            + result.stderr
+        )
+
+    return root
+
+
+def stage_vulkan_headers(include_dir: Path, upstream: Path) -> Path:
+    import hashlib
+
+    root = select_vulkan_headers(upstream)
+    include_dir.mkdir(parents=True, exist_ok=True)
+
+    digest = hashlib.sha256()
+
+    for name in ("vulkan", "vk_video"):
+        src = root / name
+        dst = include_dir / name
+
+        if dst.is_symlink():
+            if dst.readlink() != src:
+                dst.unlink()
+                dst.symlink_to(src, target_is_directory=True)
+        elif dst.exists():
+            raise RuntimeError(
+                f"Unexpected existing Vulkan staging directory: {dst}. "
+                "No files were removed."
+            )
+        else:
+            dst.symlink_to(src, target_is_directory=True)
+
+        for header in sorted(src.rglob("*.h")):
+            digest.update(header.relative_to(root).as_posix().encode("utf-8"))
+            digest.update(header.read_bytes())
+
+    write_if_changed(
+        include_dir / ".vulkan-headers.sha256",
+        digest.hexdigest() + chr(10),
+    )
+
     return include_dir
+
+
+def _atomic_tool_output(command, **kwargs):
+    command = list(command)
+    index = command.index("-o") + 1
+    target = Path(command[index])
+    temp = target.with_suffix(target.suffix + ".tmp")
+    temp.unlink(missing_ok=True)
+    command[index] = str(temp)
+    result = subprocess.run(command, **kwargs)
+    if result.returncode == 0:
+        temp.replace(target)
+    else:
+        temp.unlink(missing_ok=True)
+    return result
 
 
 def build_builtin_shaders(nvn_dir: Path, out_dir: Path) -> None:
@@ -108,7 +220,7 @@ def build_builtin_shaders(nvn_dir: Path, out_dir: Path) -> None:
             pf_src = pf_src.replace("o = vec4(c, 1.0);", "o = vec4(compose_hud(c), 1.0);", 1)
             staged_pf = out_dir / "present_ps5.frag"
             write_if_changed(staged_pf, pf_src)
-            r = subprocess.run(
+            r = _atomic_tool_output(
                 [glslang, "-V", "--target-env", "vulkan1.3", f"-I{shader_dir}", "--vn", f"{var}_spv", "-o", str(out), str(staged_pf)],
                 capture_output=True,
                 text=True,
@@ -119,7 +231,7 @@ def build_builtin_shaders(nvn_dir: Path, out_dir: Path) -> None:
         inputs = [f]
         if out.is_file() and out.stat().st_mtime >= max(p.stat().st_mtime for p in inputs):
             continue
-        r = subprocess.run(
+        r = _atomic_tool_output(
             [glslang, "-V", "--target-env", "vulkan1.3", "--vn", f"{var}_spv", "-o", str(out), str(f)],
             capture_output=True,
             text=True,
@@ -131,7 +243,7 @@ def build_builtin_shaders(nvn_dir: Path, out_dir: Path) -> None:
     if hud_frag.is_file():
         hud_out = out_dir / "orbitals_hud_frag.h"
         if not hud_out.is_file() or hud_out.stat().st_mtime < hud_frag.stat().st_mtime:
-            r = subprocess.run(
+            r = _atomic_tool_output(
                 [glslang, "-V", "--target-env", "vulkan1.3", "--vn", "orbitals_hud_frag_spv", "-o", str(hud_out), str(hud_frag)],
                 capture_output=True,
                 text=True,
@@ -150,7 +262,7 @@ def build_builtin_shaders(nvn_dir: Path, out_dir: Path) -> None:
         if fg_name in ("fg_flow.comp", "fg_warp.comp"):
             inputs.append(fg_shader_dir / "fg_scene_cut.glsl")
         if not fg_out.is_file() or fg_out.stat().st_mtime < max(p.stat().st_mtime for p in inputs):
-            r = subprocess.run(
+            r = _atomic_tool_output(
                 [glslang, "-V", "--target-env", "vulkan1.3", "--vn", f"{fg_var}_spv", "-o", str(fg_out), str(fg_src)],
                 capture_output=True,
                 text=True,
@@ -1985,7 +2097,11 @@ def build_nvn(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> Path:
     t0 = time.time()
     gen_hdr_mtimes = [p.stat().st_mtime for p in out_dir.glob("*.h") if p.is_file()]
     gen_hdr_mtimes += [p.stat().st_mtime for p in staged_dir.glob("*.h") if p.is_file()]
-    hdr_mtime = max([compat_headers_mtime(), *gen_hdr_mtimes])
+    hdr_mtime = max([
+        compat_headers_mtime(),
+        (vk_inc / ".vulkan-headers.sha256").stat().st_mtime,
+        *gen_hdr_mtimes,
+    ])
 
     def _compile_one(src: Path) -> tuple[Path, str | None]:
         rel_id = src.name if src.parent in (PS5_DIR, staged_dir) else src.relative_to(nvn_dir).as_posix().replace("/", "_")
@@ -2002,7 +2118,7 @@ def build_nvn(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> Path:
             cmd = [clangxx, *cpp_flags, "-MMD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
         else:
             cmd = [clang, *c_flags, "-MMD", "-MF", str(dep), "-c", str(src), "-o", str(obj)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = _atomic_tool_output(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             return obj, f"{src}:\n{(res.stdout + res.stderr)[-3000:]}"
         return obj, None

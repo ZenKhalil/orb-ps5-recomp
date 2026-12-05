@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from builder import __version__
+from builder import __version__, bundled_sdk
 from scripts.make_appimage import _file_sha256, stage_appdir
 
 APP = "PS5 Orbitals Builder"
@@ -72,7 +72,24 @@ def write_launcher(folder: Path, distlib: zipfile.ZipFile) -> None:
     (folder / "distlib-LICENSE.txt").write_bytes(distlib.read(license_path))
 
 
-def build(cache: Path, output: Path) -> None:
+def build(cache: Path, output: Path, *, rootfs: Path | None = None,
+          rootfs_sha256: Path | None = None, package_manifest: Path | None = None,
+          sdk_archive: Path | None = None) -> None:
+    # No-rootfs mode is retained only for the existing synthetic packaging tests.
+    # The public command-line entry always requires the complete private image.
+    digest = None
+    if rootfs is not None:
+        if rootfs_sha256 is None or package_manifest is None:
+            raise ValueError("Rootfs checksum and installed-package manifest are required.")
+        digest = rootfs_sha256.read_text(encoding="ascii").split()[0].lower()
+        if len(digest) != 64 or _file_sha256(rootfs) != digest:
+            raise ValueError("Private WSL rootfs SHA-256 mismatch.")
+        if not package_manifest.is_file() or not package_manifest.stat().st_size:
+            raise ValueError("Missing installed-package manifest.")
+        if sdk_archive is None:
+            sdk_archive = verified_download(cache, bundled_sdk.URL, bundled_sdk.DIGEST)
+        if _file_sha256(sdk_archive) != bundled_sdk.DIGEST:
+            raise ValueError("Bundled SDK SHA-256 mismatch.")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         work = Path(temp)
@@ -80,6 +97,13 @@ def build(cache: Path, output: Path) -> None:
         folder.mkdir()
         appdir = stage_appdir(work / "AppDir", bundle_sdk=False, bundle_runtime_lib=False)
         (appdir / "usr" / "share" / "orbitals-ps5-recomp").rename(folder / "project")
+        if rootfs is not None:
+            project = folder / "project"
+            shutil.copyfile(ROOT / "docs/windows-offline-release.md", project / "docs/windows-offline-release.md")
+            shutil.copyfile(rootfs, project / "wsl-rootfs.tar")
+            (project / "wsl-rootfs.tar.sha256").write_text(digest + "\n", encoding="ascii")
+            shutil.copyfile(package_manifest, project / "wsl-rootfs-packages.txt")
+            shutil.copyfile(sdk_archive, project / bundled_sdk.ARCHIVE)
         shutil.copyfile(ROOT / "scripts" / "windows_runtime_sources.txt", folder / "RUNTIME-NOTICES.txt")
         runtime = folder / "runtime"
         for line in LOCK.read_text(encoding="utf-8").splitlines():
@@ -98,14 +122,21 @@ def build(cache: Path, output: Path) -> None:
         (runtime / "python314._pth").write_bytes(b"python314.zip\r\n.\r\npackages\r\n..\\project\r\n")
         archive = Path(shutil.make_archive(str(work / "release"), "zip", work, APP))
         archive.replace(output)
+    Path(str(output) + ".sha256").write_text(
+        f"{_file_sha256(output)}  {output.name}\n", encoding="ascii")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=ROOT / "build" / "windows-downloads")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--rootfs", required=True, type=Path)
+    parser.add_argument("--rootfs-sha256", required=True, type=Path)
+    parser.add_argument("--package-manifest", required=True, type=Path)
+    parser.add_argument("--sdk-archive", type=Path, help="Use an existing verified SDK archive; otherwise download it.")
     args = parser.parse_args()
-    build(args.cache, args.out)
+    build(args.cache, args.out, rootfs=args.rootfs, rootfs_sha256=args.rootfs_sha256,
+          package_manifest=args.package_manifest, sdk_archive=args.sdk_archive)
     print(args.out)
 
 

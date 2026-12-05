@@ -45,9 +45,27 @@ def test_build_writes_selected_presets_before_packaging(tmp_path, monkeypatch, f
 
     monkeypatch.setattr(cli.subprocess, "run", run)
     monkeypatch.setattr(cli, "build_ffpkg", package)
+
+    import sys
+    if sys.platform == "win32":
+        from builder import wsl_backend
+
+        def invoke(action, options, progress=None, cancel_file=None):
+            assert action == "build"
+            assert options["framegen"] == (framegen == "1")
+            assert options["accept_bottom"] == (layout == "playstation")
+            assert options["game_language"] == int(expected_language)
+            assert options["pack_ffpkg"] is True
+            assert cancel_file is not None
+            return str(cli.run_full_build(
+                **options, progress_cb=progress
+            ))
+
+        monkeypatch.setattr(wsl_backend, "_invoke", invoke)
     app = widgets.QApplication.instance() or widgets.QApplication([])
     window = PS5OrbitalsBuilderWindow(lang="en", auto_connect_modal=False)
     try:
+        window.sdk_edit.setText(str(sdk))
         window.game_edit.setText(str(tmp_path / "game"))
         window.out_edit.setText(str(tmp_path / "output"))
         window.cover_edit.setText(str(picture))

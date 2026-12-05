@@ -78,11 +78,19 @@ def discover_entries(prog, mods: list) -> list[int]:
         return i >= 0 and spans[i][0] <= addr <= spans[i][1]
 
     found: set[int] = set()
+    total_words = sum(m.text[1] // 4 for m in mods)
+    scanned = 0
+    last_report = time.monotonic()
+    print(f"[detail] 0/{total_words} Scanning AArch64 instruction slots for additional entries: 0/{total_words:,}", flush=True)
     for m in mods:
         t0, n = m.text[0], m.text[1] // 4
         words = struct.unpack_from(f"<{n}I", m.image, t0)
         prev_covered = True
         for i, w in enumerate(words):
+            if i % 65536 == 0 and time.monotonic() - last_report >= 1:
+                count = scanned + i
+                print(f"[detail] {count}/{total_words} Scanning AArch64 instruction slots: {count:,}/{total_words:,} | {m.name}", flush=True)
+                last_report = time.monotonic()
             a = m.base + t0 + 4 * i
             if w in DISCOVER_PADDING:
                 continue
@@ -90,6 +98,8 @@ def discover_entries(prog, mods: list) -> list[int]:
             if not cov and (w in DISCOVER_MARKS or prev_covered) and (w >> 16):
                 found.add(a)
             prev_covered = cov
+        scanned += n
+        print(f"[detail] {scanned}/{total_words} Scanning AArch64 instruction slots: {scanned:,}/{total_words:,} | {m.name}", flush=True)
     return sorted(found)
 
 
@@ -110,7 +120,9 @@ def write_discovered(path: Path, key: str, entries: list[int]) -> None:
     content = f"# {key}\n" + "".join(f"{e:x}\n" for e in entries)
     if not path.is_file() or path.read_text(encoding="utf-8") != content:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(content, encoding="utf-8", newline="\n")
+        tmp.replace(path)
 
 
 def generate_c(
@@ -208,6 +220,7 @@ def _generate_c(
         merged_path.write_text("".join(f"{a:x}\n" for a in sorted(combined_hints)), encoding="utf-8", newline="\n")
         print(f"[gen] Staged {len(combined_hints)} combined AOT hints -> {merged_path}")
 
+    print("[detail] 0/0 Preparing second analysis pass and C generation...", flush=True)
     print(f"[gen] Generating Orbitals C code with CODE_BASE=0x{PS5_CODE_BASE:X} -> {gen_dir}")
     old_argv = sys.argv
     try:
@@ -565,7 +578,9 @@ def stage_ps5_module_c(build_dir: Path, game_data: Path) -> tuple[Path, Path]:
         bf.write(ent_off_vals.tobytes())
         bf.write(ent_fn_vals.tobytes())
     tmp_bin.replace(ent_bin)
-    mod_out.write_text("".join(out_lines), encoding="utf-8", newline="\n")
+    mod_tmp = mod_out.with_suffix(".c.tmp")
+    mod_tmp.write_text("".join(out_lines), encoding="utf-8", newline="\n")
+    mod_tmp.replace(mod_out)
     print(
         f"[mod] Wrote {ent_bin} ({ent_bin.stat().st_size / (1024*1024):.1f} MiB) & {mod_out.name} "
         f"({mod_out.stat().st_size / (1024*1024):.1f} MiB) in {time.time() - t0:.1f}s (-85.7 MiB from eboot.bin)"
@@ -708,14 +723,20 @@ def compile_code_archive(
             return obj, None
         tier = hot_tiers.get(src.name)
         flags = superhot_flags if tier == "O3" else (hot_flags if tier == "O2" else base_flags)
-        cmd = [clang, *flags, "-c", str(src), "-o", str(obj)]
+        tmp_obj = obj.with_suffix(".o.tmp")
+        tmp_obj.unlink(missing_ok=True)
+        cmd = [clang, *flags, "-c", str(src), "-o", str(tmp_obj)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
+            tmp_obj.unlink(missing_ok=True)
             return obj, f"{src.name}:\n{(res.stdout + res.stderr)[-2000:]}"
+        tmp_obj.replace(obj)
         return obj, None
 
     objs: list[Path] = []
     print(f"[cc] Cross-compiling {total} generated C files for PS5 (-O{opt}, identity cpu.h, no unwind, jobs={jobs})...")
+    print(f"[cc] 0/{total} (starting compilation)", flush=True)
+    last_report = t0
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         futs = [ex.submit(_compile_one, s) for s in srcs]
         for fut in concurrent.futures.as_completed(futs):
@@ -725,8 +746,9 @@ def compile_code_archive(
                 failed.append(err)
             else:
                 objs.append(obj)
-            if done % 50 == 0 or done == total:
-                elapsed = time.time() - t0
+            if done % 50 == 0 or done == total or time.time() - last_report >= 3:
+                last_report = time.time()
+                elapsed = last_report - t0
                 rate = done / max(elapsed, 0.1)
                 eta = (total - done) / max(rate, 0.01)
                 print(f"  [cc] {done}/{total} ({elapsed:.0f}s elapsed, ~{eta:.0f}s left)", flush=True)

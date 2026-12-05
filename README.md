@@ -34,7 +34,7 @@
 | **All-in-One `.ffpkg` (ShadowMountPlus)** | Packs the entire read-only title into a single FreeBSD UFS2 image (`PPSA99201.ffpkg`) using bundled **`tools/ufs2tool/UFS2Tool.dll`** (BSD-2-Clause, `newfs -b 65536 -f 65536` + mandatory `fsck_ufs -nf` verification). Mounted read-only at `/app0` (`eboot.bin`, `sce_module/`, `sce_sys/`, `exefs/`, `romfs/`, `ent_table.bin`, `orbitals_shaders.pack`, `pipeline_seed.tsv`, and default `Orbitals.ini`), while `/data/orbitals-ps5/` keeps `saves/`, `radv-shader-cache/`, `logs/`, and `Orbitals.ini` writable. **100% backward-compatible with loose-folder installs.** |
 | **In-Game `L3 + R3` 3-Mode HUD** | 100% English ASCII overlay cycling `OFF` → **`MINI`** (ultra-compact 1-line pill: `★ 60.0 FG2X \| AUD OK \| 1440P`) → **`COMPACT`** (frametime graph + DMEM/FMEM + live resolution badge) → **`CONTROL DECK`** (`FrameGen 2×` live, `Resolution` `AUTO/540P–1080P` live + `1440P/4K EXP (RESTART)`, `Upscaler` `Standard/Sharp CAS/FSR1 EASU`, `Sharpness`, `Target FPS (LOCKED)` at `30 FPS (60 FG2X)`), auto-saving to `/data/orbitals-ps5/Orbitals.ini`. |
 | **Desktop Builder** | English and Spanish GUI for selecting game files, preparing artwork, checking the SDK, and building or deploying a title. See the [desktop quick start](#desktop-builder-quick-start) for each platform. |
-| **Bundled tools** | Includes the recompiler sources, .nup reader, shader translator, UFS2 packager and pipeline seed. The PS5 SDK and host build tools are supplied separately. |
+| **Bundled tools** | Includes the recompiler sources, .nup reader, shader translator, UFS2 packager and pipeline seed. The Windows offline preview includes a Linux SDK and prepared host tools; native Linux/macOS require separate compatible tools. |
 | **Game input** | A decrypted `.nup` or an extracted game folder works without a key file. Raw `.nsp` and `.xci` require a separate extractor and keys. See [Choose your game input](#2-choose-your-game-input). |
 | **Auto-Sized 4K PS5 Artwork** | Automatically generates `icon0.png` (512×512), `pic0.dds` & `pic1.dds` (3840×2160 `DX10 BC7_UNORM`), and `param.json` (`PPSA99201`) from your Cover image (local file or URL) and transparent PNG Logo (both required in the Builder GUI). |
 | **Static Recompiled Binary** | Fully static link without `dlopen` (`swr_module_static`), `CODE_BASE = 0x40000000` (`1 GiB`), AOT auto-discovery + address-range PGO (`-O3 -mavx2` inline FMA3/SIMD), and offloaded `ent_table.bin` (`32.8 MiB`, 4.30M entries) keeping `eboot.bin` lean (`-85.7 MiB`). |
@@ -87,15 +87,30 @@
 
 ### 1. Open the Builder
 
-These steps use this fork’s desktop preview. Choose the file for your computer from the supplied review files, or from [this fork’s releases](https://github.com/ZenKhalil/orb-ps5-recomp/releases) once published. The [original upstream Linux release](https://github.com/Cloudiny/orb-ps5-recomp/releases/tag/v0.2.1-ps5) has an earlier interface.
+See [this fork’s releases](https://github.com/ZenKhalil/orb-ps5-recomp/releases) for available assets. The Windows offline preview is based on the v0.2.1 desktop preview source; the core version displayed by the Builder remains 0.2.1. Linux and macOS instructions below refer to their existing platform packages, not newly validated builds of this preview.
 
 | Computer | Steps |
 |---|---|
 | Apple Silicon Mac, macOS 14.4+ | Extract `PS5OrbitalsBuilder-v0.2.1-macos-arm64.zip`, move **PS5 Orbitals Builder.app** to Applications, and double-click it. Python and Qt are included. The preview is ad-hoc signed. A downloaded copy may be blocked by Gatekeeper pending Developer ID signing and notarization. |
-| Windows x64 | Right-click `PS5OrbitalsBuilder-v0.2.1-windows-x64.zip` and choose **Extract All**. Open the extracted folder and double-click **PS5 Orbitals Builder.exe**. Keep the executable, `runtime`, and `project` together. Python and Qt are included. |
+| Windows x64 | Download the Windows offline preview ZIP from the release and choose **Extract All**. Open the extracted folder and double-click **PS5 Orbitals Builder.exe**. Keep the executable, `runtime`, and `project` together. Python and Qt are included. |
 | Linux x86-64 | Install Python 3, PyQt6, and Pillow. Open a terminal in the download folder, run `chmod +x PS5OrbitalsBuilder-v0.2.1-linux-x64.AppImage`, then `./PS5OrbitalsBuilder-v0.2.1-linux-x64.AppImage`. |
 
-You can open the desktop app, review settings, and run **Verify Kit** before connecting a PS5. Linux x86-64 is the documented host for a full title build. A Linux SDK contains Linux executables. If that is the kit you have, run the Linux build instructions on a Linux x86-64 system. Full title builds on native macOS and Windows are unverified.
+You can open the desktop app, review settings, and run **Verify Kit** before connecting a PS5. The Windows GUI runs compilation in a dedicated, automatically imported x86-64 WSL2 distribution. Native macOS title builds remain unverified.
+
+#### Windows offline preview: quick start
+
+**Requires:** x64 Windows 10/11 with working WSL2, hardware virtualization enabled, and a local writable drive (NTFS recommended). Allow at least 60 GiB of free space for the input, intermediate files, SDK and final package; actual usage varies. The private WSL filesystem is stored under `%LOCALAPPDATA%/OrbitalsBuilder/WSL` unless configured otherwise, so allow free space there as well.
+
+1. Extract the **entire** Windows offline ZIP. Keep `PS5 Orbitals Builder.exe`, `project/` and `runtime/` together. Do not launch the EXE from inside the ZIP.
+2. Launch **PS5 Orbitals Builder.exe**. Leave the SDK field empty to use the included Linux SDK. Select a writable output folder.
+3. Click **Verify Kit**. The first verification imports the bundled Linux filesystem into a private WSL2 distribution named `OrbitalsBuilder-v2`, checks dependencies, and verifies/extracts the SDK. It may take some time. No personal Ubuntu, Docker or Podman distribution is selected or altered. Later starts reuse the private environment. Previous private Builder distributions are preserved. The bundled environment includes Khronos Vulkan Headers v1.4.321 and all required Linux build dependencies.
+4. Choose your decrypted `.nup` or extracted game folder, cover and transparent logo. **Apply Artwork** runs asynchronously using the private Linux native BC7 encoder. Select resolution and other presets; click **Build PS5**.
+5. Follow the Activity log, estimated overall bar, current-operation bar, elapsed time and last-output indicator. Extraction and compilation use measured counters; phases with unknown totals are indeterminate. Use **Interrupt build** to keep reusable work or discard Builder-owned incomplete files. To resume, use the same inputs/settings/output and click **Build PS5** again. Some incomplete phases restart; an existing completed `.ffpkg` is protected from cancellation cleanup.
+6. After a successful build, use the resulting `PPSA99201.ffpkg` with the compatible mount software on your PS5, or deploy through the Builder. Keep personal game files and packages private.
+
+The archive includes Python/Qt for Windows, a prepared Linux filesystem, Python/Pillow/Zstandard, GCC/G++, Vulkan headers, glslang, SPIR-V tools, .NET 10 and a Linux PS5 SDK. Once WSL2 is operational, the intended build path does not need separate SDK or Linux package downloads. A machine without the Windows WSL engine must enable/install WSL2 first (administrator approval, internet for OS installation and reboot may be required); see [Microsoft's WSL installation guide](https://learn.microsoft.com/windows/wsl/install). Automatic OS feature installation is not included. Do not unregister unrelated WSL distributions to troubleshoot.
+
+**Preview status:** private WSL import and Verify Kit have been demonstrated; the original Linux/WSL pipeline completed a verified package. End-to-end compilation and interruption/resume through this exact consolidated Windows release, clean-machine setup, and console gameplay require acceptance testing. Older Windows regression tests are being reconciled with the asynchronous backend.
 
 ### 2. Choose your game input
 
@@ -111,8 +126,8 @@ Keep keys, game files and resulting game packages on your own system.
 
 ### 3. Check the build tools
 
-1. Obtain a compatible local **PS5 homebrew SDK** for your build host. In **PS5 homebrew SDK folder**, select the directory containing `kit/` and `tools/`.
-2. On the Linux build host, install a C/C++ toolchain (`gcc` and `g++`), glslang, SPIR-V Tools (`spirv-val` and `spirv-opt`), and the .NET 10 runtime. Use a writable **Output Folder** on a drive with room for the files below.
+1. On the packaged Windows Builder, leave the SDK field empty. On other platforms, obtain a compatible local **PS5 homebrew SDK** for your build host. In **PS5 homebrew SDK folder**, select the directory containing `kit/` and `tools/`.
+2. For a separate native Linux build host, install a C/C++ toolchain (`gcc` and `g++`), Vulkan development headers (for Ubuntu/Debian: `libvulkan-dev`), glslang, SPIR-V Tools (`spirv-val` and `spirv-opt`), and the .NET 10 runtime. The Windows offline preview bundles these. Use a writable **Output Folder** on a drive with room for the files below.
 3. Click **Verify Kit** and read the log. Check the SDK and bundled sources first. The executable and shaders are generated during the build, so **NOT BUILT** for these items is normal on first launch.
 
 ### 4. Build first, deploy when ready
@@ -133,12 +148,12 @@ Keep keys, game files and resulting game packages on your own system.
 
 ### Package the Builder from source
 
-Run the command for your target from the repository root. Packaging the desktop tool does not require game files, keys, or the PS5 SDK. Each command writes its release file under `out/`.
+Run the command for your target from the repository root. Packaging never requires game files or keys. The Windows offline asset additionally requires a clean prepared WSL image and verified redistributable SDK archive. Each command writes its release file under `out/`.
 
 | Target | Packaging host and tools | Command |
 |---|---|---|
 | macOS ARM64 ZIP | Apple Silicon Mac, Xcode Command Line Tools, Python 3.11+ and Pillow | `python3 scripts/make_macos_release.py` |
-| Windows x64 ZIP | Python 3.10+, Pillow, and `lief==0.17.6` | `python scripts/make_windows_builder.py` |
+| Windows x64 offline ZIP | Windows x64, WSL2 for image preparation, Python 3.13+, Pillow, and `lief==0.17.6` | See [Windows release developer guide](docs/windows-offline-release.md). |
 | Linux x64 AppImage | Linux x86-64, Python 3, Pillow, `appimagetool` and `unsquashfs` | `python3 scripts/make_appimage.py` |
 
 The macOS and Windows packaging scripts download pinned runtime dependencies. To verify a download against its accompanying `.sha256`, use `shasum -a 256 -c FILENAME.sha256` on macOS or `sha256sum -c FILENAME.sha256` on Linux. On Windows, use `Get-FileHash .\FILENAME.zip -Algorithm SHA256` in PowerShell and compare the hash with the one in `FILENAME.zip.sha256`.

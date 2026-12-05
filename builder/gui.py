@@ -8,14 +8,18 @@ import argparse
 import os
 import sys
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from builder import BUILDER_ICON, PROJECT_ROOT, TITLE_ID, __version__
+from builder.build_cancel import BuildCancelled, CancelRequest
 from builder.artwork import ArtworkOptions, generate_orbitals_artwork
 from builder.bc7_dds import generate_ps5_home_dds
+from builder.progress_detail import detail_from_message
+from builder.artwork_task import generate_artwork as run_artwork
 from builder.cli import (
     collect_readiness,
     default_shaders_dir,
@@ -31,6 +35,9 @@ from builder.ftp_deploy import (
     deploy_full_title,
     detect_ps5_storage,
 )
+
+if sys.platform == "win32":
+    from builder.wsl_backend import collect_readiness, run_full_build, generate_artwork as run_artwork
 
 # Retro-anime cosmic HUD palette (exact match to ps5/orbitals_hud_ps5.c)
 THEME_QSS = """
@@ -589,6 +596,7 @@ def _build_qt_classes() -> Any:
         progress = pyqtSignal(int, str)
         finished_ok = pyqtSignal(object)
         failed = pyqtSignal(str)
+        cancelled = pyqtSignal(str)
 
         def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
             super().__init__()
@@ -603,6 +611,8 @@ def _build_qt_classes() -> Any:
             try:
                 res = self._fn(*self._args, **self._kwargs)
                 self.finished_ok.emit(res)
+            except BuildCancelled as exc:
+                self.cancelled.emit(str(exc))
             except Exception as exc:
                 self.failed.emit(str(exc))
 
@@ -758,6 +768,7 @@ def _build_qt_classes() -> Any:
             self._worker: TaskWorker | None = None
             self._connected = False
             self._task_result_pending = False
+            self._cancel_request = None
             self._ps5_host = os.environ.get("PS5_HOST", "")
             self._ps5_port = int(os.environ.get("PS5_PORT", "2121"))
             self._storage_targets: list[PS5StorageTarget] = default_storage_targets()
@@ -773,6 +784,11 @@ def _build_qt_classes() -> Any:
                 self.resize(min(1340, available.width()), min(820, available.height() - 40))
             self.setWindowIcon(QIcon(str(BUILDER_ICON)))
             self._build_ui()
+            self._activity_started = 0.0
+            self._activity_last_output = 0.0
+            self._activity_timer = QTimer(self)
+            self._activity_timer.setInterval(1000)
+            self._activity_timer.timeout.connect(self._refresh_activity_clock)
             self._apply_lang()
             self._refresh_tree()
             self._refresh_status_card()
@@ -917,6 +933,20 @@ def _build_qt_classes() -> Any:
             self.progress_bar.setFormat("%p%")
             self.progress_bar.hide()
             rl.addWidget(self.progress_bar)
+            self.detail_label = QLabel()
+            self.detail_label.setWordWrap(True)
+            self.detail_label.hide()
+            rl.addWidget(self.detail_label)
+            self.detail_bar = QProgressBar()
+            self.detail_bar.setObjectName("BuildProgress")
+            self.detail_bar.setRange(0, 100)
+            self.detail_bar.setFormat("%p%")
+            self.detail_bar.hide()
+            rl.addWidget(self.detail_bar)
+            self.activity_clock = QLabel()
+            self.activity_clock.setWordWrap(True)
+            self.activity_clock.hide()
+            rl.addWidget(self.activity_clock)
 
             # Bottom Action Bar
             self.action_bar = QBoxLayout(QBoxLayout.Direction.LeftToRight)
@@ -935,6 +965,10 @@ def _build_qt_classes() -> Any:
             tools_row.addWidget(self.btn_ftp_only)
             build_row.addWidget(self.btn_build_deploy)
             build_row.addWidget(self.btn_build)
+            self.btn_cancel_build = QPushButton("Interrupt build")
+            self.btn_cancel_build.clicked.connect(self._on_cancel_build)
+            self.btn_cancel_build.hide()
+            build_row.addWidget(self.btn_cancel_build)
             self.action_bar.addLayout(tools_row)
             self.action_bar.addLayout(build_row)
             rl.addLayout(self.action_bar)
@@ -1331,7 +1365,11 @@ def _build_qt_classes() -> Any:
             self.game_edit.setPlaceholderText(t["ph_game_input"])
             self.lbl_sdk.setText(t["lbl_sdk"])
             self.btn_sdk.setText(t["btn_browse"])
-            self.sdk_edit.setPlaceholderText(t["ph_sdk"])
+            hint = t["ph_sdk"]
+            if sys.platform == "win32" and (PROJECT_ROOT / "ps5-kit-v1.tar.zst").is_file():
+                hint = ("Deja el campo vacío para usar el SDK incluido" if self._lang == "es"
+                        else "Leave blank to use the included SDK")
+            self.sdk_edit.setPlaceholderText(hint)
             self.btn_browse_game.setText(t["btn_browse_file"])
             self.btn_browse_gdir.setText(t["btn_browse_folder"])
             self.lbl_output_dir.setText(t["lbl_output_dir"])
@@ -1393,6 +1431,7 @@ def _build_qt_classes() -> Any:
             self.btn_verify.setText(t["btn_verify"])
             self.btn_ftp_only.setText(t["btn_ftp_only"])
             self.btn_build.setText(t["btn_build"])
+            self.btn_cancel_build.setText("Interrumpir compilación" if self._lang == "es" else "Interrupt build")
             self.btn_build_deploy.setText(t["btn_build_deploy"])
             if not self.log_box.toPlainText().strip():
                 self._log(t["log_ready"])
@@ -1554,25 +1593,40 @@ def _build_qt_classes() -> Any:
             return title_dir, shader_dir
 
         def _on_apply_artwork(self) -> None:
+            if self._is_busy():
+                return
             cover_txt = self.cover_edit.text().strip()
             if not cover_txt or not Path(cover_txt).is_file():
                 QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_art"])
                 return
-            try:
-                title_dir, _ = self._bundle_paths()
-                sce_sys = title_dir / "sce_sys"
-                sce_sys.mkdir(parents=True, exist_ok=True)
-                logo_txt = self.logo_edit.text().strip()
-                logo_path = Path(logo_txt) if logo_txt and Path(logo_txt).is_file() else None
-                opts = ArtworkOptions(cover_image=Path(cover_txt), logo_image=logo_path)
-                generate_orbitals_artwork(sce_sys, options=opts)
-                generate_ps5_home_dds(sce_sys, options=opts)
-                for stale in ("pic0.png", "pic1.png"):
-                    (sce_sys / stale).unlink(missing_ok=True)
-                self._update_art_preview(sce_sys / "icon0.png")
-                self._log(f"[ok] Applied auto-sized PS5 artwork -> {sce_sys} (icon0.png + pic0.dds + pic1.dds)")
-            except Exception as exc:
-                self._log(f"[err] Artwork failed: {exc}")
+            title_dir, _ = self._bundle_paths()
+            cover_path = Path(cover_txt)
+            logo_txt = self.logo_edit.text().strip()
+            logo_path = Path(logo_txt) if logo_txt and Path(logo_txt).is_file() else None
+            self._set_busy(True, label="Artwork / Arte...")
+            self._log(f"[art] Generating artwork -> {title_dir / 'sce_sys'}")
+
+            def work():
+                return run_artwork(title_dir, cover_path, logo_path,
+                                   progress_cb=worker.emit_progress)
+
+            worker = TaskWorker(work)
+            self._worker = worker
+            worker.progress.connect(self._on_progress)
+            worker.finished_ok.connect(self._on_artwork_done)
+            worker.failed.connect(self._on_artwork_failed)
+            worker.start()
+
+        def _on_artwork_done(self, sce_sys: Any) -> None:
+            # QPixmap and every widget update stay on the GUI thread.
+            self._update_art_preview(Path(sce_sys) / "icon0.png")
+            self.progress_bar.setValue(100)
+            self.progress_bar.setFormat("100% · OK")
+            self._set_busy(False)
+            self._log(f"[ok] Applied auto-sized PS5 artwork -> {sce_sys} (icon0.png + pic0.dds + pic1.dds)")
+
+        def _on_artwork_failed(self, err: str) -> None:
+            self._on_task_failed(f"Artwork failed: {err}")
 
         def _is_busy(self) -> bool:
             return self._task_result_pending or (self._worker is not None and self._worker.isRunning())
@@ -1586,6 +1640,12 @@ def _build_qt_classes() -> Any:
 
         def _set_busy(self, busy: bool, *, label: str = "") -> None:
             self._task_result_pending = busy
+            if not busy:
+                self.btn_cancel_build.hide()
+                self._cancel_request = None
+            self.detail_label.hide()
+            self.detail_bar.hide()
+            self._overall_stage = ""
             for w in (
                 self.stack,
                 self.btn_es,
@@ -1603,21 +1663,91 @@ def _build_qt_classes() -> Any:
                 self.progress_bar.setValue(2)
                 self.progress_bar.setFormat(f"%p% · {label}" if label else "%p%")
                 self.progress_bar.show()
+                self._activity_started = self._activity_last_output = time.monotonic()
+                self._refresh_activity_clock()
+                self.activity_clock.show()
+                self._activity_timer.start()
+            else:
+                self._activity_timer.stop()
+                self.activity_clock.hide()
+
+        def _refresh_activity_clock(self) -> None:
+            now = time.monotonic()
+            def duration(seconds):
+                seconds = max(0, int(seconds))
+                return f"{seconds // 3600:02d}:{(seconds // 60) % 60:02d}:{seconds % 60:02d}"
+            elapsed = duration(now - self._activity_started)
+            quiet = duration(now - self._activity_last_output)
+            if self._lang == "es":
+                text = f"Tiempo: {elapsed} | Última salida: hace {quiet} | Progreso estimado"
+            else:
+                text = f"Elapsed: {elapsed} | Last output: {quiet} ago | Estimated progress"
+            self.activity_clock.setText(text)
 
         def _on_progress(self, pct: int, msg: str) -> None:
+            if msg.startswith("[ftp]"):
+                self.btn_cancel_build.hide()
             self.progress_bar.show()
-            self.progress_bar.setValue(max(0, min(100, pct)))
-            short = msg if len(msg) <= 78 else (msg[:75] + "...")
+            self._activity_last_output = time.monotonic()
+            self._refresh_activity_clock()
+            self.progress_bar.setValue(max(self.progress_bar.value(), min(100, pct)))
+            detail = detail_from_message(msg)
+            stage = msg.strip()
+            if stage.startswith(tuple(f"[{i}/7]" for i in range(1, 8))):
+                self._overall_stage = stage
+            if detail is not None:
+                done, total, description = detail
+                self.detail_label.setText(description)
+                if total > 0:
+                    self.detail_bar.setRange(0, 1000)
+                    self.detail_bar.setTextVisible(True)
+                    self.detail_bar.setValue(int(1000 * done / total))
+                    self.detail_bar.setFormat(f"{100 * done / total:.1f}%")
+                else:
+                    self.detail_bar.setRange(0, 0)
+                    self.detail_bar.setTextVisible(False)
+                self.detail_label.show()
+                self.detail_bar.show()
+                if "[detail] " in msg:
+                    msg = description
+            if pct >= 100:
+                self.detail_label.hide()
+                self.detail_bar.hide()
+            text = self._overall_stage or msg
+            short = text if len(text) <= 78 else (text[:75] + "...")
             self.progress_bar.setFormat(f"%p% · {short}")
             if msg:
                 self._log(msg)
 
         def _on_verify(self) -> None:
+            if self._is_busy():
+                return
+            if os.name == "nt":
+                title_dir, shader_dir = self._bundle_paths()
+                sdk_dir = self._selected_sdk()
+                self._set_busy(True, label="Verify / initialize private WSL2...")
+                self._log("[WSL2] Checking private build environment; first use may import the bundled filesystem.")
+                def check_private():
+                    return collect_readiness(title_dir, shader_dir, sdk_dir=sdk_dir,
+                                             progress_cb=worker.emit_progress)
+                worker = TaskWorker(check_private)
+                self._worker = worker
+                worker.progress.connect(self._on_progress)
+                worker.finished_ok.connect(self._on_verify_done)
+                worker.failed.connect(self._on_task_failed)
+                worker.start()
+                return
             try:
                 report = collect_readiness(*self._bundle_paths(), sdk_dir=self._selected_sdk())
                 self._log(format_readiness(report, lang=self._lang))
             except Exception as exc:
                 self._log(f"[err] Verify Kit failed: {exc}")
+
+        def _on_verify_done(self, report: Any) -> None:
+            self.progress_bar.hide()
+            self._set_busy(False)
+            self._log(format_readiness(report, lang=self._lang))
+            self._log("[ok] Private WSL2 environment verified.")
 
         def _on_deploy_only(self) -> None:
             if self._is_busy():
@@ -1628,6 +1758,9 @@ def _build_qt_classes() -> Any:
                 QMessageBox.warning(self, TITLE_ID, UI_STRINGS[self._lang]["err_no_ip"])
                 return
             title_dir, shader_dir = self._bundle_paths()
+            if (title_dir.parent / ".orbitals-build-session.json").is_file():
+                QMessageBox.warning(self, TITLE_ID, "This output has an incomplete build. Resume the build or select a verified output folder before deployment.")
+                return
             ffpkg_path = title_dir.parent / f"{TITLE_ID}.ffpkg"
             game_txt = self.game_edit.text().strip()
             game_input = Path(game_txt) if game_txt else None
@@ -1700,6 +1833,13 @@ def _build_qt_classes() -> Any:
             use_ffpkg = self.chk_ffpkg.isChecked()
             resolution = str(self.res_combo.currentData())
             self._set_busy(True, label="PS5 Build...")
+            cancel_request = CancelRequest() if sys.platform == "win32" else None
+            self._cancel_request = cancel_request
+            if cancel_request is not None:
+                self.btn_cancel_build.setEnabled(True)
+                self.btn_cancel_build.show()
+            if (title_dir.parent / ".orbitals-build-session.json").is_file():
+                self._log("[resume] Checking reusable build files; incomplete stages will be retried.")
             self._log(f"[build] Starting PS5 build -> {title_dir} (shaders={build_shaders})...")
 
             worker_ref: list[TaskWorker] = []
@@ -1723,7 +1863,11 @@ def _build_qt_classes() -> Any:
                     game_language=game_language,
                     lang=language,
                     progress_cb=lambda pct, msg: w.emit_progress(int(pct * scale), msg),
+                    **({"cancel_request": cancel_request} if cancel_request is not None else {}),
                 )
+                if cancel_request is not None and not cancel_request.finish_build():
+                    w.emit_progress(100, "[ok] Build finished before interruption; FTP deployment skipped.")
+                    return resolved_game
                 if deploy_after:
                     w.emit_progress(90, f"[ftp] Uploading to PS5 ({storage_root})...")
                     if use_ffpkg:
@@ -1755,8 +1899,47 @@ def _build_qt_classes() -> Any:
             self._worker = worker
             worker.progress.connect(self._on_progress)
             worker.finished_ok.connect(self._on_build_done)
+            worker.cancelled.connect(self._on_build_cancelled)
             worker.failed.connect(self._on_task_failed)
             worker.start()
+
+        def _on_cancel_build(self) -> None:
+            request = self._cancel_request
+            if request is None:
+                return
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("Interrupt build")
+            dialog.setText("Stop the current build?")
+            dialog.setInformativeText(
+                "Keep progress: reuse verified extraction and completed compilation work next time. "
+                "Interrupted operations may need to restart.\n\n"
+                "Discard progress: remove incomplete folders owned by this build session. "
+                "Pre-existing files and published packages are not selected for deletion. "
+                "The build must stop before cleanup begins.")
+            keep = dialog.addButton("Stop and keep progress", QMessageBox.ButtonRole.AcceptRole)
+            discard = dialog.addButton("Stop and discard progress", QMessageBox.ButtonRole.DestructiveRole)
+            cont = dialog.addButton("Continue building", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(cont)
+            dialog.setEscapeButton(cont)
+            dialog.exec()
+            clicked = dialog.clickedButton()
+            if clicked not in (keep, discard):
+                return
+            try:
+                accepted = request.request("keep" if clicked is keep else "discard")
+            except OSError as exc:
+                self._log(f"[err] Unable to request interruption: {exc}")
+                return
+            if accepted:
+                self.btn_cancel_build.setEnabled(False)
+                self._log("[cancel] Interruption requested. Waiting for build processes to stop...")
+            else:
+                self._log("[cancel] Build already finished or interruption already requested.")
+
+        def _on_build_cancelled(self, message: str) -> None:
+            self.progress_bar.hide()
+            self._set_busy(False)
+            self._log(f"[cancel] {message}")
 
         def _on_build_done(self, _res: Any) -> None:
             self.progress_bar.setValue(100)

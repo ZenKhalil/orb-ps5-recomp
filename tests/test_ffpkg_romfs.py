@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,7 @@ def test_package_contains_runtime_romfs(tmp_path, package_inputs, layout):
         (game / "metadata").write_bytes(b"META")
         (game / "exefs/main.npdm").unlink()
         try:
-            (game / "exefs/main.npdm").symlink_to("../metadata")
+            (game / "exefs/main.npdm").symlink_to(Path("..") / "metadata")
             (game / "romfs.bin").symlink_to("packed")
             (tmp_path / "selected").symlink_to(game, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
@@ -67,4 +68,29 @@ def test_empty_romfs_image_keeps_existing_package(tmp_path, package_inputs):
     image.write_bytes(b"previous package")
     with pytest.raises(ValueError, match="romfs.bin"):
         build_ffpkg(title, game_dir=game, out_ffpkg=image, dotnet=sys.executable)
+    assert image.read_bytes() == b"previous package"
+
+
+def test_broken_exefs_link_keeps_existing_package(tmp_path, package_inputs):
+    title, game = package_inputs
+    (game / "romfs.bin").write_bytes(b"ROMFS")
+    metadata = game / "exefs/main.npdm"
+    metadata.unlink()
+
+    try:
+        metadata.symlink_to("missing-metadata")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    image = tmp_path / "game.ffpkg"
+    image.write_bytes(b"previous package")
+
+    with pytest.raises(FileNotFoundError, match="Unresolvable symbolic link"):
+        build_ffpkg(
+            title,
+            game_dir=game,
+            out_ffpkg=image,
+            dotnet=sys.executable,
+        )
+
     assert image.read_bytes() == b"previous package"

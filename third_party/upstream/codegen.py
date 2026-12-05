@@ -8,7 +8,7 @@ codegen: analysis -> C.
   - fallback interpreter from the same a64.py templates
   - output split into chunks so they compile in parallel
 """
-import array, bisect, sys
+import array, bisect, sys, time
 from pathlib import Path
 import a64
 from a64 import lit, TABLE
@@ -125,6 +125,7 @@ class Program:
 
     # --------------------------------------------------------------------------
     def analyze(self, say=print):
+        say("[detail] 0/0 Collecting AArch64 function entry points...")
         starts = {}      # addr -> end, None = needs exploring
         for m in self.mods:
             t0 = m.base + m.text[0]; t1 = t0 + m.text[1]
@@ -160,7 +161,14 @@ class Program:
         work = [a for a, e in starts.items() if not e]
         extra_entries = set()
         seen_seed = set()
+        say(f"[detail] 0/0 Exploring entry points: {len(work):,} initial candidates")
+        seed_iterations = 0
+        last_report = time.monotonic()
         while work:
+            seed_iterations += 1
+            if seed_iterations % 256 == 0 and time.monotonic() - last_report >= 1:
+                say(f"[detail] 0/0 Exploring entry points: {len(seen_seed):,} visited | {len(work):,} queued | {len(funcs):,} functions found")
+                last_report = time.monotonic()
             a = work.pop()
             if a in seen_seed or a & 3: continue
             seen_seed.add(a)
@@ -178,7 +186,10 @@ class Program:
         while changed and rounds < 8:
             changed = False; rounds += 1
             new = []; added = []
-            for f in pending:
+            total_pending = len(pending)
+            say(f"[detail] 0/{total_pending} Analysing branches (pass {rounds}/8): 0/{total_pending:,} functions")
+            last_report = time.monotonic()
+            for index, f in enumerate(pending, 1):
                 for x in f.addrs:
                     w, r = self.decode_cf(x)
                     if isinstance(r, tuple) and r[0] in ('bl', 'b', 'bc'):
@@ -191,16 +202,28 @@ class Program:
                                 continue
                             if r[0] == 'bl': new.append(t)
                             elif t < f.start or t > f.addrs[-1]: new.append(t)
-            for a in new:
+                if index == total_pending or (index % 128 == 0 and time.monotonic() - last_report >= 1):
+                    say(f"[detail] {index}/{total_pending} Analysing branches (pass {rounds}/8): {index:,}/{total_pending:,} functions")
+                    last_report = time.monotonic()
+            total_new = len(new)
+            if total_new:
+                say(f"[detail] 0/{total_new} Exploring branch candidates (pass {rounds}/8): 0/{total_new:,}")
+            last_report = time.monotonic()
+            for index, a in enumerate(new, 1):
+                if index == total_new or (index % 128 == 0 and time.monotonic() - last_report >= 1):
+                    say(f"[detail] {index - 1}/{total_new} Exploring branch candidates (pass {rounds}/8): {index - 1:,}/{total_new:,}")
+                    last_report = time.monotonic()
                 if a in funcs or a in seen_seed: continue
                 seen_seed.add(a)
                 addrs = self.explore(a, known, None)
                 if addrs:
                     nf = Func(a, addrs, self.mod_of(a)); funcs[a] = nf; known.add(a); added.append(nf); changed = True
+            if total_new:
+                say(f"[detail] {total_new}/{total_new} Exploring branch candidates (pass {rounds}/8): {total_new:,}/{total_new:,}")
             pending = added
         self.funcs = funcs
         self.extra_entries = extra_entries
-        self.compute_leaders()
+        self.compute_leaders(say)
         ni = sum(len(f.addrs) for f in funcs.values())
         say('Functions: %d  instructions: %d' % (len(funcs), ni))
         return funcs
@@ -233,9 +256,14 @@ class Program:
                 if len(seen) > 200000: break
         return sorted(seen)
 
-    def compute_leaders(self):
+    def compute_leaders(self, say=None):
+        if say is None:
+            say = lambda _msg: None
         entry_points = sorted(self.extra_entries | self.hints)
-        for f in self.funcs.values():
+        total = len(self.funcs)
+        say(f"[detail] 0/{total} Building control-flow blocks: 0/{total:,} functions")
+        last_report = time.monotonic()
+        for index, f in enumerate(self.funcs.values(), 1):
             s = f.aset
             L = {f.start}
             prev_term = False
@@ -257,6 +285,9 @@ class Program:
             end = bisect.bisect_right(entry_points, f.addrs[-1], first)
             L.update(e for e in entry_points[first:end] if e in s)
             f.leaders = {x for x in L if x in s}
+            if index == total or (index % 128 == 0 and time.monotonic() - last_report >= 1):
+                say(f"[detail] {index}/{total} Building control-flow blocks: {index:,}/{total:,} functions")
+                last_report = time.monotonic()
 
 
 # ======================================================================= emit

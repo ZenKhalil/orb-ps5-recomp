@@ -110,7 +110,8 @@ def read_plan(stream):
             raise NupError("Invalid NUP package record.")
         if any(directory != NO_DIR and directory >= ndirs for directory in (exefs, romfs)):
             raise NupError("Invalid NUP ExeFS or RomFS directory reference.")
-        if (meta_size > MAX_METADATA or (meta_size and not blob_start <= meta_at <= length - meta_size)
+        if (meta_size > MAX_METADATA or (meta_size and not (toc_start + toc_size <= meta_at <= length - meta_size
+                    and (meta_at >= blob_start or meta_at + meta_size <= blob_start)))
                 or (not meta_size and meta_at)):
             raise NupError("Invalid NUP metadata extent.")
         roots.add(root)
@@ -155,7 +156,7 @@ def read_plan(stream):
 
     ranges = [(offset, offset + entry.stored) for offset, entry in extents.items()]
     ranges.extend(metadata_ranges)
-    end = blob_start
+    end = toc_start + toc_size
     for start, stop in sorted(ranges):
         if start < end:
             raise NupError("NUP blob extents overlap.")
