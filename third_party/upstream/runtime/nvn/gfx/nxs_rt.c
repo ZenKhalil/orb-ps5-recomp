@@ -80,7 +80,7 @@ const char *nxs_rt_cache_dir(void) { init(); return g_cache; }
 
 // ---------- the key table ----------
 enum { E_UNKNOWN, E_FOUND, E_MISSING };
-typedef struct ent { char key[17]; int state, dumped, failed, wait_expired; uint64_t next_look, miss_t0; nxs_shader sh; struct ent *next; } ent;
+typedef struct ent { char key[17]; int state, dumped, failed, wait_expired; uint64_t next_look, next_dump, miss_t0; nxs_shader sh; struct ent *next; } ent;
 enum { NB = 4096 };
 static ent *g_tab[NB];
 static ent *find(const char *key, int make) {   // g_lk held exclusively when make
@@ -220,7 +220,16 @@ static const nxs_shader *get(const char *key, const NVNshaderData *sd, int *pend
     int first = e->state == E_UNKNOWN;
     if (first) { e->state = E_MISSING; e->miss_t0 = now; g_n.missing_keys++; }
     int dumped = 0;
-    if (!e->dumped && sd && dump(key, sd, first)) { dumped = e->dumped = 1; g_n.dumped++; if (*g_tool) g_n.requested++; }
+    if (!e->dumped && sd && now >= e->next_dump) {
+        if (dump(key, sd, first)) {
+            dumped = e->dumped = 1;
+            g_n.dumped++;
+            if (*g_tool) g_n.requested++;
+        } else {
+            // A draw can look up the same missing stage many times within a frame.
+            e->next_dump = now_ns() + 500000000ull;
+        }
+    }
     if (pending) *pending = e->dumped && !e->failed && !e->wait_expired;
     ReleaseSRWLockExclusive(&g_lk);
     if (first || dumped) LOG("[RED] shader %s is not in the shader cache (%s)%s", key, g_cache,

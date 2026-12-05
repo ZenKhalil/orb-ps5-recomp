@@ -109,6 +109,11 @@ int main(int argc, char **argv) {
     } else {
         setenv("NXRT_SHADER_CACHE", ORBITALS_PS5_DATA_ROOT "/Orbitals_nvn/cache", 0);
     }
+    const char *shader_cache = getenv("NXRT_SHADER_CACHE");
+    if (shader_cache && strcmp(shader_cache, "/app0/Orbitals_nvn/cache") == 0) {
+        /* Packaged shaders are read-only. Save newly encountered inputs beside the writable cache. */
+        setenv("NXRT_SHADER_DUMP", ORBITALS_PS5_DATA_ROOT "/Orbitals_nvn/cache/dumps", 0);
+    }
     if (access(ORBITALS_PS5_DATA_ROOT "/Orbitals_nvn/pipeline_seed.tsv", R_OK) == 0) {
         setenv("NXRT_VK_PIPELINE_SEED", ORBITALS_PS5_DATA_ROOT "/Orbitals_nvn/pipeline_seed.tsv", 0);
     } else if (access("/app0/Orbitals_nvn/pipeline_seed.tsv", R_OK) == 0) {
