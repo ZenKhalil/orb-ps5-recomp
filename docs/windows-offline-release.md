@@ -1,6 +1,6 @@
 # Windows offline preview release (developer guide)
 
-This source is based on `v0.2.1-desktop-preview.1` (`bc6b67bd4d560432f0542ab999fa951b295a0f72`), not on the newer upstream v0.2.2. The proposed release tag is `v0.2.1-desktop-preview.2` and is a prerelease. The Builder retains its 0.2.1 core version. Do not mix the former default-distribution WSL backend or its old mock tests into the private backend without reviewing the interfaces.
+This source is based on `v0.2.1-desktop-preview.1` (`bc6b67bd4d560432f0542ab999fa951b295a0f72`), not on the newer upstream v0.2.2. The proposed release tag is `v0.3.0-desktop-preview.1` and is a prerelease. The Builder application version is 0.3.0. This is the fork's desktop Builder version, not a claim of incorporating newer upstream recompilation changes. Do not mix the former default-distribution WSL backend or its old mock tests into the private backend without reviewing the interfaces.
 
 ## Build the image (developer only)
 
@@ -19,7 +19,7 @@ The already-prepared clean image can instead be used with its checksum and `fact
 Install Pillow and `lief==0.17.6` in a developer Python environment. The packaging command stages the source and obtains the pinned Windows runtime dependencies; it verifies both the SDK and the root filesystem digest. Supply the actual paths from your factory:
 
 ```powershell
-python scripts/make_windows_builder.py --rootfs Z:\orbitals-image\wsl-rootfs.tar --rootfs-sha256 Z:\orbitals-image\wsl-rootfs.tar.sha256 --package-manifest Z:\orbitals-image\wsl-rootfs-packages.txt --out Z:\releases\PS5OrbitalsBuilder-v0.2.1-desktop-preview.2-windows-x64-offline.zip
+python scripts/make_windows_builder.py --rootfs Z:\orbitals-image\wsl-rootfs.tar --rootfs-sha256 Z:\orbitals-image\wsl-rootfs.tar.sha256 --package-manifest Z:\orbitals-image\wsl-rootfs-packages.txt --out Z:\releases\PS5OrbitalsBuilder-v0.3.0-desktop-preview.1-windows-x64-offline.zip
 ```
 
 Use `--sdk-archive` to supply the previously downloaded, verified kit archive instead of downloading it. The `.sha256` sidecar is generated automatically. Keep the staging checkout clean. The packager must not be pointed at the user's game output or modified personal Linux filesystem.

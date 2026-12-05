@@ -117,3 +117,42 @@ def test_startup_error_includes_diagnostic(tmp_path, monkeypatch, error, show_ex
     assert str(error) in message and str(log) in message
     assert str(error) in log.read_text(encoding="utf-8")
     assert ("Extract the entire ZIP" in message) == show_extraction_hint
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows executable version properties")
+def test_explorer_version_matches_builder(tmp_path):
+    import json
+    import subprocess
+    from builder import __version__
+
+    pytest.importorskip("lief")
+    distlib = pytest.importorskip("pip._vendor.distlib")
+
+    stub = files(distlib).joinpath("w64.exe").read_bytes()
+    exe = tmp_path / "Builder.exe"
+
+    package.brand_launcher(
+        stub,
+        package.ROOT / "builder/assets/builder-icon.png",
+        exe,
+    )
+
+    command = (
+        "(Get-Item -LiteralPath '"
+        + str(exe).replace("'", "''")
+        + "').VersionInfo | Select-Object FileVersion, ProductVersion, "
+        "ProductName, FileDescription, OriginalFilename | ConvertTo-Json -Compress"
+    )
+
+    result = subprocess.check_output(
+        ["powershell.exe", "-NoProfile", "-Command", command],
+        text=True,
+    )
+
+    info = json.loads(result)
+
+    assert info["FileVersion"] == __version__ + ".0"
+    assert info["ProductVersion"] == __version__
+    assert info["ProductName"] == package.APP
+    assert info["FileDescription"] == package.APP
+    assert info["OriginalFilename"] == package.APP + ".exe"

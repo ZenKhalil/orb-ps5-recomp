@@ -87,7 +87,7 @@
 
 ### 1. Open the Builder
 
-See [this fork’s releases](https://github.com/ZenKhalil/orb-ps5-recomp/releases) for available assets. The Windows offline preview is based on the v0.2.1 desktop preview source; the core version displayed by the Builder remains 0.2.1. Linux and macOS instructions below refer to their existing platform packages, not newly validated builds of this preview.
+See [this fork’s releases](https://github.com/ZenKhalil/orb-ps5-recomp/releases) for available assets. The Windows Offline Builder v0.3.0 is a new desktop release of this fork, based on the v0.2.1 desktop preview source. Its release tag is v0.3.0-desktop-preview.1. Linux and macOS instructions below refer to their existing platform packages, not newly validated builds of this preview.
 
 | Computer | Steps |
 |---|---|
@@ -182,7 +182,7 @@ pipeline is currently tested on Linux x86-64.
 
 ```bash
 # Check environment readiness
-./out/PS5OrbitalsBuilder-v0.2.1-linux-x64.AppImage --check --lang en
+./out/PS5OrbitalsBuilder-v0.3.0-linux-x64.AppImage --check --lang en
 
 # Full build from scratch + offline shader pre-translation + .ffpkg packaging
 python3 -m builder.cli --build \

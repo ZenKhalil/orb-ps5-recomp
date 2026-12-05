@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
+RELEASE_TAG = f"v{__version__}-desktop-preview.1"
 TITLE_ID = "PPSA99201"
 REMOTE_TITLE_ROOT = f"/data/homebrew/{TITLE_ID}"
 REMOTE_DATA_ROOT = "/data/orbitals-ps5"
@@ -31,5 +32,6 @@ __all__ = [
     "REMOTE_TITLE_ROOT",
     "TITLE_ID",
     "__version__",
+    "RELEASE_TAG",
     "bundled_pipeline_seed",
 ]
