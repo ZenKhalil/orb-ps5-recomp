@@ -177,32 +177,42 @@ VkFormat vkp_vertex_format_natural(int f, int *ct) {
 }
 
 // ---------- Layouts ----------
+// Driver layout creation can overlap a replay or prewarm cache hit. Only the maps
+// and layout count need the shared pipeline-cache lock.
+static VkPipelineLayout cached_layout(vk_hmap *map, const VkDescriptorSetLayout *key,
+                                      const VkPipelineLayoutCreateInfo *ci) {
+    AcquireSRWLockShared(&g_pl);
+    VkPipelineLayout existing = (VkPipelineLayout)vk_hm_get(map, key);
+    ReleaseSRWLockShared(&g_pl);
+    if (existing) return existing;
+
+    VkPipelineLayout created = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(g_vk.dev, ci, NULL, &created) != VK_SUCCESS)
+        created = VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&g_pl);
+    existing = (VkPipelineLayout)vk_hm_get(map, key);
+    if (!existing && created) {
+        vk_hm_put(map, key, (void *)created);
+        g_st.layouts++;
+    }
+    ReleaseSRWLockExclusive(&g_pl);
+    if (existing && created) vkDestroyPipelineLayout(g_vk.dev, created, NULL);
+    return existing ? existing : created;
+}
+
 VkPipelineLayout vkp_layout(const vks_shader *const sh[5]) {
     VkDescriptorSetLayout s[6];   // the sets, then whether the fragment stage takes the alpha test's push constants (M6 phase B)
     for (int i = 0; i < 5; i++) s[i] = vksh_empty_dsl();
     int nset = 1;
     for (int i = 0; i < 5; i++) if (sh[i]) { int set = vksh_set_of(sh[i]->stage); s[set] = sh[i]->dsl; if (set + 1 > nset) nset = set + 1; }
     int pc = sh[1] && sh[1]->alpha; s[5] = (VkDescriptorSetLayout)(uintptr_t)pc;
-    AcquireSRWLockExclusive(&g_pl);
-    VkPipelineLayout l = (VkPipelineLayout)vk_hm_get(&g_layouts, s);
-    if (l) { ReleaseSRWLockExclusive(&g_pl); return l; }
     VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, VKP_ALPHA_PC_SIZE};
     VkPipelineLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, (uint32_t)nset, s, pc ? 1u : 0u, pc ? &pr : NULL};
-    if (vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &l) != VK_SUCCESS) l = VK_NULL_HANDLE;
-    else { vk_hm_put(&g_layouts, s, (void *)l); g_st.layouts++; }
-    ReleaseSRWLockExclusive(&g_pl);
-    return l;
+    return cached_layout(&g_layouts, s, &ci);
 }
 VkPipelineLayout vkp_layout_cs(const vks_shader *cs) {
-    AcquireSRWLockExclusive(&g_pl);
-    VkPipelineLayout l = (VkPipelineLayout)vk_hm_get(&g_cs_layouts, &cs->dsl);
-    if (!l) {
-        VkPipelineLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &cs->dsl, 0, NULL};
-        if (vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &l) != VK_SUCCESS) l = VK_NULL_HANDLE;
-        else { vk_hm_put(&g_cs_layouts, &cs->dsl, (void *)l); g_st.layouts++; }
-    }
-    ReleaseSRWLockExclusive(&g_pl);
-    return l;
+    VkPipelineLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &cs->dsl, 0, NULL};
+    return cached_layout(&g_cs_layouts, &cs->dsl, &ci);
 }
 
 // ---------- Graphics pipelines ----------
