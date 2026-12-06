@@ -208,6 +208,41 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
         "void plat_thread_high_priority(void){ (void)scePthreadSetprio(pthread_self(), 630); }",
         1,
     )
+    # Avoid synchronous file flushes on every routine log message.
+    log_open = 'g_logf=fopen(p,"w");'
+    assert plat_c.count(log_open) == 1
+    plat_c = plat_c.replace(log_open, r"""
+g_logf=fopen(p,"w");
+    if(g_logf){
+      static char log_buffer[65536];
+      setvbuf(g_logf,log_buffer,_IOFBF,sizeof log_buffer);
+    }
+    """, 1)
+
+    log_flush = "fflush(g_logf);"
+    assert plat_c.count(log_flush) == 1
+    plat_c = plat_c.replace(log_flush, r"""
+    static u64 last_flush;
+    const u64 log_flush_interval_ns=250000000ull;
+    static int sync_log=-1;
+    if(sync_log<0){
+      const char* e=getenv("ORBITALS_PS5_SYNC_LOG");
+      sync_log=e && *e=='1';
+    }
+    if(lvl<=0 || g_verbose>=2 || sync_log ||
+       !last_flush || now-last_flush>=log_flush_interval_ns){
+      if(fflush(g_logf)==0) last_flush=now;
+    }
+    """, 1)
+
+    # Read the timestamp under the lock to keep it ordered across threads.
+    log_clock = "  static u64 t0; u64 now=plat_ns(); if(!t0) t0=now;"
+    assert plat_c.count(log_clock) == 1
+    plat_c = plat_c.replace(log_clock, "  pm_lock(&g_logm);\n" + log_clock, 1)
+
+    old_lock = "  pm_lock(&g_logm);\n  if(!g_logf)"
+    assert plat_c.count(old_lock) == 1
+    plat_c = plat_c.replace(old_lock, "  if(!g_logf)", 1)
     write_if_changed(staged_dir / "plat.c", plat_c)
 
     # 3) audio.c + audio_queue.h: PS5 libSceAudioOut 240<->256 ring, high-priority output worker,

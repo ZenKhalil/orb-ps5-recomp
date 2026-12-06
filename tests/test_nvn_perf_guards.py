@@ -865,3 +865,130 @@ int main(void) {
     ], check=True, timeout=60)
 
     subprocess.run([binary], check=True, timeout=20)
+
+
+def test_runtime_log_flush_policy(tmp_path):
+    import subprocess
+    from scripts.build_orbitals_ps5 import stage_runtime_sources
+
+    cc = shutil.which("cc")
+    if os.name != "posix" or not cc:
+        pytest.skip("POSIX C compiler required")
+
+    stage_runtime_sources(
+        ROOT / "third_party/upstream", tmp_path
+    )
+
+    staged = (tmp_path / "plat.c").read_text()
+
+    start = staged.index("void logf_(")
+    end = staged.index("void fatal(", start)
+
+    (tmp_path / "logger.inc").write_text(staged[start:end])
+
+    harness = tmp_path / "log_test.c"
+    harness.write_text(r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <pthread.h>
+
+typedef uint64_t u64;
+typedef pthread_mutex_t PMutex;
+
+static FILE* g_logf;
+static FILE* g_log_redirect;
+static PMutex g_logm;
+static int g_logm_ok;
+static int g_verbose=1;
+static const char* g_exedir="";
+static const char* g_exename="runtime-test";
+static u64 now_ns=1000000000ull;
+static int flushes;
+
+#define pm_init(p) pthread_mutex_init(p,NULL)
+#define pm_lock pthread_mutex_lock
+#define pm_unlock pthread_mutex_unlock
+
+static u64 plat_ns(void){ return now_ns; }
+
+static int counted_flush(FILE* f){
+    ++flushes;
+    return fflush(f);
+}
+
+#define fflush counted_flush
+#include "logger.inc"
+#undef fflush
+
+int main(int argc,char** argv){
+    assert(!unsetenv("ORBITALS_PS5_SYNC_LOG"));
+
+    if(argc>1){
+        assert(!setenv("ORBITALS_PS5_SYNC_LOG","1",1));
+        for(int i=0;i<100;i++)
+            logf_(1,"sync message\n");
+
+        assert(flushes==100);
+        fclose(g_logf);
+        return 0;
+    }
+
+    logf_(1,"first\n");
+    assert(flushes==1);
+
+    for(int i=0;i<100;i++)
+        logf_(1,"routine %d\n",i);
+
+    assert(flushes==1);
+
+    now_ns+=249000000ull;
+    logf_(1,"before deadline\n");
+    assert(flushes==1);
+
+    now_ns+=1000000ull;
+    logf_(1,"after deadline\n");
+    assert(flushes==2);
+
+    logf_(0,"warning\n");
+    assert(flushes==3);
+
+    g_verbose=2;
+    logf_(2,"verbose\n");
+    assert(flushes==4);
+
+    fclose(g_logf);
+
+    FILE* f=fopen("runtime-test.log","rb");
+    assert(f);
+    char buf[16384]={0};
+    fread(buf,1,sizeof(buf)-1,f);
+    fclose(f);
+
+    assert(strstr(buf,"routine 99\n"));
+    assert(strstr(buf,"before deadline\n"));
+    assert(strstr(buf,"after deadline\n"));
+    assert(strstr(buf,"warning\n"));
+    assert(strstr(buf,"verbose\n"));
+
+    return 0;
+}
+""")
+
+    binary = tmp_path / "log_test"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2", "-pthread",
+        str(harness), "-o", str(binary)
+    ], check=True, timeout=60)
+
+    for args in ([], ["sync"]):
+        subprocess.run(
+            [binary, *args], cwd=tmp_path,
+            check=True, timeout=10,
+            capture_output=True
+        )
