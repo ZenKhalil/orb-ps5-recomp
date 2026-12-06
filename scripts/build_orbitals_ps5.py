@@ -636,6 +636,26 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
     # audio.c adaptive slowdown & 240-sample fade envelope work cleanly without crackling).
     svc_c = (rt / "svc_core.c").read_text(encoding="utf-8")
     svc_c = '#include "orbitals_hud_ps5.h"\n#include "orbitals_smx_downmix.h"\n' + svc_c
+    # Avoid per-frame division in the audio stream ring traversal.
+    smx_cursor_before = (
+        "  for(u32 i=0;i<take;i++){\n"
+        "    const u8* f=base+(u64)((r+i)%s->cap)*s->stride;\n"
+        "    float ch[8]={0}; u32 n=s->channels<8? s->channels : 8;"
+    )
+    smx_cursor_after = (
+        "  u32 cursor=r;\n"
+        "  const u32 n=s->channels<8? s->channels : 8;\n"
+        "  for(u32 i=0;i<take;i++){\n"
+        "    const u8* f=base+(u64)cursor*s->stride;\n"
+        "    if(++cursor==s->cap) cursor=0;\n"
+        "    float ch[8]={0};"
+    )
+    assert svc_c.count(smx_cursor_before) == 1, "stream cursor anchor missing"
+    svc_c = svc_c.replace(smx_cursor_before, smx_cursor_after, 1)
+    smx_commit_before = "if(take){ gw32(rp,(r+take)%s->cap); s->consumed+=take; }"
+    smx_commit_after = "if(take){ gw32(rp,cursor); s->consumed+=take; }"
+    assert svc_c.count(smx_commit_before) == 1, "stream read pointer anchor missing"
+    svc_c = svc_c.replace(smx_commit_before, smx_commit_after, 1)
     smx_surround = "    if(n>=6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; rr+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }"
     if svc_c.count(smx_surround) != 1:
         raise ValueError("expected one stereo downmix in svc_core.c")
