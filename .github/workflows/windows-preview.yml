@@ -1,0 +1,82 @@
+name: Windows offline preview
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libvulkan-dev libegl1 libgl1 libxkbcommon-x11-0
+          python -m pip install pytest Pillow lief==0.17.6 PyQt6 zstandard
+      - run: python -m pytest -q -rs
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+  release:
+    needs: test
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: 0.3.${{ github.run_number }}
+      BASELINE: v0.3.0-desktop-preview.1
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Recover verified offline tools from the baseline release
+        run: |
+          zip="PS5OrbitalsBuilder-${BASELINE}-windows-x64-offline.zip"
+          gh release download "$BASELINE" -p "$zip" -D inputs
+          cd inputs
+          echo "8c73348a961cc3ae41b4bfba3487769262dd6af752a616355aec09bf61ed8ebe  $zip" | sha256sum -c -
+          unzip -j "$zip" 'PS5 Orbitals Builder/project/wsl-rootfs.tar' 'PS5 Orbitals Builder/project/wsl-rootfs.tar.sha256' 'PS5 Orbitals Builder/project/wsl-rootfs-packages.txt' 'PS5 Orbitals Builder/project/ps5-kit-v1.tar.zst'
+          rm "$zip"
+      - name: Build and verify the Windows ZIP
+        run: |
+          python -m pip install Pillow lief==0.17.6
+          echo "$VERSION" > builder/preview-version.txt
+          python scripts/make_windows_builder.py --rootfs inputs/wsl-rootfs.tar --rootfs-sha256 inputs/wsl-rootfs.tar.sha256 --package-manifest inputs/wsl-rootfs-packages.txt --sdk-archive inputs/ps5-kit-v1.tar.zst
+          cd out
+          sha256sum -c *.sha256
+          unzip -q *.zip -d smoke
+          cd 'smoke/PS5 Orbitals Builder'
+          ./runtime/python.exe -c 'import os, builder; from PyQt6.QtWidgets import QApplication; assert builder.__version__ == os.environ["VERSION"]; app = QApplication(["preview", "-platform", "offscreen"])'
+          ./runtime/python.exe -c 'import subprocess; subprocess.run(["./PS5 Orbitals Builder.exe", "--help"], check=True, timeout=30)'
+      - name: Publish preview with change summary
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          tag="v${VERSION}-desktop-preview.1"
+          git log --no-merges --format='- %s' "$BEFORE..$GITHUB_SHA" > changes.md
+          if ! test -s changes.md; then git log -1 --format='- %s' "$GITHUB_SHA" > changes.md; fi
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Windows Offline Builder $VERSION (preview)" --notes-file changes.md
+          fi
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]; then
+            gh release upload "$tag" out/*.zip out/*.sha256 --clobber
+            gh release edit "$tag" --draft=false --prerelease
+          fi

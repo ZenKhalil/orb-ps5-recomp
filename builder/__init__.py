@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__version__ = "0.3.0"
+_version_file = Path(__file__).with_name("preview-version.txt")
+__version__ = _version_file.read_text(encoding="ascii").strip() if _version_file.is_file() else "0.3.0"
 RELEASE_TAG = f"v{__version__}-desktop-preview.1"
 TITLE_ID = "PPSA99201"
 REMOTE_TITLE_ROOT = f"/data/homebrew/{TITLE_ID}"

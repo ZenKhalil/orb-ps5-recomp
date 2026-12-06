@@ -33,3 +33,9 @@ Use `--sdk-archive` to supply the previously downloaded, verified kit archive in
 - Test artwork responsiveness and the measured extraction/analysis/compilation/shader bars. Test keep/discard and resume, including protecting a previous package. Run a complete build offline with a legally owned game, verify the resulting UFS2 filesystem, and test deployment and console gameplay.
 - A machine without the WSL2 engine may need OS setup and reboot. Test that scenario separately. Do not advertise fully automatic Windows feature installation: this version does not implement it.
 - Record results against the final source commit and ZIP SHA-256. Until these gates and redistribution review are complete, keep the GitHub release as a **draft prerelease**.
+
+## Automatic Windows previews on the fork
+
+Each push to `main` runs the host test suite. After it passes, a Windows runner packages the pushed source with the verified offline tools from the original 0.3.0 release. Changes to the WSL image or SDK require a separately verified baseline.
+
+The workflow run number supplies the patch number in `v0.3.N-desktop-preview.1`. Retrying the same run keeps its version. The runner checks the ZIP checksum, loads Qt with the bundled interpreter and runs the launcher before publishing the ZIP and SHA-256 file. Each release lists the commit subjects included in that push. Download the Windows ZIP from the fork’s Releases page, extract it, and open **PS5 Orbitals Builder.exe**.
