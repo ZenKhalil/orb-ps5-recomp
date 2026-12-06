@@ -1578,7 +1578,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (g_vkp_dyn.a2c) DS_U(cb, DS_A2C, a2c, S->ms.a2c != 0, vkCmdSetAlphaToCoverageEnableEXT(cb, (VkBool32)v_));
     if (g_vkp_dyn.polygon_mode) DS_U(cb, DS_POLY, poly, vkp_polygon_mode(S->poly.mode), vkCmdSetPolygonModeEXT(cb, (VkPolygonMode)v_));
     if (g_vkp_dyn.depth_clamp) DS_U(cb, DS_DCLAMP, dclamp, S->depth_clamp != 0 && g_vk.f10.depthClamp, vkCmdSetDepthClampEnableEXT(cb, (VkBool32)v_));
-    bind_vertex_buffers(cb, used, use_zero);
+    if (!mesh) bind_vertex_buffers(cb, used, use_zero);
     // the draw's base instance for c0 + 0x644 (an indirect draw's from its record in guest memory)
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     if (ind) { uint32_t bi; if (read_u32(ind + (dw ? 12 : 16), &bi)) g_draw_binst = bi; }
