@@ -208,6 +208,41 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
         "void plat_thread_high_priority(void){ (void)scePthreadSetprio(pthread_self(), 630); }",
         1,
     )
+    # Avoid synchronous file flushes on every routine log message.
+    log_open = 'g_logf=fopen(p,"w");'
+    assert plat_c.count(log_open) == 1
+    plat_c = plat_c.replace(log_open, r"""
+g_logf=fopen(p,"w");
+    if(g_logf){
+      static char log_buffer[65536];
+      setvbuf(g_logf,log_buffer,_IOFBF,sizeof log_buffer);
+    }
+    """, 1)
+
+    log_flush = "fflush(g_logf);"
+    assert plat_c.count(log_flush) == 1
+    plat_c = plat_c.replace(log_flush, r"""
+    static u64 last_flush;
+    const u64 log_flush_interval_ns=250000000ull;
+    static int sync_log=-1;
+    if(sync_log<0){
+      const char* e=getenv("ORBITALS_PS5_SYNC_LOG");
+      sync_log=e && *e=='1';
+    }
+    if(lvl<=0 || g_verbose>=2 || sync_log ||
+       !last_flush || now-last_flush>=log_flush_interval_ns){
+      if(fflush(g_logf)==0) last_flush=now;
+    }
+    """, 1)
+
+    # Read the timestamp under the lock to keep it ordered across threads.
+    log_clock = "  static u64 t0; u64 now=plat_ns(); if(!t0) t0=now;"
+    assert plat_c.count(log_clock) == 1
+    plat_c = plat_c.replace(log_clock, "  pm_lock(&g_logm);\n" + log_clock, 1)
+
+    old_lock = "  pm_lock(&g_logm);\n  if(!g_logf)"
+    assert plat_c.count(old_lock) == 1
+    plat_c = plat_c.replace(old_lock, "  if(!g_logf)", 1)
     write_if_changed(staged_dir / "plat.c", plat_c)
 
     # 3) audio.c + audio_queue.h: PS5 libSceAudioOut 240<->256 ring, high-priority output worker,
@@ -290,6 +325,19 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
         aq_h = aq_h.replace(old, new)
     aq_h = '#include "orbitals_audio_fade.h"\n' + aq_h
     write_if_changed(staged_dir / "orbitals_audio_fade.h", (PS5_DIR / "orbitals_audio_fade.h").read_text(encoding="utf-8"))
+    # Keep low-latency playback closer to its configured reserve.
+    field = "  unsigned prime_timeout; unsigned reserve,prime;"
+    assert aq_h.count(field) == 1
+    aq_h = aq_h.replace(
+        field, field + " unsigned catchup_margin;", 1)
+
+    threshold = "q->count > q->reserve*2"
+    assert aq_h.count(threshold) == 1
+    aq_h = aq_h.replace(
+        threshold,
+        "q->count > q->reserve + (q->catchup_margin ? q->catchup_margin : q->reserve)",
+        1,
+    )
     write_if_changed(staged_dir / "audio_queue.h", aq_h)
 
     audio_c = (rt / "audio.c").read_text(encoding="utf-8")
@@ -346,6 +394,32 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     audio_c = audio_c.replace(
         "#if defined(_WIN32)\n  plat_thread_high_priority();\n#endif",
         "  plat_thread_high_priority();",
+        1,
+    )
+    # Match the existing 5.1 sink downmix in the direct-mix fallback.
+    surround_fallback = """          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
+    corrected_fallback = """          } else if(channels==6){
+            /* FL, FR, FC, LFE, BL, BR */
+            static const float left_gain[6]={
+              1.f,0.f,.70710678f,.5f,.70710678f,0.f
+            };
+            static const float right_gain[6]={
+              0.f,1.f,.70710678f,.5f,0.f,.70710678f
+            };
+            for(unsigned f=0;f<produced;f++){
+              stereo[f*2]+=decoded[ch][f]*left_gain[ch];
+              stereo[f*2+1]+=decoded[ch][f]*right_gain[ch];
+            }
+          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
+    assert audio_c.count(surround_fallback) == 1
+    audio_c = audio_c.replace(
+        surround_fallback, corrected_fallback, 1)
+    # Start gentle catch-up above 40 ms for low-latency streams.
+    margin = "output_queue.prime_timeout=on ? output_queue.prime : 9600u;"
+    assert audio_c.count(margin) == 1
+    audio_c = audio_c.replace(
+        margin,
+        margin + "\n  output_queue.catchup_margin=on ? 480u : 0u;",
         1,
     )
     write_if_changed(staged_dir / "audio.c", audio_c)
@@ -647,6 +721,23 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
     free(hits);
 }
 """
+    # Retain handle objects atomically with the handle-table lookup.
+    ref_anchor = "int h_close(u32 h){"
+    assert kern_c.count(ref_anchor) == 1
+
+    kern_c = kern_c.replace(ref_anchor, r"""
+KObj* h_get_type_ref(u32 h,int type){
+  pm_lock(&g_klock);
+  KObj* o=h_get_nl(h);
+  if(o && o->type==type)
+    kobj_ref(o);
+  else
+    o=NULL;
+  pm_unlock(&g_klock);
+  return o;
+}
+
+""" + ref_anchor,1)
     write_if_changed(staged_dir / "kernel.c", kern_c)
 
     # 8c) svc_core.c: publish live Switch 2 audsmx underrun counter, high-priority aout_clock,
@@ -834,6 +925,222 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         "for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x38; memset(e,0,0x38); memcpy(e+0x28,g_clock_id,16); }",
         1,
     )
+    # Use the decoder ABI supplied by the existing PS5 SDK.
+    opus_headers = '#include "opus.h"\n#include "opus_multistream.h"'
+    assert svc_c.count(opus_headers) == 1
+    svc_c = svc_c.replace(
+        opus_headers, '#include "orbitals_opus_abi.h"', 1)
+    # Validate guest buffers before passing them to the native Opus decoder.
+    start = svc_c.index("static int hwopus_dec(")
+    end = svc_c.index("static int hwacod_client_disp(", start)
+
+    svc_c = svc_c[:start] + r"""
+static int hwopus_guest_range(u64 a, u64 n, u32 perm){
+  if(!a || a<AS_BASE || a>=AS_SIZE || !n || n>AS_SIZE-a)
+    return 0;
+
+  while(n){
+    MemBlock b;
+    mem_query(a,&b);
+
+    if((b.perm&perm)!=perm || a<b.addr || a-b.addr>=b.size)
+      return 0;
+
+    u64 step=b.size-(a-b.addr);
+    if(step>n) step=n;
+    a+=step;
+    n-=step;
+  }
+
+  return 1;
+}
+
+static int hwopus_valid_rate(u32 rate){
+  return rate==8000 || rate==12000 || rate==16000 ||
+         rate==24000 || rate==48000;
+}
+
+static int hwopus_dec(SvcObj* o, IpcCtx* c){
+  HwOpus* h=(HwOpus*)o->data;
+
+  switch(c->cmd){
+    case 0: case 2: case 4: case 5:
+    case 6: case 7: case 8: case 9:
+      break;
+    default:
+      return 0;
+  }
+
+  if(!h || !h->dec || !h->ch)
+    return OPUS_ERR;
+
+  int perf=c->cmd>=4;
+  int reset=c->cmd>=6 && (in32(c,0)&1);
+
+  u64 ia=0,is=0,oa=0,os=0;
+  buf_in(c,0,&ia,&is);
+  buf_out(c,0,&oa,&os);
+
+  if(!ia && !is){
+    out32(c,0);
+    out32(c,0);
+    if(perf) out64(c,0);
+    return 0;
+  }
+
+  if(is<8 || !hwopus_guest_range(ia,8,PERM_R))
+    return OPUS_ERR;
+
+  const u8* in=GP(ia);
+  u32 size=be32(in);
+
+  if(size>INT32_MAX || (u64)size+8>is ||
+     !hwopus_guest_range(ia,(u64)size+8,PERM_R))
+    return OPUS_ERR;
+
+  u64 cap=os/(2u*h->ch);
+  u64 maximum=(u64)h->rate*120/1000;
+  if(cap>maximum) cap=maximum;
+
+  u64 bytes=cap*h->ch*2;
+
+  if(!cap || (oa&1) ||
+     !hwopus_guest_range(oa,bytes,PERM_W))
+    return OPUS_ERR;
+
+  /* Do not let decoded PCM overwrite the compressed input packet. */
+  if(ia<oa+bytes && oa<ia+(u64)size+8)
+    return OPUS_ERR;
+
+  if(reset){
+    int err=h->ms
+      ? opus_multistream_decoder_ctl(
+          (OpusMSDecoder*)h->dec,OPUS_RESET_STATE)
+      : opus_decoder_ctl(
+          (OpusDecoder*)h->dec,OPUS_RESET_STATE);
+
+    if(err!=0) return OPUS_ERR;
+  }
+
+  int smp=h->ms
+    ? opus_multistream_decode(
+        (OpusMSDecoder*)h->dec,in+8,(opus_int32)size,
+        (opus_int16*)GP(oa),(int)cap,0)
+    : opus_decode(
+        (OpusDecoder*)h->dec,in+8,(opus_int32)size,
+        (opus_int16*)GP(oa),(int)cap,0);
+
+  if(smp<0 || (u64)smp>cap)
+    return OPUS_ERR;
+
+  out32(c,size+8);
+  out32(c,(u32)smp);
+  if(perf) out64(c,0);
+
+  return 0;
+}
+
+static SvcObj* hwopus_open(
+    u32 rate,u32 ch,const u8* ms,int ex,u64 ms_size)
+{
+  u32 streams=0,coupled=0;
+  const u8* mapping=NULL;
+
+  if(ms){
+    u32 offset=ex?24:16;
+
+    if(ms_size<offset)
+      return NULL;
+
+    memcpy(&rate,ms,4);
+    memcpy(&ch,ms+4,4);
+    memcpy(&streams,ms+8,4);
+    memcpy(&coupled,ms+12,4);
+
+    if(!ch || ch>255 || !streams || streams>255 ||
+       coupled>streams || streams+coupled>255 ||
+       ms_size<(u64)offset+ch)
+      return NULL;
+
+    mapping=ms+offset;
+
+    for(u32 i=0;i<ch;i++)
+      if(mapping[i]!=255 && mapping[i]>=streams+coupled)
+        return NULL;
+  } else {
+    if(!rate) rate=48000;
+    if(!ch) ch=2;
+    if(ch>2) return NULL;
+  }
+
+  if(!hwopus_valid_rate(rate))
+    return NULL;
+
+  int err=0;
+
+  void* decoder=ms
+    ? (void*)opus_multistream_decoder_create(
+        rate,ch,streams,coupled,mapping,&err)
+    : (void*)opus_decoder_create(rate,ch,&err);
+
+  if(!decoder || err){
+    if(decoder){
+      if(ms) opus_multistream_decoder_destroy(decoder);
+      else opus_decoder_destroy(decoder);
+    }
+    return NULL;
+  }
+
+  SvcObj* o=svcobj_new(
+      "IHardwareOpusDecoder",hwopus_dec,sizeof(HwOpus));
+
+  o->destroy=hwopus_destroy;
+
+  HwOpus* h=(HwOpus*)o->data;
+  h->rate=rate;
+  h->ch=ch;
+  h->ms=ms!=NULL;
+  h->dec=decoder;
+
+  return o;
+}
+
+""" + svc_c[end:]
+
+    old = """    case 0: case 4: out_obj(c,hwopus_open(in32(c,0),in32(c,4),NULL,0)); return 0;
+    case 2: case 6: buf_in(c,0,&a,&s); out_obj(c,hwopus_open(0,0,(a && s>=16)? GP(a) : NULL,c->cmd==6)); return 0;"""
+
+    new = """    case 0: case 4: {
+      if(c->raw_size<8) return OPUS_ERR;
+      SvcObj* decoder=hwopus_open(in32(c,0),in32(c,4),NULL,0,0);
+      if(!decoder) return OPUS_ERR;
+      out_obj(c,decoder);
+      return 0;
+    }
+    case 2: case 6: {
+      buf_in(c,0,&a,&s);
+      if(s>280 || !hwopus_guest_range(a,s,PERM_R))
+        return OPUS_ERR;
+      SvcObj* decoder=hwopus_open(0,0,GP(a),c->cmd==6,s);
+      if(!decoder) return OPUS_ERR;
+      out_obj(c,decoder);
+      return 0;
+    }"""
+
+    assert svc_c.count(old) == 1
+    svc_c = svc_c.replace(old,new,1)
+    # Replace the empty Switch 2 hardware codec manager with real decoding.
+    start=svc_c.index("static int hwacod_client_disp(")
+    end=svc_c.index("static int hwopus_disp(",start)
+
+    svc_c=svc_c[:start]+r"""
+#include "orbitals_hwcodec_service.h"
+
+static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
+  return hwcs_client_call(o,c);
+}
+
+"""+svc_c[end:]
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).
@@ -1047,7 +1354,6 @@ def build_runtime(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> P
         "-fdata-sections",
         "-DSWR_HAVE_NVN=1",
         "-DSWR_NO_H264=1",
-        "-DSWR_NO_OPUS=1",
         '-DSWR_RELEASE="0.1.5-ps5"',
         f'-DSWR_CODE_CONTRACT="{contract}"',
         f"-I{staged_dir}",
@@ -1129,6 +1435,23 @@ def link_and_sign(
     eboot_elf = link_dir / "eboot.elf.new"
     fself = out_dir / "eboot.bin"
 
+    # The SDK ships compiled Opus objects but does not necessarily
+    # list them directly in its normal linker inputs.
+    opus_objects = sorted((kit / "obj").glob("opus_*.o"))
+    if not opus_objects:
+        raise SystemExit("PS5 SDK is missing Opus decoder objects")
+
+    opus_archive = link_dir / "liborbitals_opus.a"
+    opus_archive.unlink(missing_ok=True)
+
+    ar = str(tools / "llvm-ar") if (tools / "llvm-ar").is_file() else (shutil.which("llvm-ar") or "ar")
+
+    subprocess.run(
+        [ar, "rcs", str(opus_archive), *map(str, opus_objects)],
+        check=True,
+    )
+
+    print(f"[audio] Opus archive ready ({len(opus_objects)} objects)")
     link_args = (
         [
             "-m",
@@ -1163,6 +1486,7 @@ def link_and_sign(
         ]
         + stubs
         + [place(a) for a in lk["inputs"]]
+        + [str(opus_archive)]
         + ["--as-needed"]
         + sorted(str(sdk_lib / f) for f in os.listdir(sdk_lib) if f.endswith(".so"))
         + ["--hash-style=gnu"]

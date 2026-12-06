@@ -80,6 +80,10 @@ int main(int argc, char **argv) {
     setenv("NXRT_VK_STAGING_MB", "256", 0);     /* eliminate staging overflow waits in 2P UE5 scenes */
     setenv("NXRT_VK_WB_GPU", "1", 0);           /* GPU compute writeback diff (frees Zen 2 CPU) */
     setenv("NXRT_VK_WB_BASE_DEVICE", "1", 0);   /* keep 50MB/frame writeback snapshots in device mem */
+    /* Synchronize the three known Unreal particle radix-sort shaders.
+     * Preserve explicit environment overrides and allow runtime rollback. */
+    setenv("NXRT_VK_WARP_SYNC",
+           access(ORBITALS_PS5_DATA_ROOT "/particle-warp-sync-off.flag", R_OK) == 0 ? "0" : "1", 0);
     setenv("NXRT_VK_UMA_ZERO_COPY", "1", 0);    /* Golden Rule 2.2: PS5 RADV NAVI21 zero-copy UMA host-pointer pools */
     setenv("NXRT_VK_DEFER", "0", 0);            /* free 1 Zen 2 core for UE5 + avoid 64MB deferred ring copy */
     setenv("NXRT_VK_COMPLETION_WAKE", "1", 0);  /* wake completion thread immediately (avoid Sleep(1) poll) */
