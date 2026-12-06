@@ -40,7 +40,7 @@ void load_luma_tile(ivec2 origin, ivec2 size, vec2 inv_sz) {
     barrier();
 }
 
-float block_sad(ivec2 p, ivec2 d, int min_x, int max_x, int max_y, ivec2 origin) {
+float block_sad(ivec2 p, ivec2 d, int min_x, int max_x, int max_y, ivec2 origin, float best) {
     float s = 0.0;
     for (int oy = -2; oy <= 2; ++oy) {
         int cy = clamp(p.y + oy, 0, max_y);
@@ -52,9 +52,14 @@ float block_sad(ivec2 p, ivec2 d, int min_x, int max_x, int max_y, ivec2 origin)
             float lp = luma_tile[py - origin.y][px - origin.x].y;
             s += abs(lc - lp);
         }
+        // Remaining differences are nonnegative, so a tie cannot become a win.
+        if (s >= best) break;
     }
     return s;
 }
+
+// A 5x5 block of normalized R8 differences sums to at most 25.
+const float full_block = 26.0;
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -85,7 +90,7 @@ void main() {
     }
     int max_y = h - 1;
 
-    float sad0 = block_sad(gid, ivec2(0, 0), min_x, max_x, max_y, origin);
+    float sad0 = block_sad(gid, ivec2(0, 0), min_x, max_x, max_y, origin, full_block);
     /* Fast exit on static UI / flat background */
     if (sad0 < 0.20) {
         imageStore(u_flow_out, gid, vec4(0.0));
@@ -99,7 +104,8 @@ void main() {
     for (int dy = -6; dy <= 6; dy += 2) {
         for (int dx = -6; dx <= 6; dx += 2) {
             if (dx == 0 && dy == 0) continue;
-            float s = block_sad(gid, ivec2(dx, dy), min_x, max_x, max_y, origin) + 0.012 * float(abs(dx) + abs(dy));
+            if (0.012 * float(abs(dx) + abs(dy)) >= best_sad) continue;
+            float s = block_sad(gid, ivec2(dx, dy), min_x, max_x, max_y, origin, best_sad) + 0.012 * float(abs(dx) + abs(dy));
             if (s < best_sad) {
                 best_sad = s;
                 best_d = ivec2(dx, dy);
@@ -113,7 +119,8 @@ void main() {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
             ivec2 d = c + ivec2(dx, dy);
-            float s = block_sad(gid, d, min_x, max_x, max_y, origin) + 0.012 * float(abs(d.x) + abs(d.y));
+            if (0.012 * float(abs(d.x) + abs(d.y)) >= best_sad) continue;
+            float s = block_sad(gid, d, min_x, max_x, max_y, origin, best_sad) + 0.012 * float(abs(d.x) + abs(d.y));
             if (s < best_sad) {
                 best_sad = s;
                 best_d = d;
@@ -128,10 +135,10 @@ void main() {
     }
 
     /* Sub-pixel parabolic refinement along X and Y */
-    float smx = block_sad(gid, best_d + ivec2(-1, 0), min_x, max_x, max_y, origin);
-    float spx = block_sad(gid, best_d + ivec2( 1, 0), min_x, max_x, max_y, origin);
-    float smy = block_sad(gid, best_d + ivec2( 0,-1), min_x, max_x, max_y, origin);
-    float spy = block_sad(gid, best_d + ivec2( 0, 1), min_x, max_x, max_y, origin);
+    float smx = block_sad(gid, best_d + ivec2(-1, 0), min_x, max_x, max_y, origin, full_block);
+    float spx = block_sad(gid, best_d + ivec2( 1, 0), min_x, max_x, max_y, origin, full_block);
+    float smy = block_sad(gid, best_d + ivec2( 0,-1), min_x, max_x, max_y, origin, full_block);
+    float spy = block_sad(gid, best_d + ivec2( 0, 1), min_x, max_x, max_y, origin, full_block);
     float denom_x = max(smx + spx - 2.0 * best_sad, 0.001);
     float denom_y = max(smy + spy - 2.0 * best_sad, 0.001);
     float fx = clamp(0.5 * (smx - spx) / denom_x, -0.5, 0.5);
