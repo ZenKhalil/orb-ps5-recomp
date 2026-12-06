@@ -298,3 +298,181 @@ int main(void) {
     ], check=True, timeout=60)
 
     subprocess.run([runner], check=True, timeout=10)
+
+
+def test_layered_texture_blit_preserves_all_layers(tmp_path):
+    import subprocess
+    from scripts import build_nvn_ps5 as build
+
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+
+    probe = subprocess.run(
+        [cc, "-E", "-x", "c", "-"],
+        input="#include <vulkan/vulkan.h>",
+        text=True,
+        capture_output=True,
+    )
+    if probe.returncode:
+        pytest.skip("Vulkan headers required")
+
+    upstream = ROOT / "third_party/upstream/runtime/nvn/vk/vk_replay.c"
+    staged = build.stage_patched_nvn_file(
+        upstream, tmp_path
+    ).read_text()
+
+    start = staged.index("static void copy_t2t(")
+    end = staged.index("static void clear_tex(", start)
+    copy = staged[start:end]
+
+    assert "n < 64; z++" not in copy
+
+    start = copy.index("VkImageBlit r = {")
+    end = copy.index("else vkCmdBlitImage", start)
+    end = copy.index(";", end) + 1
+    blit = copy[start:end]
+
+    runner_source = tmp_path / "layered_blit.c"
+    runner_source.write_text(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#define RED_ONCE(...) ((void)0)
+
+typedef struct {
+    int xoffset,yoffset,zoffset,width,height,depth;
+} region_t;
+
+typedef struct {
+    region_t sr,dr;
+} copy_t;
+
+typedef struct {
+    VkFormat vk;
+} format_t;
+
+typedef struct {
+    unsigned layers;
+    VkImage img;
+    format_t *fi;
+} image_t;
+
+static unsigned calls;
+static VkImageBlit observed;
+static VkFilter observed_filter;
+
+static void record_blit(
+    VkCommandBuffer cb,
+    VkImage src,VkImageLayout sl,
+    VkImage dst,VkImageLayout dl,
+    uint32_t count,
+    const VkImageBlit *region,
+    VkFilter filter
+) {
+    assert(count==1);
+    calls++;
+    observed=*region;
+    observed_filter=filter;
+}
+
+#define vkCmdBlitImage record_blit
+
+static void check(
+    int nz,int src_z,int dst_z,
+    unsigned src_layers,unsigned dst_layers,
+    int mirrored,int filt,int expected
+) {
+    format_t fmt={VK_FORMAT_R8G8B8A8_UNORM};
+    image_t src={src_layers,VK_NULL_HANDLE,&fmt};
+    image_t dst={dst_layers,VK_NULL_HANDLE,&fmt};
+    image_t *s=&src,*d=&dst;
+
+    copy_t request={
+        .sr={4,8,src_z,32,64,nz},
+        .dr={16,24,dst_z,64,128,nz}
+    };
+    copy_t *c=&request;
+
+    unsigned sl=1,dl=2,sz0=3,dz0=5;
+
+    int x0=mirrored?80:16;
+    int x1=mirrored?16:80;
+    int y0=24,y1=152;
+
+    VkImageAspectFlags sa=VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageAspectFlags da=VK_IMAGE_ASPECT_COLOR_BIT;
+
+    VkCommandBuffer cb=VK_NULL_HANDLE;
+    VkImageLayout ls=VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout ld=VK_IMAGE_LAYOUT_GENERAL;
+
+    int depth=0,copied=1;
+    calls=0;
+
+""" + blit + r"""
+
+    assert(copied==expected);
+    assert(calls==(unsigned)expected);
+
+    if(expected) {
+        assert(observed.srcSubresource.layerCount==(unsigned)nz);
+        assert(observed.dstSubresource.layerCount==(unsigned)nz);
+
+        assert(observed.srcSubresource.baseArrayLayer==
+               sz0+(unsigned)src_z);
+        assert(observed.dstSubresource.baseArrayLayer==
+               dz0+(unsigned)dst_z);
+
+        assert(observed.srcSubresource.mipLevel==sl);
+        assert(observed.dstSubresource.mipLevel==dl);
+
+        assert(observed.srcOffsets[0].x==4);
+        assert(observed.srcOffsets[1].x==36);
+        assert(observed.srcOffsets[0].y==8);
+        assert(observed.srcOffsets[1].y==72);
+
+        assert(observed.dstOffsets[0].x==x0);
+        assert(observed.dstOffsets[1].x==x1);
+        assert(observed.dstOffsets[0].y==24);
+        assert(observed.dstOffsets[1].y==152);
+
+        assert(observed_filter==
+               (filt?VK_FILTER_LINEAR:VK_FILTER_NEAREST));
+    }
+}
+
+int main(void) {
+    const int counts[]={1,63,64,65,128,257};
+
+    for(unsigned i=0;i<sizeof counts/sizeof counts[0];i++)
+    for(int mirror=0;mirror<=1;mirror++)
+    for(int linear=0;linear<=1;linear++) {
+        int n=counts[i];
+
+        check(n,2,4,512,512,mirror,linear,1);
+
+        /* Exact final layer is valid. */
+        check(n,2,4,n+5,n+9,mirror,linear,1);
+
+        /* Source or destination extends beyond the image. */
+        check(n,2,4,n+4,n+9,mirror,linear,0);
+        check(n,2,4,n+5,n+8,mirror,linear,0);
+    }
+
+    check(65,-1,4,512,512,0,0,0);
+    check(65,2,-1,512,512,0,0,0);
+
+    return 0;
+}
+""", encoding="utf-8")
+
+    runner = tmp_path / "layered_blit"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2",
+        str(runner_source), "-o", str(runner)
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)

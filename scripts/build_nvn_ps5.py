@@ -939,6 +939,32 @@ static int pw_state_byte(const char *text, unsigned *value) {
 """ + reader, 1)
             text = text.replace(scan, "if (!pw_state_byte(f2 + 2 * k, &v)) break;", 1)
     elif name == "vk_replay.c":
+        # Copy every requested array layer, not just the first 64.
+        layered_blit_before = r"""        VkImageBlit r[64]; int n = 0;
+        for (int z = 0; z < nz && n < 64; z++)
+            r[n++] = (VkImageBlit){{sa, sl, sz0 + c->sr.zoffset + z, 1}, {{c->sr.xoffset, c->sr.yoffset, 0}, {c->sr.xoffset + c->sr.width, c->sr.yoffset + c->sr.height, 1}},
+                                   {da, dl, dz0 + c->dr.zoffset + z, 1}, {{x0, y0, 0}, {x1, y1, 1}}};"""
+        layered_blit_after = r"""        VkImageBlit r = {
+            {sa, sl, sz0 + c->sr.zoffset, (uint32_t)nz},
+            {{c->sr.xoffset, c->sr.yoffset, 0},
+             {c->sr.xoffset + c->sr.width,
+              c->sr.yoffset + c->sr.height, 1}},
+            {da, dl, dz0 + c->dr.zoffset, (uint32_t)nz},
+            {{x0, y0, 0}, {x1, y1, 1}}
+        };"""
+        assert text.count(layered_blit_before) == 1
+        text = text.replace(layered_blit_before, layered_blit_after, 1)
+
+        blit_before = "else vkCmdBlitImage(cb, s->img, ls, d->img, ld, (uint32_t)n, r, filt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);"
+        blit_after = """else if (c->sr.zoffset < 0 || c->dr.zoffset < 0 ||
+                 (uint64_t)sz0 + c->sr.zoffset + nz > s->layers ||
+                 (uint64_t)dz0 + c->dr.zoffset + nz > d->layers) {
+            RED_ONCE(94, "texture blit layer range out of bounds");
+            copied = 0;
+        }
+        else vkCmdBlitImage(cb, s->img, ls, d->img, ld, 1, &r, filt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);"""
+        assert text.count(blit_before) == 1
+        text = text.replace(blit_before, blit_after, 1)
         # Preserve unselected texture channels during masked clears.
         masked_texture_clear_before = r"""    if ((c->mask & ch) != ch && !depth) RED_ONCE(101, "texture clear with channel mask %#x: cleared whole (a partial mask needs a clear draw)", c->mask);"""
         masked_texture_clear_after = r"""    if (!depth) {
