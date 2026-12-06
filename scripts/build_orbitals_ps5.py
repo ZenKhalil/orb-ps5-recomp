@@ -383,6 +383,24 @@ g_logf=fopen(p,"w");
         "  plat_thread_high_priority();",
         1,
     )
+    # Match the existing 5.1 sink downmix in the direct-mix fallback.
+    surround_fallback = """          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
+    corrected_fallback = """          } else if(channels==6){
+            /* FL, FR, FC, LFE, BL, BR */
+            static const float left_gain[6]={
+              1.f,0.f,.70710678f,.5f,.70710678f,0.f
+            };
+            static const float right_gain[6]={
+              0.f,1.f,.70710678f,.5f,0.f,.70710678f
+            };
+            for(unsigned f=0;f<produced;f++){
+              stereo[f*2]+=decoded[ch][f]*left_gain[ch];
+              stereo[f*2+1]+=decoded[ch][f]*right_gain[ch];
+            }
+          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
+    assert audio_c.count(surround_fallback) == 1
+    audio_c = audio_c.replace(
+        surround_fallback, corrected_fallback, 1)
     write_if_changed(staged_dir / "audio.c", audio_c)
 
     # A stick click takes effect immediately. If its partner completes a HUD chord,
