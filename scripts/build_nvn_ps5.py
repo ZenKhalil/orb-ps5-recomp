@@ -939,6 +939,52 @@ static int pw_state_byte(const char *text, unsigned *value) {
 """ + reader, 1)
             text = text.replace(scan, "if (!pw_state_byte(f2 + 2 * k, &v)) break;", 1)
     elif name == "vk_replay.c":
+        # Preserve unselected texture channels during masked clears.
+        masked_texture_clear_before = r"""    if ((c->mask & ch) != ch && !depth) RED_ONCE(101, "texture clear with channel mask %#x: cleared whole (a partial mask needs a clear draw)", c->mask);"""
+        masked_texture_clear_after = r"""    if (!depth) {
+        unsigned mask = c->mask & ch;
+        if (!mask) return;
+        if (mask != ch) {
+            int supported_type =
+                im->vtype == VK_IMAGE_VIEW_TYPE_2D ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+            if (!supported_type ||
+                !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+                im->rest != VK_IMAGE_LAYOUT_GENERAL ||
+                vf == VK_FORMAT_UNDEFINED) {
+                RED_ONCE(101, "masked texture clear unsupported for this image; preserving its channels");
+                return;
+            }
+
+            if (c->r.xoffset < 0 || c->r.yoffset < 0 ||
+                c->r.zoffset < 0 ||
+                c->r.width <= 0 || c->r.height <= 0 ||
+                (uint64_t)c->r.xoffset + c->r.width > w ||
+                (uint64_t)c->r.yoffset + c->r.height > h ||
+                (uint64_t)l0 + c->r.zoffset + nz > im->layers)
+                return;
+
+            VkRect2D rect = {
+                {c->r.xoffset, c->r.yoffset},
+                {(uint32_t)c->r.width, (uint32_t)c->r.height}
+            };
+            VkClearValue val = clear_color_value(
+                vf, c->c.f, c->c.u, c->is_uint);
+            uint32_t values[4];
+            memcpy(values, &val.color, sizeof values);
+
+            clear_draw(im, vf, lv, l0 + c->r.zoffset,
+                       (uint32_t)nz, 0, fmt_int_kind(vf),
+                       mask, 0, 0, rect, values, 0, 0);
+            im->content = 1;
+            return;
+        }
+    }"""
+        assert text.count(masked_texture_clear_before) == 1
+        text = text.replace(masked_texture_clear_before,
+                            masked_texture_clear_after, 1)
         # Feed live GPU frame ms into the Orbitals PS5 HUD telemetry
         text = '#include "orbitals_hud_ps5.h"\n' + text
         text = text.replace(
