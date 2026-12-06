@@ -26,6 +26,7 @@ enum {
     ORB_AUDIO_RING_MASK = ORB_AUDIO_RING_CAP - 1u,
     ORB_AUDIO_GRAIN = 256u,
     ORB_AUDIO_PRIME_FRAMES = 512u,
+    ORB_AUDIO_RECOVERY_FRAMES = 48u, /* 1 ms at 48 kHz */
     ORB_AUDIO_FREQ = 48000u
 };
 
@@ -36,6 +37,8 @@ static _Atomic int g_stop = 0;
 static _Atomic int g_primed = 0;
 static int16_t g_last_l = 0;
 static int16_t g_last_r = 0;
+static int16_t g_fade_from[2];
+static uint32_t g_fade_remaining;
 static int32_t g_handle = -1;
 static pthread_t g_thread;
 static int g_has_thread = 0;
@@ -53,13 +56,16 @@ static void ring_decay(int16_t *out, uint32_t start, uint32_t frames) {
     int16_t l = g_last_l;
     int16_t r = g_last_r;
     for (uint32_t i = start; i < frames; i++) {
-        l = (int16_t)(((int32_t)l * 246) >> 8);
-        r = (int16_t)(((int32_t)r * 246) >> 8);
+        l = (int16_t)(((int32_t)l * 246) / 256);
+        r = (int16_t)(((int32_t)r * 246) / 256);
         out[i * 2u] = l;
         out[i * 2u + 1u] = r;
     }
     g_last_l = l;
     g_last_r = r;
+    g_fade_from[0] = l;
+    g_fade_from[1] = r;
+    g_fade_remaining = ORB_AUDIO_RECOVERY_FRAMES;
 }
 
 static void ring_drain(int16_t *out, uint32_t frames) {
@@ -83,6 +89,15 @@ static void ring_drain(int16_t *out, uint32_t frames) {
             memcpy(&out[first * 2u], &g_ring[0], (size_t)(take - first) * 4u);
         }
         atomic_store_explicit(&g_rd, rd + take, memory_order_release);
+        for (uint32_t i = 0; i < take && g_fade_remaining; ++i) {
+            int held = (int)--g_fade_remaining;
+            int live = (int)ORB_AUDIO_RECOVERY_FRAMES - held;
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                unsigned at = i * 2u + ch;
+                out[at] = (int16_t)((held * g_fade_from[ch] + live * out[at]) /
+                                    (int)ORB_AUDIO_RECOVERY_FRAMES);
+            }
+        }
         g_last_l = out[(take - 1u) * 2u];
         g_last_r = out[(take - 1u) * 2u + 1u];
     }
@@ -119,6 +134,7 @@ int orbitals_audio_ps5_open(void) {
     atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
     g_last_l = 0;
     g_last_r = 0;
+    g_fade_remaining = 0;
     g_handle = sceAudioOutOpen(0xFF, 0, 0, ORB_AUDIO_GRAIN, ORB_AUDIO_FREQ, 1u);
     if (g_handle < 0) {
         char buf[96];

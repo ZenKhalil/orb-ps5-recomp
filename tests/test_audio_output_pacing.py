@@ -59,3 +59,50 @@ int main(void) {
     subprocess.run([cc, "-std=c11", "-fshort-wchar", "-pthread", "-I", str(ps5),
                     str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
+
+
+def test_device_ring_recovers_without_a_sample_step(tmp_path):
+    cc = shutil.which("cc")
+    if os.name != "posix" or cc is None:
+        pytest.skip("a POSIX host C compiler is required")
+    ps5 = Path(__file__).resolve().parents[1] / "ps5"
+    source = tmp_path / "recovery.c"
+    source.write_text(r"""
+#include "orbitals_audio_ps5.c"
+#include <assert.h>
+
+int32_t sceAudioOutInit(void) { return 0; }
+int32_t sceAudioOutOpen(int32_t u,int32_t t,int32_t i,uint32_t n,uint32_t f,uint32_t p) { return 1; }
+int32_t sceAudioOutClose(int32_t h) { return 0; }
+int32_t sceAudioOutOutput(int32_t h,const void *p) { return 0; }
+int32_t scePthreadSetprio(pthread_t t,int p) { return 0; }
+int32_t sceKernelUsleep(uint32_t us) { return 0; }
+void orbitals_ps5_klog(const char *s) {}
+
+int main(void) {
+    int16_t pcm[1024], out[1024];
+    for (unsigned i=0; i<512; ++i) { pcm[2*i]=32767; pcm[2*i+1]=-32768; }
+    assert(!orbitals_audio_ps5_write_s16(pcm,512));
+    ring_drain(out,512);
+    assert(out[0]==32767 && out[1]==-32768);
+    ring_drain(out,512);
+    assert(out[1022]==0 && out[1023]==0);
+    assert(!orbitals_audio_ps5_write_s16(pcm,512));
+    ring_drain(out,16);
+    assert(out[0]==32767/48 && out[1]==-32768/48);
+    ring_drain(out,497); /* completes the fade, then underruns by one frame */
+    assert(out[62]==32767 && out[63]==-32768);
+    assert(out[992]>0 && out[993]<0);
+    int left=out[992], right=out[993];
+    for (unsigned i=0; i<512; ++i) { pcm[2*i]=-32768; pcm[2*i+1]=32767; }
+    assert(!orbitals_audio_ps5_write_s16(pcm,48));
+    ring_drain(out,48);
+    assert(out[0]==(47*left-32768)/48 && out[1]==(47*right+32767)/48);
+    assert(out[94]==-32768 && out[95]==32767);
+    assert(!orbitals_audio_ps5_queued_bytes());
+}
+""", encoding="utf-8")
+    binary = tmp_path / "recovery"
+    subprocess.run([cc, "-std=c11", "-fshort-wchar", "-pthread", "-I", str(ps5),
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
