@@ -721,6 +721,23 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
     free(hits);
 }
 """
+    # Retain handle objects atomically with the handle-table lookup.
+    ref_anchor = "int h_close(u32 h){"
+    assert kern_c.count(ref_anchor) == 1
+
+    kern_c = kern_c.replace(ref_anchor, r"""
+KObj* h_get_type_ref(u32 h,int type){
+  pm_lock(&g_klock);
+  KObj* o=h_get_nl(h);
+  if(o && o->type==type)
+    kobj_ref(o);
+  else
+    o=NULL;
+  pm_unlock(&g_klock);
+  return o;
+}
+
+""" + ref_anchor,1)
     write_if_changed(staged_dir / "kernel.c", kern_c)
 
     # 8c) svc_core.c: publish live Switch 2 audsmx underrun counter, high-priority aout_clock,
@@ -1112,6 +1129,18 @@ static SvcObj* hwopus_open(
 
     assert svc_c.count(old) == 1
     svc_c = svc_c.replace(old,new,1)
+    # Replace the empty Switch 2 hardware codec manager with real decoding.
+    start=svc_c.index("static int hwacod_client_disp(")
+    end=svc_c.index("static int hwopus_disp(",start)
+
+    svc_c=svc_c[:start]+r"""
+#include "orbitals_hwcodec_service.h"
+
+static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
+  return hwcs_client_call(o,c);
+}
+
+"""+svc_c[end:]
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).

@@ -27,7 +27,7 @@ def test_audio_opus_legacy(tmp_path):
     start = source.index(
         "typedef struct { void* dec; int ms; u32 rate, ch; } HwOpus;"
     )
-    end = source.index("static int hwacod_client_disp(", start)
+    end = source.index('#include "orbitals_hwcodec_service.h"', start)
 
     (tmp_path / "decoder.inc").write_text(source[start:end])
 
