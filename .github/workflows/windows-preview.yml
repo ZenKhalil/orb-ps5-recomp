@@ -67,11 +67,10 @@ jobs:
           ./runtime/python.exe -c 'import os, builder; from PyQt6.QtWidgets import QApplication; assert builder.__version__ == os.environ["VERSION"]; app = QApplication(["preview", "-platform", "offscreen"])'
           ./runtime/python.exe -c 'import subprocess; subprocess.run(["./PS5 Orbitals Builder.exe", "--help"], check=True, timeout=30)'
       - name: Publish preview with change summary
-        env:
-          BEFORE: ${{ github.event.before }}
         run: |
           tag="v${VERSION}-desktop-preview.1"
-          git log --no-merges --format='- %s' "$BEFORE..$GITHUB_SHA" > changes.md
+          previous=$(git describe --tags --abbrev=0 --match 'v*-desktop-preview.1' "$GITHUB_SHA^")
+          git log --no-merges --format='- %s' "$previous..$GITHUB_SHA" > changes.md
           if ! test -s changes.md; then git log -1 --format='- %s' "$GITHUB_SHA" > changes.md; fi
           if ! gh release view "$tag" > /dev/null 2>&1; then
             gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Windows Offline Builder $VERSION (preview)" --notes-file changes.md

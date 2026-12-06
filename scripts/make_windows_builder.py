@@ -281,7 +281,7 @@ def build(cache: Path, output: Path, *, rootfs: Path | None = None,
         archive = Path(shutil.make_archive(str(work / "release"), "zip", work, APP))
         archive.replace(output)
     Path(str(output) + ".sha256").write_text(
-        f"{_file_sha256(output)}  {output.name}\n", encoding="ascii")
+        f"{_file_sha256(output)}  {output.name}\n", encoding="ascii", newline="\n")
 
 
 def main() -> None:

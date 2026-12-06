@@ -66,6 +66,8 @@ def test_pack_verified_dependencies_offline(tmp_path, monkeypatch):
             assert entry.read("__main__.py") == (package.ROOT / "scripts/windows_gui.py").read_bytes()
 
     previous = output.read_bytes()
+    expected = f"{hashlib.sha256(previous).hexdigest()}  {output.name}\n"
+    assert Path(str(output) + ".sha256").read_bytes() == expected.encode("ascii")
     (cache / "qt-test.whl").write_bytes(b"damaged")
     with pytest.raises(ValueError, match="SHA-256"):
         package.build(cache, output)
