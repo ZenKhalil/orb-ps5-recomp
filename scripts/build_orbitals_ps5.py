@@ -325,6 +325,19 @@ g_logf=fopen(p,"w");
         aq_h = aq_h.replace(old, new)
     aq_h = '#include "orbitals_audio_fade.h"\n' + aq_h
     write_if_changed(staged_dir / "orbitals_audio_fade.h", (PS5_DIR / "orbitals_audio_fade.h").read_text(encoding="utf-8"))
+    # Keep low-latency playback closer to its configured reserve.
+    field = "  unsigned prime_timeout; unsigned reserve,prime;"
+    assert aq_h.count(field) == 1
+    aq_h = aq_h.replace(
+        field, field + " unsigned catchup_margin;", 1)
+
+    threshold = "q->count > q->reserve*2"
+    assert aq_h.count(threshold) == 1
+    aq_h = aq_h.replace(
+        threshold,
+        "q->count > q->reserve + (q->catchup_margin ? q->catchup_margin : q->reserve)",
+        1,
+    )
     write_if_changed(staged_dir / "audio_queue.h", aq_h)
 
     audio_c = (rt / "audio.c").read_text(encoding="utf-8")
@@ -401,6 +414,14 @@ g_logf=fopen(p,"w");
     assert audio_c.count(surround_fallback) == 1
     audio_c = audio_c.replace(
         surround_fallback, corrected_fallback, 1)
+    # Start gentle catch-up above 40 ms for low-latency streams.
+    margin = "output_queue.prime_timeout=on ? output_queue.prime : 9600u;"
+    assert audio_c.count(margin) == 1
+    audio_c = audio_c.replace(
+        margin,
+        margin + "\n  output_queue.catchup_margin=on ? 480u : 0u;",
+        1,
+    )
     write_if_changed(staged_dir / "audio.c", audio_c)
 
     # A stick click takes effect immediately. If its partner completes a HUD chord,
