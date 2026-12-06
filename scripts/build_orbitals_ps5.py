@@ -214,6 +214,24 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     #    default audio_slowdown=0 (1.0000x Bink2 lip-sync), gentle >2*reserve catchup, and re-prime
     #    after empty fade-out so queue=0 never buzzes at 100 Hz.
     aq_h = (rt / "audio_queue.h").read_text(encoding="utf-8")
+    # Traverse the playback ring without division in the per-frame hot path.
+    aq_ring_edits = {
+        "  for(unsigned i=0;i<take;i++){\n"
+        "    unsigned at=(q->head+q->count+i)%q->capacity;":
+            "  if(!take) return 0;\n"
+            "  unsigned at=q->head+q->count;\n"
+            "  if(at>=q->capacity) at-=q->capacity;\n"
+            "  for(unsigned i=0;i<take;i++){",
+        "q->pcm[at*2+ch]=isfinite(x)?x:0; }":
+            "q->pcm[at*2+ch]=isfinite(x)?x:0; }\n"
+            "    if(++at==q->capacity) at=0;",
+        "q->head=(q->head+1)%q->capacity;":
+            "if(++q->head==q->capacity) q->head=0;",
+    }
+    for old, new in aq_ring_edits.items():
+        if aq_h.count(old) != 1:
+            raise ValueError(f"Expected one playback ring anchor: {old}")
+        aq_h = aq_h.replace(old, new, 1)
     aq_anchor = (
         "  double target=smooth?(double)q->count/(double)q->reserve:1.0;\n"
         "  if(target>1) target=1; if(target<.02) target=.02;\n"
