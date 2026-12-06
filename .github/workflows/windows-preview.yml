@@ -3,6 +3,8 @@ name: Windows offline preview
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,13 +22,42 @@ jobs:
           dotnet-version: '10.0.x'
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libvulkan-dev libegl1 libgl1 libxkbcommon-x11-0
+          sudo apt-get install -y build-essential libvulkan-dev libx11-dev libegl1 libgl1 libxkbcommon-x11-0 glslang-tools spirv-tools
           python -m pip install pytest Pillow lief==0.17.6 PyQt6 zstandard
-      - run: python -m pytest -q -rs
+      - run: python -m pytest -q -rs --junitxml=runtime-results.xml
         env:
           QT_QPA_PLATFORM: offscreen
 
+      - name: Require graphics and audio regression coverage
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("runtime-results.xml").findall(".//testcase")
+          required = (
+              "test_framegen_", "test_audio_", "test_smx_surround",
+              "test_fsr_viewport", "test_nvn_perf_guards",
+              "test_runtime_validation",
+          )
+          critical = [
+              c for c in cases
+              if c.get("classname", "").split(".")[-1].startswith(required)
+          ]
+          missing = [
+              prefix for prefix in required
+              if not any(c.get("classname", "").split(".")[-1].startswith(prefix)
+                         for c in critical)
+          ]
+          skipped = [
+              c.get("classname", "") + "." + c.get("name", "")
+              for c in critical if c.find("skipped") is not None
+          ]
+          if missing or skipped:
+              raise SystemExit(f"Missing test groups: {missing}; skipped: {skipped}")
+          print(f"Required runtime tests executed: {len(critical)}")
+          PY
+
   release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: windows-2025
     permissions:
