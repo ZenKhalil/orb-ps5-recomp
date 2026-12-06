@@ -114,7 +114,121 @@ static int check_wrap(void) {
     return 0;
 }
 
+
+static float rate_sample(unsigned frame,unsigned channel){
+    if(channel==0)
+        return ((int)(frame%97)-48)/64.f;
+    return ((int)(frame%71)-35)/64.f;
+}
+
+static int check_rate(unsigned rate){
+    memset(memory,0,sizeof memory);
+
+    SmxStream s={
+        .opened=1,.buf=64,.data=4352,
+        .cap=97,.format=5,.bps=4,
+        .channels=2,.stride=8,
+        .rate=rate,.gain=0.75f
+    };
+
+    const unsigned start=91;
+    const unsigned target=48000;
+
+    unsigned submitted=0,produced=0;
+    unsigned write=start;
+
+    gw32(s.buf+68,start);
+    gw32(s.buf+4100,start);
+
+    float empty[2]={0};
+    if(smx_pull(&s,empty,1)!=0) return 10;
+    if(s.consumed || s.rate_phase) return 11;
+
+    for(unsigned iteration=0;
+        produced<target && iteration<100000;
+        iteration++){
+
+        unsigned available=submitted-(unsigned)s.consumed;
+        unsigned free_frames=s.cap-1-available;
+
+        /* Vary packet sizes and periodically withhold input. */
+        unsigned burst=iteration%7==0
+            ? 0 : 1+(iteration*17)%73;
+
+        if(burst>free_frames) burst=free_frames;
+
+        for(unsigned i=0;i<burst;i++){
+            for(unsigned ch=0;ch<2;ch++){
+                float value=rate_sample(submitted,ch);
+                memcpy(GP(s.data)+write*s.stride+ch*4,
+                       &value,4);
+            }
+            submitted++;
+            if(++write==s.cap) write=0;
+        }
+
+        gw32(s.buf+4100,write);
+
+        unsigned want=1+(iteration*13)%32;
+        if(want>target-produced) want=target-produced;
+
+        float output[64];
+        for(unsigned i=0;i<64;i++) output[i]=0.125f;
+
+        u64 previous_underruns=s.underruns;
+
+        unsigned got=smx_pull(&s,output,want);
+
+        if(got>want) return 12;
+
+        /* Independent reference based on absolute output time. */
+        for(unsigned i=0;i<got;i++){
+            u64 position=(u64)(produced+i)*rate;
+            unsigned n=(unsigned)(position/48000);
+            double fraction=(position%48000)/48000.0;
+
+            for(unsigned ch=0;ch<2;ch++){
+                double a=rate_sample(n,ch);
+                double b=rate_sample(n+1,ch);
+                double expected=0.125+
+                    (a+(b-a)*fraction)*0.75;
+
+                if(fabs(output[i*2+ch]-expected)>2e-6)
+                    return 13;
+            }
+        }
+
+        for(unsigned i=got*2;i<64;i++)
+            if(output[i]!=0.125f) return 14;
+
+        produced+=got;
+
+        u64 position=(u64)produced*rate;
+        u64 expected_consumed=position/48000;
+
+        if(s.consumed!=expected_consumed) return 15;
+        if(s.rate_phase!=position%48000) return 16;
+
+        if(gr32(s.buf+68)!=
+            (start+expected_consumed)%s.cap) return 17;
+
+        if(s.consumed>submitted) return 18;
+        if(submitted-s.consumed>=s.cap) return 19;
+
+        if(s.underruns-previous_underruns!=(got<want))
+            return 20;
+    }
+
+    if(produced!=target) return 21;
+    if(s.consumed!=rate) return 22;
+    if(s.rate_phase!=0) return 23;
+
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if(argc==3 && !strcmp(argv[1],"rate"))
+        return check_rate((unsigned)atoi(argv[2]));
     if(argc==2 && !strcmp(argv[1],"wrap")) return check_wrap();
     unsigned channels = atoi(argv[1]);
     SmxStream s = {.opened=1, .buf=64, .data=4352, .cap=10, .format=2,
@@ -162,4 +276,15 @@ def test_stream_channel_impulses_reach_stereo(smx_runner, layout):
 def test_stream_ring_matches_modulo_reference(smx_runner):
     subprocess.run(
         [smx_runner, "wrap"], check=True, timeout=30
+    )
+
+
+@pytest.mark.parametrize("rate", [
+    8000, 16000, 22050, 24000, 32000,
+    44100, 48000, 88200, 96000, 192000,
+])
+def test_stream_sample_rate_and_clock(smx_runner, rate):
+    subprocess.run(
+        [smx_runner, "rate", str(rate)],
+        check=True, timeout=30
     )
