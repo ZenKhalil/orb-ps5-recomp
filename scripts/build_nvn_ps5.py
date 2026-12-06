@@ -283,17 +283,48 @@ def compat_headers_mtime() -> float:
 def stage_patched_nvn_file(src: Path, staged_dir: Path) -> Path:
     """Apply minimal PS5 FreeBSD/DMEM/16K-page overrides into build/nvn_ps5/staged/ without touching upstream."""
     name = src.name
-    if name not in ("hle_nvn.c", "vk_dev.c", "vk_mem.c", "vk_tex.c", "nxs_rt.c", "vk_shader.c", "vk_pipe.c", "vk_present.c", "vk_replay.c"):
+    if name not in ("hle_nvn.c", "hle_nvn_registry.gen.c", "vk_dev.c", "vk_mem.c", "vk_tex.c", "nxs_rt.c", "vk_shader.c", "vk_pipe.c", "vk_present.c", "vk_replay.c"):
         return src
 
     text = src.read_text(encoding="utf-8")
     if name == "hle_nvn.c":
+        # Implement the window-builder getter and its guest ABI adapter.
+        setter = "NVN(nvnWindowBuilderSetPresentInterval, void, NVNwindowBuilder *b, int v) { WB(b)->interval = v; }"
+        getter = """
+NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) {
+    return ((const win_builder_t *)b)->interval;
+}
+
+NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
+    const NVNwindowBuilder *b = (const NVNwindowBuilder *)(uintptr_t)cpu->x[0];
+    int r = h_nvnWindowBuilderGetPresentInterval(b);
+    cpu->x[0] = (uint64_t)(int64_t)r;
+}
+"""
+        assert text.count(setter) == 1
+        text = text.replace(setter, setter + getter, 1)
         # Enable built-in C SHA-256 (upstream gates it on __linux__)
         text = text.replace(
             "#ifdef __linux__\n/* Linux: a plain SHA-256",
             "#if 1\n/* PS5/Linux: a plain SHA-256",
             1,
         )
+    elif name == "hle_nvn_registry.gen.c":
+        # Replace the generated stub with the implemented adapter.
+        old = r"""NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
+    static uint8_t seen; nxrt_stub_log("nvnWindowBuilderGetPresentInterval", "nvn_protos.h", &seen, cpu);
+    cpu->x[0] = cpu->x[1] = 0; memset(cpu->q, 0, 4 * 16);
+}"""
+        new = "NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu);"
+
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+
+        old_entry = '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 0, "nvn_protos.h", NULL, adapter_nvnWindowBuilderGetPresentInterval}'
+        new_entry = '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 1, "hle_nvn.c", NULL, adapter_nvnWindowBuilderGetPresentInterval}'
+
+        assert text.count(old_entry) == 1
+        text = text.replace(old_entry, new_entry, 1)
     elif name == "vk_dev.c":
         # Golden Rule 2.2: Enable VK_EXT_external_memory_host on PS5 RADV NAVI21 for zero-copy UMA NVN pools
         text = text.replace(

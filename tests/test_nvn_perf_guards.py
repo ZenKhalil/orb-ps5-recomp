@@ -476,3 +476,113 @@ int main(void) {
     ], check=True, timeout=60)
 
     subprocess.run([runner], check=True, timeout=10)
+
+
+def test_window_builder_present_interval(tmp_path):
+    import shutil
+    import subprocess
+    from scripts.build_nvn_ps5 import stage_patched_nvn_file
+
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+
+    root = ROOT / "third_party/upstream/runtime/nvn"
+
+    hle = stage_patched_nvn_file(
+        root / "hle_nvn.c", tmp_path
+    ).read_text()
+
+    registry = stage_patched_nvn_file(
+        root / "gen/hle_nvn_registry.gen.c", tmp_path
+    ).read_text()
+
+    assert (
+        '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 1,'
+        in registry
+    )
+
+    assert (
+        'nxrt_stub_log("nvnWindowBuilderGetPresentInterval"'
+        not in registry
+    )
+
+    start = hle.index("NVN(nvnWindowBuilderSetPresentInterval,")
+    end = hle.index("NVN(nvnWindowInitialize,", start)
+    implementation = hle[start:end]
+
+    defaults = next(
+        line for line in hle.splitlines()
+        if line.startswith("NVN(nvnWindowBuilderSetDefaults,")
+    )
+
+    runner_source = tmp_path / "window_interval.c"
+
+    runner_source.write_text(r"""
+#include <stdint.h>
+#include <assert.h>
+#include <string.h>
+
+typedef void NVNdevice;
+
+typedef struct {
+    NVNdevice *dev;
+    int interval;
+} win_builder_t;
+
+typedef win_builder_t NVNwindowBuilder;
+
+typedef struct {
+    uint64_t x[32];
+} NxwGuestCpu;
+
+#define WB(b) ((win_builder_t *)(b))
+#define NVN(name, ret, ...) static ret h_##name(__VA_ARGS__)
+#define NXRT_API
+
+""" + defaults + "\n" + implementation + r"""
+
+int main(void) {
+    NVNwindowBuilder a={0}, b={0};
+
+    h_nvnWindowBuilderSetDefaults(&a);
+    h_nvnWindowBuilderSetDefaults(&b);
+
+    assert(h_nvnWindowBuilderGetPresentInterval(&a)==1);
+    assert(h_nvnWindowBuilderGetPresentInterval(&b)==1);
+
+    NxwGuestCpu cpu={0};
+
+    for(int interval=0;interval<=5;interval++){
+        h_nvnWindowBuilderSetPresentInterval(&a,interval);
+
+        assert(
+            h_nvnWindowBuilderGetPresentInterval(&a)==interval
+        );
+
+        cpu.x[0]=(uintptr_t)&a;
+        cpu.x[1]=12345;
+
+        adapter_nvnWindowBuilderGetPresentInterval(&cpu);
+
+        assert(cpu.x[0]==(uint64_t)interval);
+        assert(cpu.x[1]==12345);
+
+        assert(h_nvnWindowBuilderGetPresentInterval(&b)==1);
+    }
+
+    h_nvnWindowBuilderSetDefaults(&a);
+    assert(h_nvnWindowBuilderGetPresentInterval(&a)==1);
+
+    return 0;
+}
+""", encoding="utf-8")
+
+    runner = tmp_path / "window_interval"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2",
+        str(runner_source), "-o", str(runner)
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)
