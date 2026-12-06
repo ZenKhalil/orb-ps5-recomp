@@ -99,15 +99,18 @@ void main() {
 
     ivec2 best_d = ivec2(0, 0);
     float best_sad = sad0;
+    float best_raw_sad = sad0;
 
     /* Step 1: Coarse search +-6 px (step 2) -> +-24 px at 1080p */
     for (int dy = -6; dy <= 6; dy += 2) {
         for (int dx = -6; dx <= 6; dx += 2) {
             if (dx == 0 && dy == 0) continue;
             if (0.012 * float(abs(dx) + abs(dy)) >= best_sad) continue;
-            float s = block_sad(gid, ivec2(dx, dy), min_x, max_x, max_y, origin, best_sad) + 0.012 * float(abs(dx) + abs(dy));
+            float raw = block_sad(gid, ivec2(dx, dy), min_x, max_x, max_y, origin, best_sad);
+            float s = raw + 0.012 * float(abs(dx) + abs(dy));
             if (s < best_sad) {
                 best_sad = s;
+                best_raw_sad = raw;
                 best_d = ivec2(dx, dy);
             }
         }
@@ -120,9 +123,11 @@ void main() {
             if (dx == 0 && dy == 0) continue;
             ivec2 d = c + ivec2(dx, dy);
             if (0.012 * float(abs(d.x) + abs(d.y)) >= best_sad) continue;
-            float s = block_sad(gid, d, min_x, max_x, max_y, origin, best_sad) + 0.012 * float(abs(d.x) + abs(d.y));
+            float raw = block_sad(gid, d, min_x, max_x, max_y, origin, best_sad);
+            float s = raw + 0.012 * float(abs(d.x) + abs(d.y));
             if (s < best_sad) {
                 best_sad = s;
+                best_raw_sad = raw;
                 best_d = d;
             }
         }
@@ -139,8 +144,8 @@ void main() {
     float spx = block_sad(gid, best_d + ivec2( 1, 0), min_x, max_x, max_y, origin, full_block);
     float smy = block_sad(gid, best_d + ivec2( 0,-1), min_x, max_x, max_y, origin, full_block);
     float spy = block_sad(gid, best_d + ivec2( 0, 1), min_x, max_x, max_y, origin, full_block);
-    float denom_x = max(smx + spx - 2.0 * best_sad, 0.001);
-    float denom_y = max(smy + spy - 2.0 * best_sad, 0.001);
+    float denom_x = max(smx + spx - 2.0 * best_raw_sad, 0.001);
+    float denom_y = max(smy + spy - 2.0 * best_raw_sad, 0.001);
     float fx = clamp(0.5 * (smx - spx) / denom_x, -0.5, 0.5);
     float fy = clamp(0.5 * (smy - spy) / denom_y, -0.5, 0.5);
 

@@ -86,3 +86,73 @@ int main() {
     exe = tmp_path / "scores"
     subprocess.run([cxx, "-std=c++17", "-O2", source, "-o", exe], check=True)
     subprocess.run([exe], check=True)
+
+
+def test_subpixel_refinement_uses_raw_scores(tmp_path):
+    cxx = shutil.which("c++")
+    if not cxx:
+        pytest.skip("host C++ compiler required")
+
+    shader = SHADER.read_text()
+    assert shader.count("best_raw_sad = raw;") == 2
+
+    start = shader.index("float denom_x =")
+    end = shader.index("vec2 uv_flow", start)
+    refinement = shader[start:end]
+
+    source = tmp_path / "subpixel.cpp"
+    source.write_text(r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+
+float max(float a, float b) {
+    return std::max(a, b);
+}
+
+float clamp(float x, float lo, float hi) {
+    return std::clamp(x, lo, hi);
+}
+
+void check(float offset_x, float offset_y, float penalty) {
+    /* Synthetic parabolic error surface with a known minimum. */
+    const float curvature = 0.1f;
+    const float base = 0.02f;
+
+    float best_raw_sad = base + curvature *
+        (offset_x * offset_x + offset_y * offset_y);
+
+    float best_sad = best_raw_sad + penalty;
+
+    float smx = best_raw_sad + curvature * (1.f + 2.f * offset_x);
+    float spx = best_raw_sad + curvature * (1.f - 2.f * offset_x);
+    float smy = best_raw_sad + curvature * (1.f + 2.f * offset_y);
+    float spy = best_raw_sad + curvature * (1.f - 2.f * offset_y);
+
+""" + refinement + r"""
+
+    assert(std::fabs(fx - offset_x) < 1e-5f);
+    assert(std::fabs(fy - offset_y) < 1e-5f);
+}
+
+int main() {
+    const float offsets[] = {-0.4f, -0.2f, 0.f, 0.2f, 0.4f};
+    const float penalties[] = {0.f, 0.024f, 0.072f, 0.144f};
+
+    for (float x : offsets)
+    for (float y : offsets)
+    for (float penalty : penalties)
+        check(x, y, penalty);
+
+    return 0;
+}
+""")
+
+    runner = tmp_path / "subpixel"
+
+    subprocess.run([
+        cxx, "-std=c++17", "-O2",
+        str(source), "-o", str(runner),
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)
