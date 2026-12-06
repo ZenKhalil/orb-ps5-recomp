@@ -586,3 +586,122 @@ int main(void) {
     ], check=True, timeout=60)
 
     subprocess.run([runner], check=True, timeout=10)
+
+
+def test_particle_warp_sync_policy():
+    entry = (ROOT / "ps5/orbitals_entry_ps5.c").read_text()
+    vk = ROOT / "third_party/upstream/runtime/nvn/vk"
+
+    device = (vk / "vk_dev.c").read_text()
+    shader = (vk / "vk_shader.c").read_text()
+    subgroups = (vk / "vk_subgroups.h").read_text()
+
+    assert 'setenv("NXRT_VK_WARP_SYNC",' in entry
+    assert '"/particle-warp-sync-off.flag"' in entry
+    assert '? "0" : "1", 0);' in entry
+
+    assert "g_vk.warp_sync = warp_requested && warp_supported" in device
+
+    assert (
+        "g_vk.warp_sync && s->stage == VKS_CS "
+        "&& vk_is_particle_sort_shader(key)"
+        in shader
+    )
+
+    for key in (
+        "5c7fb5af900ce0bc",
+        "f27f74bb26d86ae9",
+        "d032ce5090303e01",
+    ):
+        assert key in subgroups
+
+
+def test_particle_warp_sync_spirv(tmp_path):
+    import ctypes
+    import subprocess
+
+    cc = shutil.which("cc")
+    glslang = shutil.which("glslangValidator")
+    validator = shutil.which("spirv-val")
+
+    if os.name != "posix" or not all((cc, glslang, validator)):
+        pytest.skip("Native compiler and SPIR-V tools required")
+
+    vk = ROOT / "third_party/upstream/runtime/nvn/vk"
+    library = tmp_path / "libwarp.so"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2", "-shared", "-fPIC",
+        str(vk / "vk_spv_issue2.c"),
+        "-o", str(library)
+    ], check=True)
+
+    shader = tmp_path / "particle.comp"
+    original = tmp_path / "original.spv"
+    modified = tmp_path / "modified.spv"
+
+    shader.write_text("""
+#version 450
+layout(local_size_x=32) in;
+layout(set=0, binding=0) buffer Output {
+    uint values[];
+} result_data;
+
+shared uint scratch[32];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    scratch[i] = i + 1u;
+    result_data.values[i] = scratch[(i + 1u) % 32u];
+}
+""")
+
+    subprocess.run([
+        glslang, "-V", "--target-env", "vulkan1.3",
+        str(shader), "-o", str(original)
+    ], check=True)
+
+    data = original.read_bytes()
+    words = (ctypes.c_uint32 * (len(data)//4)).from_buffer_copy(data)
+
+    lib = ctypes.CDLL(str(library))
+    libc = ctypes.CDLL(None)
+
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+
+    transform = lib.vkspv_warp_sync
+    transform.argtypes = [
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_uint),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    transform.restype = ctypes.c_void_p
+
+    count = ctypes.c_size_t()
+    control = ctypes.c_uint()
+    memory = ctypes.c_uint()
+
+    ptr = transform(
+        words, len(words),
+        ctypes.byref(count),
+        ctypes.byref(control),
+        ctypes.byref(memory)
+    )
+
+    assert ptr
+
+    try:
+        assert control.value > 0
+        modified.write_bytes(ctypes.string_at(ptr, count.value * 4))
+    finally:
+        libc.free(ptr)
+
+    assert bytes(words) == data
+
+    for module in (original, modified):
+        subprocess.run([
+            validator, "--target-env", "vulkan1.3", str(module)
+        ], check=True)
