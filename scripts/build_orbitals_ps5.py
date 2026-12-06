@@ -908,6 +908,210 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         "for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x38; memset(e,0,0x38); memcpy(e+0x28,g_clock_id,16); }",
         1,
     )
+    # Use the decoder ABI supplied by the existing PS5 SDK.
+    opus_headers = '#include "opus.h"\n#include "opus_multistream.h"'
+    assert svc_c.count(opus_headers) == 1
+    svc_c = svc_c.replace(
+        opus_headers, '#include "orbitals_opus_abi.h"', 1)
+    # Validate guest buffers before passing them to the native Opus decoder.
+    start = svc_c.index("static int hwopus_dec(")
+    end = svc_c.index("static int hwacod_client_disp(", start)
+
+    svc_c = svc_c[:start] + r"""
+static int hwopus_guest_range(u64 a, u64 n, u32 perm){
+  if(!a || a<AS_BASE || a>=AS_SIZE || !n || n>AS_SIZE-a)
+    return 0;
+
+  while(n){
+    MemBlock b;
+    mem_query(a,&b);
+
+    if((b.perm&perm)!=perm || a<b.addr || a-b.addr>=b.size)
+      return 0;
+
+    u64 step=b.size-(a-b.addr);
+    if(step>n) step=n;
+    a+=step;
+    n-=step;
+  }
+
+  return 1;
+}
+
+static int hwopus_valid_rate(u32 rate){
+  return rate==8000 || rate==12000 || rate==16000 ||
+         rate==24000 || rate==48000;
+}
+
+static int hwopus_dec(SvcObj* o, IpcCtx* c){
+  HwOpus* h=(HwOpus*)o->data;
+
+  switch(c->cmd){
+    case 0: case 2: case 4: case 5:
+    case 6: case 7: case 8: case 9:
+      break;
+    default:
+      return 0;
+  }
+
+  if(!h || !h->dec || !h->ch)
+    return OPUS_ERR;
+
+  int perf=c->cmd>=4;
+  int reset=c->cmd>=6 && (in32(c,0)&1);
+
+  u64 ia=0,is=0,oa=0,os=0;
+  buf_in(c,0,&ia,&is);
+  buf_out(c,0,&oa,&os);
+
+  if(!ia && !is){
+    out32(c,0);
+    out32(c,0);
+    if(perf) out64(c,0);
+    return 0;
+  }
+
+  if(is<8 || !hwopus_guest_range(ia,8,PERM_R))
+    return OPUS_ERR;
+
+  const u8* in=GP(ia);
+  u32 size=be32(in);
+
+  if(size>INT32_MAX || (u64)size+8>is ||
+     !hwopus_guest_range(ia,(u64)size+8,PERM_R))
+    return OPUS_ERR;
+
+  u64 cap=os/(2u*h->ch);
+  u64 maximum=(u64)h->rate*120/1000;
+  if(cap>maximum) cap=maximum;
+
+  u64 bytes=cap*h->ch*2;
+
+  if(!cap || (oa&1) ||
+     !hwopus_guest_range(oa,bytes,PERM_W))
+    return OPUS_ERR;
+
+  /* Do not let decoded PCM overwrite the compressed input packet. */
+  if(ia<oa+bytes && oa<ia+(u64)size+8)
+    return OPUS_ERR;
+
+  if(reset){
+    int err=h->ms
+      ? opus_multistream_decoder_ctl(
+          (OpusMSDecoder*)h->dec,OPUS_RESET_STATE)
+      : opus_decoder_ctl(
+          (OpusDecoder*)h->dec,OPUS_RESET_STATE);
+
+    if(err!=0) return OPUS_ERR;
+  }
+
+  int smp=h->ms
+    ? opus_multistream_decode(
+        (OpusMSDecoder*)h->dec,in+8,(opus_int32)size,
+        (opus_int16*)GP(oa),(int)cap,0)
+    : opus_decode(
+        (OpusDecoder*)h->dec,in+8,(opus_int32)size,
+        (opus_int16*)GP(oa),(int)cap,0);
+
+  if(smp<0 || (u64)smp>cap)
+    return OPUS_ERR;
+
+  out32(c,size+8);
+  out32(c,(u32)smp);
+  if(perf) out64(c,0);
+
+  return 0;
+}
+
+static SvcObj* hwopus_open(
+    u32 rate,u32 ch,const u8* ms,int ex,u64 ms_size)
+{
+  u32 streams=0,coupled=0;
+  const u8* mapping=NULL;
+
+  if(ms){
+    u32 offset=ex?24:16;
+
+    if(ms_size<offset)
+      return NULL;
+
+    memcpy(&rate,ms,4);
+    memcpy(&ch,ms+4,4);
+    memcpy(&streams,ms+8,4);
+    memcpy(&coupled,ms+12,4);
+
+    if(!ch || ch>255 || !streams || streams>255 ||
+       coupled>streams || streams+coupled>255 ||
+       ms_size<(u64)offset+ch)
+      return NULL;
+
+    mapping=ms+offset;
+
+    for(u32 i=0;i<ch;i++)
+      if(mapping[i]!=255 && mapping[i]>=streams+coupled)
+        return NULL;
+  } else {
+    if(!rate) rate=48000;
+    if(!ch) ch=2;
+    if(ch>2) return NULL;
+  }
+
+  if(!hwopus_valid_rate(rate))
+    return NULL;
+
+  int err=0;
+
+  void* decoder=ms
+    ? (void*)opus_multistream_decoder_create(
+        rate,ch,streams,coupled,mapping,&err)
+    : (void*)opus_decoder_create(rate,ch,&err);
+
+  if(!decoder || err){
+    if(decoder){
+      if(ms) opus_multistream_decoder_destroy(decoder);
+      else opus_decoder_destroy(decoder);
+    }
+    return NULL;
+  }
+
+  SvcObj* o=svcobj_new(
+      "IHardwareOpusDecoder",hwopus_dec,sizeof(HwOpus));
+
+  o->destroy=hwopus_destroy;
+
+  HwOpus* h=(HwOpus*)o->data;
+  h->rate=rate;
+  h->ch=ch;
+  h->ms=ms!=NULL;
+  h->dec=decoder;
+
+  return o;
+}
+
+""" + svc_c[end:]
+
+    old = """    case 0: case 4: out_obj(c,hwopus_open(in32(c,0),in32(c,4),NULL,0)); return 0;
+    case 2: case 6: buf_in(c,0,&a,&s); out_obj(c,hwopus_open(0,0,(a && s>=16)? GP(a) : NULL,c->cmd==6)); return 0;"""
+
+    new = """    case 0: case 4: {
+      if(c->raw_size<8) return OPUS_ERR;
+      SvcObj* decoder=hwopus_open(in32(c,0),in32(c,4),NULL,0,0);
+      if(!decoder) return OPUS_ERR;
+      out_obj(c,decoder);
+      return 0;
+    }
+    case 2: case 6: {
+      buf_in(c,0,&a,&s);
+      if(s>280 || !hwopus_guest_range(a,s,PERM_R))
+        return OPUS_ERR;
+      SvcObj* decoder=hwopus_open(0,0,GP(a),c->cmd==6,s);
+      if(!decoder) return OPUS_ERR;
+      out_obj(c,decoder);
+      return 0;
+    }"""
+
+    assert svc_c.count(old) == 1
+    svc_c = svc_c.replace(old,new,1)
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).
@@ -1121,7 +1325,6 @@ def build_runtime(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> P
         "-fdata-sections",
         "-DSWR_HAVE_NVN=1",
         "-DSWR_NO_H264=1",
-        "-DSWR_NO_OPUS=1",
         '-DSWR_RELEASE="0.1.5-ps5"',
         f'-DSWR_CODE_CONTRACT="{contract}"',
         f"-I{staged_dir}",
@@ -1203,6 +1406,23 @@ def link_and_sign(
     eboot_elf = link_dir / "eboot.elf.new"
     fself = out_dir / "eboot.bin"
 
+    # The SDK ships compiled Opus objects but does not necessarily
+    # list them directly in its normal linker inputs.
+    opus_objects = sorted((kit / "obj").glob("opus_*.o"))
+    if not opus_objects:
+        raise SystemExit("PS5 SDK is missing Opus decoder objects")
+
+    opus_archive = link_dir / "liborbitals_opus.a"
+    opus_archive.unlink(missing_ok=True)
+
+    ar = str(tools / "llvm-ar") if (tools / "llvm-ar").is_file() else (shutil.which("llvm-ar") or "ar")
+
+    subprocess.run(
+        [ar, "rcs", str(opus_archive), *map(str, opus_objects)],
+        check=True,
+    )
+
+    print(f"[audio] Opus archive ready ({len(opus_objects)} objects)")
     link_args = (
         [
             "-m",
@@ -1237,6 +1457,7 @@ def link_and_sign(
         ]
         + stubs
         + [place(a) for a in lk["inputs"]]
+        + [str(opus_archive)]
         + ["--as-needed"]
         + sorted(str(sdk_lib / f) for f in os.listdir(sdk_lib) if f.endswith(".so"))
         + ["--hash-style=gnu"]

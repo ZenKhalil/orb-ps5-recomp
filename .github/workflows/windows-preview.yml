@@ -22,7 +22,7 @@ jobs:
           dotnet-version: '10.0.x'
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential libvulkan-dev libx11-dev libegl1 libgl1 libxkbcommon-x11-0 glslang-tools spirv-tools
+          sudo apt-get install -y build-essential libvulkan-dev libx11-dev libegl1 libgl1 libxkbcommon-x11-0 glslang-tools spirv-tools libopus-dev
           python -m pip install pytest Pillow lief==0.17.6 PyQt6 zstandard
       - run: python -m pytest -q -rs --junitxml=runtime-results.xml
         env:
