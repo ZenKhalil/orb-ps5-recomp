@@ -945,6 +945,89 @@ static const vks_shader *fs_variant_l(const vks_shader *fs_, int flags) {
             1,
         )
     elif name == "vk_pipe.c":
+        # Coordinate foreground and prewarm compilation by pipeline key.
+        start = text.index("// The first of two threads that made the same pipeline")
+        end = text.index("// ---------- Graphics pipeline libraries", start)
+
+        text = text[:start] + r"""
+static int g_pipeline_building;
+#define PIPE_BUILDING ((void *)&g_pipeline_building)
+static CONDITION_VARIABLE g_pipeline_ready = CONDITION_VARIABLE_INIT;
+
+/* NULL means this caller owns the compilation.
+ * Never hold the map lock while invoking the Vulkan compiler. */
+static void *pipeline_find_or_claim(
+    vk_hmap *m, const void *k,
+    vk_hmap *layouts, void **layout)
+{
+    AcquireSRWLockExclusive(&g_pl);
+    void *hit = vk_hm_get(m, k);
+
+    while (hit == PIPE_BUILDING) {
+        if (t_prewarm) {
+            ReleaseSRWLockExclusive(&g_pl);
+            return PIPE_FAILED;
+        }
+
+        SleepConditionVariableSRW(
+            &g_pipeline_ready, &g_pl, INFINITE, 0);
+        hit = vk_hm_get(m, k);
+    }
+
+    if (!hit)
+        vk_hm_put(m, k, PIPE_BUILDING);
+    else if (hit != PIPE_FAILED && layouts && layout)
+        *layout = vk_hm_get(layouts, k);
+
+    ReleaseSRWLockExclusive(&g_pl);
+    return hit;
+}
+
+static VkPipeline pipeline_publish(
+    vk_hmap *m, const void *k, VkPipeline p)
+{
+    AcquireSRWLockExclusive(&g_pl);
+    vk_hm_put(m, k, p ? (void *)p : PIPE_FAILED);
+    WakeAllConditionVariable(&g_pipeline_ready);
+    ReleaseSRWLockExclusive(&g_pl);
+    return p;
+}
+
+""" + text[end:]
+
+        old = (
+            "AcquireSRWLockShared(&g_pl); void *hit = vk_hm_get(&g_gfx, k); "
+            "void *gl = hit ? vk_hm_get(&g_gpl_layouts, k) : NULL; "
+            "ReleaseSRWLockShared(&g_pl);"
+        )
+        new = (
+            "void *gl = NULL;\n"
+            "    void *hit = pipeline_find_or_claim("
+            "&g_gfx, k, &g_gpl_layouts, &gl);"
+        )
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+
+        old = (
+            "AcquireSRWLockShared(&g_pl); "
+            "void *hit = vk_hm_get(&g_cs, &cs); "
+            "ReleaseSRWLockShared(&g_pl);"
+        )
+        new = (
+            "void *hit = pipeline_find_or_claim("
+            "&g_cs, &cs, NULL, NULL);"
+        )
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+
+        # The linked pipeline's layout must be published before its handle.
+        old = "VkPipeline q = put_first(&g_gfx, k, p); g_gpl_layout_put(k, gl);"
+        new = "g_gpl_layout_put(k, gl); VkPipeline q = put_first(&g_gfx, k, p);"
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+
+        assert text.count("put_first(") == 5
+        text = text.replace("put_first(", "pipeline_publish(")
         # Handle both '/' and '\\' when constructing pipeline manifest path
         text = text.replace(
             "wchar_t *s = wcsrchr(out, L'\\\\');",

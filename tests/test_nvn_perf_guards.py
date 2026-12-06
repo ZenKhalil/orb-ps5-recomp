@@ -705,3 +705,163 @@ void main() {
         subprocess.run([
             validator, "--target-env", "vulkan1.3", str(module)
         ], check=True)
+
+
+def test_pipeline_compilation_single_owner(tmp_path):
+    import subprocess
+    from scripts.build_nvn_ps5 import stage_patched_nvn_file
+
+    cc = shutil.which("cc")
+    if os.name != "posix" or not cc:
+        pytest.skip("POSIX C compiler required")
+
+    vk = ROOT / "third_party/upstream/runtime/nvn/vk"
+
+    staged = stage_patched_nvn_file(
+        vk / "vk_pipe.c", tmp_path
+    ).read_text()
+
+    start = staged.index("static int g_pipeline_building;")
+    end = staged.index(
+        "// ---------- Graphics pipeline libraries", start
+    )
+
+    (tmp_path / "pipeline.inc").write_text(staged[start:end])
+
+    harness = tmp_path / "pipeline_test.c"
+
+    harness.write_text(r"""
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sched.h>
+#include "vk_hmap.h"
+
+typedef void *VkPipeline;
+typedef pthread_cond_t CONDITION_VARIABLE;
+
+#define CONDITION_VARIABLE_INIT PTHREAD_COND_INITIALIZER
+#define INFINITE 0
+#define AcquireSRWLockExclusive pthread_mutex_lock
+#define ReleaseSRWLockExclusive pthread_mutex_unlock
+#define WakeAllConditionVariable pthread_cond_broadcast
+
+static pthread_mutex_t g_pl = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int t_prewarm;
+static int failed_mark;
+
+#define PIPE_FAILED ((void *)&failed_mark)
+
+static _Atomic int waiting;
+static _Atomic int completed;
+
+static int wait_ready(
+    pthread_cond_t *c, pthread_mutex_t *m,
+    int timeout, int flags)
+{
+    atomic_store(&waiting, 1);
+    return pthread_cond_wait(c, m);
+}
+
+#define SleepConditionVariableSRW wait_ready
+
+#include "pipeline.inc"
+
+static vk_hmap pipelines = {sizeof(int)};
+static vk_hmap layouts = {sizeof(int)};
+static int handles[4];
+static int layout_handle;
+static int requested_key = 1;
+static void *expected;
+
+static void *consumer(void *arg) {
+    void *layout = NULL;
+
+    void *result = pipeline_find_or_claim(
+        &pipelines, &requested_key, &layouts, &layout);
+
+    assert(result == expected);
+
+    if (expected != PIPE_FAILED)
+        assert(layout == &layout_handle);
+
+    atomic_store(&completed, 1);
+    return NULL;
+}
+
+static void check_case(int failure) {
+    int unrelated = 2;
+    pthread_t thread;
+
+    atomic_store(&waiting, 0);
+    atomic_store(&completed, 0);
+
+    /* A prewarm thread claims a missing pipeline. */
+    t_prewarm = 1;
+
+    assert(!pipeline_find_or_claim(
+        &pipelines, &requested_key, NULL, NULL));
+
+    /* A second prewarm request must not compile it again. */
+    assert(pipeline_find_or_claim(
+        &pipelines, &requested_key, NULL, NULL) == PIPE_FAILED);
+
+    t_prewarm = 0;
+
+    expected = failure ? PIPE_FAILED : &handles[0];
+
+    assert(!pthread_create(&thread, NULL, consumer, NULL));
+
+    while (!atomic_load(&waiting))
+        sched_yield();
+
+    assert(!atomic_load(&completed));
+
+    /* Unrelated pipelines remain accessible during compilation. */
+    assert(!pipeline_find_or_claim(
+        &pipelines, &unrelated, NULL, NULL));
+
+    assert(pipeline_publish(
+        &pipelines, &unrelated, &handles[1]) == &handles[1]);
+
+    assert(pipeline_find_or_claim(
+        &pipelines, &unrelated, NULL, NULL) == &handles[1]);
+
+    if (!failure) {
+        pthread_mutex_lock(&g_pl);
+        vk_hm_put(&layouts, &requested_key, &layout_handle);
+        pthread_mutex_unlock(&g_pl);
+    }
+
+    pipeline_publish(
+        &pipelines, &requested_key,
+        failure ? NULL : &handles[0]);
+
+    assert(!pthread_join(thread, NULL));
+    assert(atomic_load(&completed));
+
+    assert(pipeline_find_or_claim(
+        &pipelines, &requested_key, NULL, NULL) == expected);
+
+    vk_hm_free(&pipelines);
+    vk_hm_free(&layouts);
+}
+
+int main(void) {
+    for (int i = 0; i < 100; i++) {
+        check_case(0);
+        check_case(1);
+    }
+    return 0;
+}
+""", encoding="utf-8")
+
+    binary = tmp_path / "pipeline_test"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2", "-pthread",
+        "-I", str(vk),
+        str(harness), "-o", str(binary)
+    ], check=True, timeout=60)
+
+    subprocess.run([binary], check=True, timeout=20)
