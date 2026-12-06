@@ -68,3 +68,521 @@ def test_cutoff_changes_rebuild_both_shaders(tmp_path, monkeypatch) -> None:
     os.utime(cutoff, (newer, newer))
     build.build_builtin_shaders(nvn, out)
     assert all(header.read_bytes() != old for header, old in zip(headers, before))
+
+
+def test_masked_texture_clear_preserves_channels(tmp_path):
+    import subprocess
+    from scripts import build_nvn_ps5 as build
+
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+
+    upstream = (
+        ROOT / "third_party/upstream/runtime/nvn/vk/vk_replay.c"
+    )
+
+    staged = build.stage_patched_nvn_file(
+        upstream, tmp_path
+    ).read_text()
+
+    start = staged.index("static void clear_tex(")
+    end = staged.index("// ---------- Counters", start)
+    clear = staged[start:end]
+
+    assert "clear_draw(im, vf, lv" in clear
+    assert "if (!mask) return;" in clear
+    assert "cleared whole (a partial mask" not in clear
+
+    runner_source = tmp_path / "masked_clear.c"
+    runner_source.write_text(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+#define VKF_COMPRESSED 1
+#define RED_ONCE(...) ((void)0)
+#define PASS_END() ((void)0)
+
+typedef struct {
+    unsigned flags;
+    VkFormat vk;
+} format_info;
+
+typedef struct {
+    struct { int format; } d;
+} tex_t;
+
+typedef struct {
+    int xoffset,yoffset,zoffset,width,height,depth;
+} region_t;
+
+typedef struct {
+    int tex,has_view,is_uint;
+    struct {
+        unsigned set_levels,base_level;
+        unsigned set_layers,min_layer;
+        unsigned set_format,format;
+    } view;
+    region_t r;
+    unsigned mask;
+    union {
+        float f[4];
+        uint32_t u[4];
+    } c;
+} p_clear_tex;
+
+typedef struct {
+    format_info *fi;
+    unsigned w,h,levels,layers;
+    VkImageViewType vtype;
+    VkImageUsageFlags usage;
+    VkImageAspectFlags aspect;
+    VkImageLayout rest;
+    VkImage img;
+    int content;
+} vkt_image;
+
+static tex_t texture;
+static format_info format = {
+    0, VK_FORMAT_R8G8B8A8_UNORM
+};
+
+static vkt_image image;
+static struct { unsigned clears; } g_st;
+
+static unsigned draws, transfers, passes;
+static unsigned observed_mask;
+static unsigned observed_layer;
+static unsigned observed_layers;
+static VkRect2D observed_rect;
+static float pixels[4];
+
+static const tex_t *snap(int id) { return &texture; }
+
+static vkt_image *vkt_resolve(const tex_t *t) {
+    return &image;
+}
+
+static unsigned mipd(unsigned d,unsigned lv) {
+    return d >> lv ? d >> lv : 1;
+}
+
+static VkFormat vkf_view_format(int f,int v) {
+    return format.vk;
+}
+
+static unsigned fmt_channels(VkFormat f) {
+    return f == VK_FORMAT_R8G8_UNORM ? 3 : 15;
+}
+
+static int fmt_int_kind(VkFormat f) { return 0; }
+
+static VkClearValue clear_color_value(
+    VkFormat f,const float *c,const uint32_t *u,int is_uint
+) {
+    VkClearValue val;
+    memcpy(val.color.float32,c,16);
+    return val;
+}
+
+static void clear_draw(
+    vkt_image *im,VkFormat f,uint32_t lv,
+    uint32_t layer,uint32_t layers,int ds,int kind,
+    unsigned mask,int dw,unsigned sm,VkRect2D rect,
+    const uint32_t values[4],float depth,uint32_t stencil
+) {
+    draws++;
+    observed_mask=mask;
+    observed_layer=layer;
+    observed_layers=layers;
+    observed_rect=rect;
+
+    for(unsigned i=0;i<4;i++)
+        if(mask & (1u<<i))
+            memcpy(&pixels[i],&values[i],4);
+}
+
+static VkImageView vkt_view_raw_(
+    vkt_image *im,VkFormat f,VkImageViewType vt,
+    unsigned lv,unsigned nl,unsigned layer,unsigned layers,
+    VkImageAspectFlags aspect,const VkComponentMapping *mapping
+) {
+    return (VkImageView)(uintptr_t)1;
+}
+
+static void clear_pass(
+    VkImageView v,VkFormat f,int ds,int cd,int cs,
+    VkRect2D rect,uint32_t layers,VkClearValue val
+) { passes++; }
+
+static VkCommandBuffer vks_cb(void) { return VK_NULL_HANDLE; }
+static void barrier_all(VkCommandBuffer cb) {}
+
+static VkImageLayout xfer_in(
+    VkCommandBuffer cb,vkt_image *im,int write
+) { return VK_IMAGE_LAYOUT_GENERAL; }
+
+static void xfer_out(
+    VkCommandBuffer cb,vkt_image *im,VkImageLayout l
+) {}
+
+#define vkCmdClearColorImage(...) (++transfers)
+#define vkCmdClearDepthStencilImage(...) (++transfers)
+
+""" + clear + r"""
+
+int main(void) {
+    image = (vkt_image){
+        .fi=&format,.w=128,.h=128,
+        .levels=2,.layers=4,
+        .vtype=VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .aspect=VK_IMAGE_ASPECT_COLOR_BIT,
+        .rest=VK_IMAGE_LAYOUT_GENERAL
+    };
+
+    p_clear_tex c = {
+        .r={4,8,1,16,24,2},
+        .mask=5,
+        .c.f={0.1f,0.2f,0.3f,0.4f}
+    };
+
+    pixels[0]=pixels[1]=pixels[2]=pixels[3]=0.8f;
+
+    clear_tex(&c);
+
+    assert(draws==1 && transfers==0 && passes==0);
+    assert(observed_mask==5);
+    assert(observed_layer==1 && observed_layers==2);
+    assert(observed_rect.offset.x==4);
+    assert(observed_rect.offset.y==8);
+    assert(observed_rect.extent.width==16);
+    assert(observed_rect.extent.height==24);
+
+    assert(pixels[0]==0.1f && pixels[1]==0.8f);
+    assert(pixels[2]==0.3f && pixels[3]==0.8f);
+
+    /* A zero mask must be a no-op. */
+    c.mask=0;
+    clear_tex(&c);
+    assert(draws==1 && transfers==0 && passes==0);
+
+    /* Full channel masks retain the existing fast path. */
+    c.mask=15;
+    clear_tex(&c);
+    assert(passes==1 && draws==1);
+
+    /* Unsupported masked clears must not overwrite data. */
+    image.usage=0;
+    c.mask=1;
+    clear_tex(&c);
+    assert(draws==1 && transfers==0 && passes==1);
+
+    /* Out-of-bounds masked regions must not submit a draw. */
+    image.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    c.r.xoffset=127;
+    clear_tex(&c);
+    assert(draws==1 && transfers==0 && passes==1);
+
+    return 0;
+}
+""", encoding="utf-8")
+
+    runner = tmp_path / "masked_clear"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2",
+        str(runner_source), "-o", str(runner)
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)
+
+
+def test_layered_texture_blit_preserves_all_layers(tmp_path):
+    import subprocess
+    from scripts import build_nvn_ps5 as build
+
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+
+    probe = subprocess.run(
+        [cc, "-E", "-x", "c", "-"],
+        input="#include <vulkan/vulkan.h>",
+        text=True,
+        capture_output=True,
+    )
+    if probe.returncode:
+        pytest.skip("Vulkan headers required")
+
+    upstream = ROOT / "third_party/upstream/runtime/nvn/vk/vk_replay.c"
+    staged = build.stage_patched_nvn_file(
+        upstream, tmp_path
+    ).read_text()
+
+    start = staged.index("static void copy_t2t(")
+    end = staged.index("static void clear_tex(", start)
+    copy = staged[start:end]
+
+    assert "n < 64; z++" not in copy
+
+    start = copy.index("VkImageBlit r = {")
+    end = copy.index("else vkCmdBlitImage", start)
+    end = copy.index(";", end) + 1
+    blit = copy[start:end]
+
+    runner_source = tmp_path / "layered_blit.c"
+    runner_source.write_text(r"""
+#include <assert.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#define RED_ONCE(...) ((void)0)
+
+typedef struct {
+    int xoffset,yoffset,zoffset,width,height,depth;
+} region_t;
+
+typedef struct {
+    region_t sr,dr;
+} copy_t;
+
+typedef struct {
+    VkFormat vk;
+} format_t;
+
+typedef struct {
+    unsigned layers;
+    VkImage img;
+    format_t *fi;
+} image_t;
+
+static unsigned calls;
+static VkImageBlit observed;
+static VkFilter observed_filter;
+
+static void record_blit(
+    VkCommandBuffer cb,
+    VkImage src,VkImageLayout sl,
+    VkImage dst,VkImageLayout dl,
+    uint32_t count,
+    const VkImageBlit *region,
+    VkFilter filter
+) {
+    assert(count==1);
+    calls++;
+    observed=*region;
+    observed_filter=filter;
+}
+
+#define vkCmdBlitImage record_blit
+
+static void check(
+    int nz,int src_z,int dst_z,
+    unsigned src_layers,unsigned dst_layers,
+    int mirrored,int filt,int expected
+) {
+    format_t fmt={VK_FORMAT_R8G8B8A8_UNORM};
+    image_t src={src_layers,VK_NULL_HANDLE,&fmt};
+    image_t dst={dst_layers,VK_NULL_HANDLE,&fmt};
+    image_t *s=&src,*d=&dst;
+
+    copy_t request={
+        .sr={4,8,src_z,32,64,nz},
+        .dr={16,24,dst_z,64,128,nz}
+    };
+    copy_t *c=&request;
+
+    unsigned sl=1,dl=2,sz0=3,dz0=5;
+
+    int x0=mirrored?80:16;
+    int x1=mirrored?16:80;
+    int y0=24,y1=152;
+
+    VkImageAspectFlags sa=VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageAspectFlags da=VK_IMAGE_ASPECT_COLOR_BIT;
+
+    VkCommandBuffer cb=VK_NULL_HANDLE;
+    VkImageLayout ls=VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout ld=VK_IMAGE_LAYOUT_GENERAL;
+
+    int depth=0,copied=1;
+    calls=0;
+
+""" + blit + r"""
+
+    assert(copied==expected);
+    assert(calls==(unsigned)expected);
+
+    if(expected) {
+        assert(observed.srcSubresource.layerCount==(unsigned)nz);
+        assert(observed.dstSubresource.layerCount==(unsigned)nz);
+
+        assert(observed.srcSubresource.baseArrayLayer==
+               sz0+(unsigned)src_z);
+        assert(observed.dstSubresource.baseArrayLayer==
+               dz0+(unsigned)dst_z);
+
+        assert(observed.srcSubresource.mipLevel==sl);
+        assert(observed.dstSubresource.mipLevel==dl);
+
+        assert(observed.srcOffsets[0].x==4);
+        assert(observed.srcOffsets[1].x==36);
+        assert(observed.srcOffsets[0].y==8);
+        assert(observed.srcOffsets[1].y==72);
+
+        assert(observed.dstOffsets[0].x==x0);
+        assert(observed.dstOffsets[1].x==x1);
+        assert(observed.dstOffsets[0].y==24);
+        assert(observed.dstOffsets[1].y==152);
+
+        assert(observed_filter==
+               (filt?VK_FILTER_LINEAR:VK_FILTER_NEAREST));
+    }
+}
+
+int main(void) {
+    const int counts[]={1,63,64,65,128,257};
+
+    for(unsigned i=0;i<sizeof counts/sizeof counts[0];i++)
+    for(int mirror=0;mirror<=1;mirror++)
+    for(int linear=0;linear<=1;linear++) {
+        int n=counts[i];
+
+        check(n,2,4,512,512,mirror,linear,1);
+
+        /* Exact final layer is valid. */
+        check(n,2,4,n+5,n+9,mirror,linear,1);
+
+        /* Source or destination extends beyond the image. */
+        check(n,2,4,n+4,n+9,mirror,linear,0);
+        check(n,2,4,n+5,n+8,mirror,linear,0);
+    }
+
+    check(65,-1,4,512,512,0,0,0);
+    check(65,2,-1,512,512,0,0,0);
+
+    return 0;
+}
+""", encoding="utf-8")
+
+    runner = tmp_path / "layered_blit"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2",
+        str(runner_source), "-o", str(runner)
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)
+
+
+def test_window_builder_present_interval(tmp_path):
+    import shutil
+    import subprocess
+    from scripts.build_nvn_ps5 import stage_patched_nvn_file
+
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+
+    root = ROOT / "third_party/upstream/runtime/nvn"
+
+    hle = stage_patched_nvn_file(
+        root / "hle_nvn.c", tmp_path
+    ).read_text()
+
+    registry = stage_patched_nvn_file(
+        root / "gen/hle_nvn_registry.gen.c", tmp_path
+    ).read_text()
+
+    assert (
+        '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 1,'
+        in registry
+    )
+
+    assert (
+        'nxrt_stub_log("nvnWindowBuilderGetPresentInterval"'
+        not in registry
+    )
+
+    start = hle.index("NVN(nvnWindowBuilderSetPresentInterval,")
+    end = hle.index("NVN(nvnWindowInitialize,", start)
+    implementation = hle[start:end]
+
+    defaults = next(
+        line for line in hle.splitlines()
+        if line.startswith("NVN(nvnWindowBuilderSetDefaults,")
+    )
+
+    runner_source = tmp_path / "window_interval.c"
+
+    runner_source.write_text(r"""
+#include <stdint.h>
+#include <assert.h>
+#include <string.h>
+
+typedef void NVNdevice;
+
+typedef struct {
+    NVNdevice *dev;
+    int interval;
+} win_builder_t;
+
+typedef win_builder_t NVNwindowBuilder;
+
+typedef struct {
+    uint64_t x[32];
+} NxwGuestCpu;
+
+#define WB(b) ((win_builder_t *)(b))
+#define NVN(name, ret, ...) static ret h_##name(__VA_ARGS__)
+#define NXRT_API
+
+""" + defaults + "\n" + implementation + r"""
+
+int main(void) {
+    NVNwindowBuilder a={0}, b={0};
+
+    h_nvnWindowBuilderSetDefaults(&a);
+    h_nvnWindowBuilderSetDefaults(&b);
+
+    assert(h_nvnWindowBuilderGetPresentInterval(&a)==1);
+    assert(h_nvnWindowBuilderGetPresentInterval(&b)==1);
+
+    NxwGuestCpu cpu={0};
+
+    for(int interval=0;interval<=5;interval++){
+        h_nvnWindowBuilderSetPresentInterval(&a,interval);
+
+        assert(
+            h_nvnWindowBuilderGetPresentInterval(&a)==interval
+        );
+
+        cpu.x[0]=(uintptr_t)&a;
+        cpu.x[1]=12345;
+
+        adapter_nvnWindowBuilderGetPresentInterval(&cpu);
+
+        assert(cpu.x[0]==(uint64_t)interval);
+        assert(cpu.x[1]==12345);
+
+        assert(h_nvnWindowBuilderGetPresentInterval(&b)==1);
+    }
+
+    h_nvnWindowBuilderSetDefaults(&a);
+    assert(h_nvnWindowBuilderGetPresentInterval(&a)==1);
+
+    return 0;
+}
+""", encoding="utf-8")
+
+    runner = tmp_path / "window_interval"
+
+    subprocess.run([
+        cc, "-std=c11", "-O2",
+        str(runner_source), "-o", str(runner)
+    ], check=True, timeout=60)
+
+    subprocess.run([runner], check=True, timeout=10)

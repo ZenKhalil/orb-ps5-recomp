@@ -283,17 +283,48 @@ def compat_headers_mtime() -> float:
 def stage_patched_nvn_file(src: Path, staged_dir: Path) -> Path:
     """Apply minimal PS5 FreeBSD/DMEM/16K-page overrides into build/nvn_ps5/staged/ without touching upstream."""
     name = src.name
-    if name not in ("hle_nvn.c", "vk_dev.c", "vk_mem.c", "vk_tex.c", "nxs_rt.c", "vk_shader.c", "vk_pipe.c", "vk_present.c", "vk_replay.c"):
+    if name not in ("hle_nvn.c", "hle_nvn_registry.gen.c", "vk_dev.c", "vk_mem.c", "vk_tex.c", "nxs_rt.c", "vk_shader.c", "vk_pipe.c", "vk_present.c", "vk_replay.c"):
         return src
 
     text = src.read_text(encoding="utf-8")
     if name == "hle_nvn.c":
+        # Implement the window-builder getter and its guest ABI adapter.
+        setter = "NVN(nvnWindowBuilderSetPresentInterval, void, NVNwindowBuilder *b, int v) { WB(b)->interval = v; }"
+        getter = """
+NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) {
+    return ((const win_builder_t *)b)->interval;
+}
+
+NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
+    const NVNwindowBuilder *b = (const NVNwindowBuilder *)(uintptr_t)cpu->x[0];
+    int r = h_nvnWindowBuilderGetPresentInterval(b);
+    cpu->x[0] = (uint64_t)(int64_t)r;
+}
+"""
+        assert text.count(setter) == 1
+        text = text.replace(setter, setter + getter, 1)
         # Enable built-in C SHA-256 (upstream gates it on __linux__)
         text = text.replace(
             "#ifdef __linux__\n/* Linux: a plain SHA-256",
             "#if 1\n/* PS5/Linux: a plain SHA-256",
             1,
         )
+    elif name == "hle_nvn_registry.gen.c":
+        # Replace the generated stub with the implemented adapter.
+        old = r"""NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
+    static uint8_t seen; nxrt_stub_log("nvnWindowBuilderGetPresentInterval", "nvn_protos.h", &seen, cpu);
+    cpu->x[0] = cpu->x[1] = 0; memset(cpu->q, 0, 4 * 16);
+}"""
+        new = "NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu);"
+
+        assert text.count(old) == 1
+        text = text.replace(old, new, 1)
+
+        old_entry = '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 0, "nvn_protos.h", NULL, adapter_nvnWindowBuilderGetPresentInterval}'
+        new_entry = '{"nvnWindowBuilderGetPresentInterval", NXRT_HLE_NVN, 1, "hle_nvn.c", NULL, adapter_nvnWindowBuilderGetPresentInterval}'
+
+        assert text.count(old_entry) == 1
+        text = text.replace(old_entry, new_entry, 1)
     elif name == "vk_dev.c":
         # Golden Rule 2.2: Enable VK_EXT_external_memory_host on PS5 RADV NAVI21 for zero-copy UMA NVN pools
         text = text.replace(
@@ -939,6 +970,83 @@ static int pw_state_byte(const char *text, unsigned *value) {
 """ + reader, 1)
             text = text.replace(scan, "if (!pw_state_byte(f2 + 2 * k, &v)) break;", 1)
     elif name == "vk_replay.c":
+        # layered_buffer_transfer: preserve every requested slice.
+        assert text.count('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);') == 1
+        text = text.replace('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);', '    VkBufferImageCopy rg[64];\n    int slices = is3d ? 1 : nz;\n    for (int base = 0; base < slices;) {\n        int n = slices - base;\n        if (n > 64) n = 64;\n        for (int i = 0; i < n; ++i) {\n            int z = base + i;\n            rg[i] = (VkBufferImageCopy){\n                o + (VkDeviceSize)z * img, rt, ir,\n                {copy_aspect(im), level,\n                 is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                {c->r.xoffset, c->r.yoffset,\n                 is3d ? c->r.zoffset : 0},\n                {(uint32_t)c->r.width,\n                 (uint32_t)c->r.height,\n                 is3d ? (uint32_t)nz : 1}\n            };\n        }\n        vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);\n        base += n;\n    }', 1)
+        assert text.count('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyImageToBuffer(cb, im->img, l, b, (uint32_t)n, rg);') == 1
+        text = text.replace('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyImageToBuffer(cb, im->img, l, b, (uint32_t)n, rg);', '    VkBufferImageCopy rg[64];\n    int slices = is3d ? 1 : nz;\n    for (int base = 0; base < slices;) {\n        int n = slices - base;\n        if (n > 64) n = 64;\n        for (int i = 0; i < n; ++i) {\n            int z = base + i;\n            rg[i] = (VkBufferImageCopy){\n                o + (VkDeviceSize)z * img, rt, ir,\n                {copy_aspect(im), level,\n                 is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                {c->r.xoffset, c->r.yoffset,\n                 is3d ? c->r.zoffset : 0},\n                {(uint32_t)c->r.width,\n                 (uint32_t)c->r.height,\n                 is3d ? (uint32_t)nz : 1}\n            };\n        }\n        vkCmdCopyImageToBuffer(cb, im->img, l, b, (uint32_t)n, rg);\n        base += n;\n    }', 1)
+        # Copy every requested array layer, not just the first 64.
+        layered_blit_before = r"""        VkImageBlit r[64]; int n = 0;
+        for (int z = 0; z < nz && n < 64; z++)
+            r[n++] = (VkImageBlit){{sa, sl, sz0 + c->sr.zoffset + z, 1}, {{c->sr.xoffset, c->sr.yoffset, 0}, {c->sr.xoffset + c->sr.width, c->sr.yoffset + c->sr.height, 1}},
+                                   {da, dl, dz0 + c->dr.zoffset + z, 1}, {{x0, y0, 0}, {x1, y1, 1}}};"""
+        layered_blit_after = r"""        VkImageBlit r = {
+            {sa, sl, sz0 + c->sr.zoffset, (uint32_t)nz},
+            {{c->sr.xoffset, c->sr.yoffset, 0},
+             {c->sr.xoffset + c->sr.width,
+              c->sr.yoffset + c->sr.height, 1}},
+            {da, dl, dz0 + c->dr.zoffset, (uint32_t)nz},
+            {{x0, y0, 0}, {x1, y1, 1}}
+        };"""
+        assert text.count(layered_blit_before) == 1
+        text = text.replace(layered_blit_before, layered_blit_after, 1)
+
+        blit_before = "else vkCmdBlitImage(cb, s->img, ls, d->img, ld, (uint32_t)n, r, filt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);"
+        blit_after = """else if (c->sr.zoffset < 0 || c->dr.zoffset < 0 ||
+                 (uint64_t)sz0 + c->sr.zoffset + nz > s->layers ||
+                 (uint64_t)dz0 + c->dr.zoffset + nz > d->layers) {
+            RED_ONCE(94, "texture blit layer range out of bounds");
+            copied = 0;
+        }
+        else vkCmdBlitImage(cb, s->img, ls, d->img, ld, 1, &r, filt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);"""
+        assert text.count(blit_before) == 1
+        text = text.replace(blit_before, blit_after, 1)
+        # Preserve unselected texture channels during masked clears.
+        masked_texture_clear_before = r"""    if ((c->mask & ch) != ch && !depth) RED_ONCE(101, "texture clear with channel mask %#x: cleared whole (a partial mask needs a clear draw)", c->mask);"""
+        masked_texture_clear_after = r"""    if (!depth) {
+        unsigned mask = c->mask & ch;
+        if (!mask) return;
+        if (mask != ch) {
+            int supported_type =
+                im->vtype == VK_IMAGE_VIEW_TYPE_2D ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE ||
+                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+            if (!supported_type ||
+                !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+                im->rest != VK_IMAGE_LAYOUT_GENERAL ||
+                vf == VK_FORMAT_UNDEFINED) {
+                RED_ONCE(101, "masked texture clear unsupported for this image; preserving its channels");
+                return;
+            }
+
+            if (c->r.xoffset < 0 || c->r.yoffset < 0 ||
+                c->r.zoffset < 0 ||
+                c->r.width <= 0 || c->r.height <= 0 ||
+                (uint64_t)c->r.xoffset + c->r.width > w ||
+                (uint64_t)c->r.yoffset + c->r.height > h ||
+                (uint64_t)l0 + c->r.zoffset + nz > im->layers)
+                return;
+
+            VkRect2D rect = {
+                {c->r.xoffset, c->r.yoffset},
+                {(uint32_t)c->r.width, (uint32_t)c->r.height}
+            };
+            VkClearValue val = clear_color_value(
+                vf, c->c.f, c->c.u, c->is_uint);
+            uint32_t values[4];
+            memcpy(values, &val.color, sizeof values);
+
+            clear_draw(im, vf, lv, l0 + c->r.zoffset,
+                       (uint32_t)nz, 0, fmt_int_kind(vf),
+                       mask, 0, 0, rect, values, 0, 0);
+            im->content = 1;
+            return;
+        }
+    }"""
+        assert text.count(masked_texture_clear_before) == 1
+        text = text.replace(masked_texture_clear_before,
+                            masked_texture_clear_after, 1)
         # Feed live GPU frame ms into the Orbitals PS5 HUD telemetry
         text = '#include "orbitals_hud_ps5.h"\n' + text
         text = text.replace(

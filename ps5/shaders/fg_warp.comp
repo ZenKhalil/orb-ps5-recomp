@@ -60,10 +60,15 @@ void main() {
            + 0.15 * texture(u_flow_tex, uv + vec2(0.0,  fstep.y)).rg
            + 0.15 * texture(u_flow_tex, uv + vec2(0.0, -fstep.y)).rg;
 
-    vec2 uv_p = clamp(uv - 0.5 * v, vec2(0.0), vec2(1.0));
-    vec2 uv_c = clamp(uv + 0.5 * v, vec2(0.0), vec2(1.0));
-    vec4 wp = texture(u_hist_prev, uv_p);
-    vec4 wc = texture(u_hist_curr, uv_c);
+    /* Reuse history samples when the filtered motion is exactly zero. */
+    vec4 wp = prev_raw;
+    vec4 wc = curr_raw;
+    if (v.x != 0.0 || v.y != 0.0) {
+        vec2 uv_p = clamp(uv - 0.5 * v, vec2(0.0), vec2(1.0));
+        vec2 uv_c = clamp(uv + 0.5 * v, vec2(0.0), vec2(1.0));
+        wp = texture(u_hist_prev, uv_p);
+        wc = texture(u_hist_curr, uv_c);
+    }
 
     /* Disocclusion / pose-swap confidence check: if warped samples disagree, fall back to UNWARPED curr_raw */
     float warp_err = length(wc.rgb - wp.rgb);

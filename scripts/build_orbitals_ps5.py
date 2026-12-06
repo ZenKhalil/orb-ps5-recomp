@@ -214,6 +214,24 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     #    default audio_slowdown=0 (1.0000x Bink2 lip-sync), gentle >2*reserve catchup, and re-prime
     #    after empty fade-out so queue=0 never buzzes at 100 Hz.
     aq_h = (rt / "audio_queue.h").read_text(encoding="utf-8")
+    # Traverse the playback ring without division in the per-frame hot path.
+    aq_ring_edits = {
+        "  for(unsigned i=0;i<take;i++){\n"
+        "    unsigned at=(q->head+q->count+i)%q->capacity;":
+            "  if(!take) return 0;\n"
+            "  unsigned at=q->head+q->count;\n"
+            "  if(at>=q->capacity) at-=q->capacity;\n"
+            "  for(unsigned i=0;i<take;i++){",
+        "q->pcm[at*2+ch]=isfinite(x)?x:0; }":
+            "q->pcm[at*2+ch]=isfinite(x)?x:0; }\n"
+            "    if(++at==q->capacity) at=0;",
+        "q->head=(q->head+1)%q->capacity;":
+            "if(++q->head==q->capacity) q->head=0;",
+    }
+    for old, new in aq_ring_edits.items():
+        if aq_h.count(old) != 1:
+            raise ValueError(f"Expected one playback ring anchor: {old}")
+        aq_h = aq_h.replace(old, new, 1)
     aq_anchor = (
         "  double target=smooth?(double)q->count/(double)q->reserve:1.0;\n"
         "  if(target>1) target=1; if(target<.02) target=.02;\n"
@@ -636,6 +654,26 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
     # audio.c adaptive slowdown & 240-sample fade envelope work cleanly without crackling).
     svc_c = (rt / "svc_core.c").read_text(encoding="utf-8")
     svc_c = '#include "orbitals_hud_ps5.h"\n#include "orbitals_smx_downmix.h"\n' + svc_c
+    # Avoid per-frame division in the audio stream ring traversal.
+    smx_cursor_before = (
+        "  for(u32 i=0;i<take;i++){\n"
+        "    const u8* f=base+(u64)((r+i)%s->cap)*s->stride;\n"
+        "    float ch[8]={0}; u32 n=s->channels<8? s->channels : 8;"
+    )
+    smx_cursor_after = (
+        "  u32 cursor=r;\n"
+        "  const u32 n=s->channels<8? s->channels : 8;\n"
+        "  for(u32 i=0;i<take;i++){\n"
+        "    const u8* f=base+(u64)cursor*s->stride;\n"
+        "    if(++cursor==s->cap) cursor=0;\n"
+        "    float ch[8]={0};"
+    )
+    assert svc_c.count(smx_cursor_before) == 1, "stream cursor anchor missing"
+    svc_c = svc_c.replace(smx_cursor_before, smx_cursor_after, 1)
+    smx_commit_before = "if(take){ gw32(rp,(r+take)%s->cap); s->consumed+=take; }"
+    smx_commit_after = "if(take){ gw32(rp,cursor); s->consumed+=take; }"
+    assert svc_c.count(smx_commit_before) == 1, "stream read pointer anchor missing"
+    svc_c = svc_c.replace(smx_commit_before, smx_commit_after, 1)
     smx_surround = "    if(n>=6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; rr+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }"
     if svc_c.count(smx_surround) != 1:
         raise ValueError("expected one stereo downmix in svc_core.c")
@@ -665,6 +703,119 @@ void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) {
         "    if(pulled) swr_audio_submit_at(mix,pulled,end);",
         1,
     )
+    # Keep fractional source positions across audio packets.
+    rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
+    assert svc_c.count(rate_field) == 1
+    svc_c = svc_c.replace(
+        rate_field, rate_field + "\n  u32 rate_phase;", 1
+    )
+
+    rate_helper = r"""
+static void smx_read_stereo(const SmxStream* s, u32 cursor,
+                            float* left, float* right){
+  const u8* f=GP(s->data)+(u64)cursor*s->stride;
+  float ch[8]={0};
+  u32 n=s->channels<8?s->channels:8;
+  for(u32 j=0;j<n;j++)
+    ch[j]=smx_sample(f+j*s->bps,s->format);
+  *left=ch[0];
+  *right=n>1?ch[1]:ch[0];
+  if(n>2) orbitals_smx_add_surround(ch,n,left,right);
+}
+
+/* Resample non-48 kHz streams using an exact rational clock.
+   The read pointer advances in source frames, not output frames. */
+static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
+                              u32 cursor,u32 filled,u64 rp){
+  u32 produced=0,consumed=0;
+  u32 phase=s->rate_phase;
+
+  while(produced<frames && filled){
+    u32 next=phase+s->rate;
+    u32 advance=next/48000u;
+
+    /* Do not read unavailable input or consume unwritten frames. */
+    if(advance>filled || (phase && filled<2)) break;
+
+    float l,rr;
+    smx_read_stereo(s,cursor,&l,&rr);
+
+    if(phase){
+      u32 adjacent=cursor+1;
+      if(adjacent==s->cap) adjacent=0;
+      float l2,r2;
+      smx_read_stereo(s,adjacent,&l2,&r2);
+      float fraction=(float)phase/48000.f;
+      l+=(l2-l)*fraction;
+      rr+=(r2-rr)*fraction;
+    }
+
+    l*=s->gain;
+    rr*=s->gain;
+    mix[produced*2]+=l;
+    mix[produced*2+1]+=rr;
+
+    float peak=fmaxf(fabsf(l),fabsf(rr));
+    if(peak>s->peak) s->peak=peak;
+
+    phase=next%48000u;
+    if(advance>=s->cap-cursor)
+      cursor=advance-(s->cap-cursor);
+    else
+      cursor+=advance;
+
+    filled-=advance;
+    consumed+=advance;
+    produced++;
+  }
+
+  s->rate_phase=phase;
+
+  if(consumed){
+    gw32(rp,cursor);
+    s->consumed+=consumed;
+  }
+
+  if(produced<frames){
+    s->underruns++;
+    orbitals_hud_note_audio_underruns(s->underruns);
+  }
+
+  return produced;
+}
+
+"""
+    pull_anchor = "static u32 smx_pull(SmxStream* s, float* mix, u32 frames){"
+    assert svc_c.count(pull_anchor) == 1
+    svc_c = svc_c.replace(
+        pull_anchor, rate_helper + pull_anchor, 1
+    )
+
+    filled_anchor = "  u32 filled= w>=r? w-r : w+s->cap-r;"
+    assert svc_c.count(filled_anchor) == 1
+    svc_c = svc_c.replace(
+        filled_anchor,
+        filled_anchor +
+        "\n  if(s->rate && s->rate<=192000u && s->rate!=48000u)"
+        "\n    return smx_pull_resampled(s,mix,frames,r,filled,rp);",
+        1,
+    )
+
+    reset_anchor = "s->opened=1; s->consumed=0; s->underruns=0;"
+    assert svc_c.count(reset_anchor) == 1
+    svc_c = svc_c.replace(
+        reset_anchor, reset_anchor + " s->rate_phase=0;", 1
+    )
+
+    rate_log = '      if(rate!=48000) LOG("ns2 audio: stream %u asks for %u Hz, the mixer plays 48000 Hz\\n",s->id,rate);'
+    assert svc_c.count(rate_log) == 1
+    svc_c = svc_c.replace(
+        rate_log,
+        '      if(rate && rate<=192000u && rate!=48000u) LOG("ns2 audio: stream %u resampling %u Hz to 48000 Hz\\n",s->id,rate);\n'
+        '      else if(rate!=48000u) LOG("ns2 audio: stream %u unsupported rate %u Hz, using 48000 Hz fallback\\n",s->id,rate);',
+        1,
+    )
+
     # Keep upstream smx_tick() signaling s->data_ev every 5 ms tick (do NOT apply closed/unmerged PR #44
     # notify_mode==2 / 1536-frame gate, which starved Wwise down to 512 frames = 10.6 ms in heavy 3D gameplay).
     aout_anchor = "static void aout_clock(void* arg){ (void)arg; for(;;){ aout_tick(); smx_tick(); plat_sleep_ns(2500000); } }"
