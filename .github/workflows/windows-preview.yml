@@ -36,7 +36,7 @@ jobs:
           required = (
               "test_framegen_", "test_audio_", "test_smx_surround",
               "test_fsr_viewport", "test_nvn_perf_guards",
-              "test_runtime_validation",
+              "test_runtime_validation", "test_nvn_buffer_transfers",
           )
           critical = [
               c for c in cases
