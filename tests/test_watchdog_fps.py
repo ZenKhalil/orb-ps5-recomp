@@ -44,6 +44,7 @@ void orbitals_take_supply_stats(uint64_t *longest, uint64_t *recovered) {
 }
 uint64_t orbitals_take_rebuffers(void) { return 2; }
 uint64_t orbitals_take_device_short_frames(void) { return 128; }
+uint64_t orbitals_take_emergency_frames(void) { return 33; }
 uint64_t plat_now_ns(void) { return (elapsed_ms + 1000) * 1000000; }
 
 static void advance(unsigned ms) {
@@ -68,7 +69,7 @@ void orbitals_ps5_klog(const char *message) {
     double fps;
     if (sscanf(message, "[orbitals-ps5] telemetry frames=%llu fps=%lf", &frames, &fps) == 2) {
         if (!strstr(message, " mix_late_us=7821 empty_ticks=13 worker_late_us=12345 short_frames=128"
-                             " primary_empty_run=9 retry_frames=512 rebuffers=2\n")) abort();
+                             " primary_empty_run=9 retry_frames=512 rebuffers=2 emergency_frames=33\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }

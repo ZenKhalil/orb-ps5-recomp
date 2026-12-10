@@ -25,6 +25,7 @@ extern void orbitals_take_supply_stats(uint64_t *longest, uint64_t *recovered);
 extern uint64_t orbitals_take_rebuffers(void);
 extern uint64_t orbitals_take_worker_lateness(void);
 extern uint64_t orbitals_take_device_short_frames(void);
+extern uint64_t orbitals_take_emergency_frames(void);
 
 static _Atomic uint64_t g_frame_count = 0;
 static _Atomic int g_started = 0;
@@ -87,7 +88,7 @@ static void *watchdog_main(void *arg) {
                     buf, sizeof buf,
                     "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
                     " mix_late_us=%llu empty_ticks=%llu worker_late_us=%llu short_frames=%llu"
-                    " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu\n",
+                    " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu emergency_frames=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -99,7 +100,8 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)orbitals_take_device_short_frames(),
                     (unsigned long long)longest,
                     (unsigned long long)recovered,
-                    (unsigned long long)orbitals_take_rebuffers()
+                    (unsigned long long)orbitals_take_rebuffers(),
+                    (unsigned long long)orbitals_take_emergency_frames()
                 );
                 orbitals_ps5_klog(buf);
             }

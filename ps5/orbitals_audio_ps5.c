@@ -26,18 +26,40 @@ enum {
     ORB_AUDIO_RING_MASK = ORB_AUDIO_RING_CAP - 1u,
     ORB_AUDIO_PRIME_FRAMES = 512u,
     ORB_AUDIO_RECOVERY_FRAMES = 48u, /* 1 ms at 48 kHz */
+    ORB_AUDIO_HOLD_FRAMES = 240u, /* 5 ms, the mixer fade interval */
     ORB_AUDIO_FREQ = 48000u,
     ORB_AUDIO_FAILURE_LIMIT = 8u, /* tolerate short interruptions (~43 ms) */
     ORB_AUDIO_RETRY_GRAINS = (ORB_AUDIO_FREQ + ORB_AUDIO_GRAIN - 1u) / ORB_AUDIO_GRAIN
 };
 
 static int16_t g_ring[ORB_AUDIO_RING_CAP * 2u];
+/* Publish PCM and retire its replaceable tail in one operation. A drain
+   racing a new write must retry before it can claim an emergency fade.
+   Low 52 bits count real frames, high 12 hold at most seven grains. */
+enum { ORB_AUDIO_CURSOR_BITS = 52 };
+#define ORB_AUDIO_CURSOR_MASK ((UINT64_C(1) << ORB_AUDIO_CURSOR_BITS) - 1)
+_Static_assert(7u * ORB_AUDIO_GRAIN < (1u << (64 - ORB_AUDIO_CURSOR_BITS)), "device tail fits");
 static _Atomic uint64_t g_wr = 0;
+
+static uint64_t ring_cursor(uint64_t state) { return state & ORB_AUDIO_CURSOR_MASK; }
+static uint32_t ring_deferred(uint64_t state) { return (uint32_t)(state >> ORB_AUDIO_CURSOR_BITS); }
+static uint64_t ring_state(uint64_t wr, uint32_t tail) {
+    return ring_cursor(wr) | ((uint64_t)tail << ORB_AUDIO_CURSOR_BITS);
+}
 static _Atomic uint64_t g_rd = 0;
 /* An empty mixer may run several packets ahead of the device. Leave its
    silence at the tail so a late packet can still meet its playback time.
    The PCM cursors always refer to real writes, even for digital silence. */
 static _Atomic uint32_t g_padding = 0;
+/* A short buffered packet may still be completed before its deadline.
+   Each emergency frame covers one read only if the worker was descheduled
+   and the real PCM has run out. Count those separately from mixer padding. */
+static _Atomic uint64_t g_emergency_frames = 0;
+
+uint64_t orbitals_take_emergency_frames(void) {
+    return atomic_exchange_explicit(&g_emergency_frames, 0, memory_order_relaxed);
+}
+
 static _Atomic int g_stop = 0;
 static _Atomic int g_primed = 0;
 static _Atomic uint64_t g_short_frames = 0;
@@ -50,25 +72,63 @@ static int16_t g_last_l = 0;
 static int16_t g_last_r = 0;
 static int16_t g_fade_from[2];
 static uint32_t g_fade_remaining;
+static uint32_t g_fade_length = ORB_AUDIO_RECOVERY_FRAMES;
+static uint32_t g_held;
+static int16_t g_hold_from[2];
 static int32_t g_handle = -1;
 static pthread_t g_thread;
 static int g_has_thread = 0;
 static int g_inited = 0;
 
-uint32_t orbitals_audio_ps5_pcm_frames(void) {
-    uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
+static uint32_t ring_real(uint64_t state) {
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_acquire);
-    uint64_t d = wr > rd ? wr - rd : 0u;
-    return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
+    uint64_t d = ring_cursor(state - rd);
+    return d > ORB_AUDIO_RING_CAP ? 0u : (uint32_t)d;
+}
+
+uint32_t orbitals_audio_ps5_pcm_frames(void) {
+    return ring_real(atomic_load_explicit(&g_wr, memory_order_acquire));
 }
 
 static uint32_t ring_avail(void) {
-    uint32_t d = orbitals_audio_ps5_pcm_frames();
+    uint64_t state = atomic_load_explicit(&g_wr, memory_order_acquire);
+    uint32_t d = ring_real(state) + ring_deferred(state);
     d += atomic_load_explicit(&g_padding, memory_order_acquire);
     return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
 }
 
+/* The worker is the only writer. New PCM replaces this tail even if
+   it arrives in smaller pieces than a device read. */
+int orbitals_audio_ps5_defer(void) {
+    uint64_t state = atomic_load_explicit(&g_wr, memory_order_acquire);
+    uint32_t real = ring_real(state);
+    if (real < 2u * ORB_AUDIO_GRAIN || atomic_load_explicit(&g_padding, memory_order_acquire))
+        return 0;
+    if (real >= 7u * ORB_AUDIO_GRAIN) return 1;
+    uint64_t next = ring_state(state, 7u * ORB_AUDIO_GRAIN - real);
+    return state == next || atomic_compare_exchange_strong_explicit(
+        &g_wr, &state, next, memory_order_acq_rel, memory_order_acquire);
+}
+
+static void ring_hold(int16_t *out, uint32_t start, uint32_t frames) {
+    if (!g_held) {
+        g_hold_from[0] = g_last_l;
+        g_hold_from[1] = g_last_r;
+    }
+    for (uint32_t i = start; i < frames; ++i) {
+        if (g_held < ORB_AUDIO_HOLD_FRAMES) ++g_held;
+        int weight = (int)(ORB_AUDIO_HOLD_FRAMES - g_held);
+        for (unsigned ch = 0; ch < 2; ++ch)
+            out[i * 2u + ch] = (int16_t)((int)g_hold_from[ch] * weight / (int)ORB_AUDIO_HOLD_FRAMES);
+    }
+    g_last_l = g_fade_from[0] = out[(frames - 1u) * 2u];
+    g_last_r = g_fade_from[1] = out[(frames - 1u) * 2u + 1u];
+    g_fade_remaining = g_fade_length = ORB_AUDIO_HOLD_FRAMES;
+    atomic_fetch_add_explicit(&g_emergency_frames, frames - start, memory_order_relaxed);
+}
+
 static void ring_decay(int16_t *out, uint32_t start, uint32_t frames) {
+    g_held = 0;
     int16_t l = g_last_l;
     int16_t r = g_last_r;
     for (uint32_t i = start; i < frames; i++) {
@@ -81,16 +141,25 @@ static void ring_decay(int16_t *out, uint32_t start, uint32_t frames) {
     g_last_r = r;
     g_fade_from[0] = l;
     g_fade_from[1] = r;
-    g_fade_remaining = ORB_AUDIO_RECOVERY_FRAMES;
+    g_fade_remaining = g_fade_length = ORB_AUDIO_RECOVERY_FRAMES;
+}
+
+/* The same tail length can recur after a refill. Match the PCM cursor
+   too, otherwise a stale read can overwrite freshly published sound. */
+static int ring_claim_hold(uint64_t state, uint32_t frames) {
+    uint64_t next = ring_state(state, ring_deferred(state) - frames);
+    return atomic_compare_exchange_strong_explicit(
+        &g_wr, &state, next, memory_order_acq_rel, memory_order_acquire);
 }
 
 static void ring_drain(int16_t *out, uint32_t frames) {
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_relaxed);
-    uint32_t take, pad;
+    uint32_t take, pad, hold;
     for (;;) {
         uint32_t pending = atomic_load_explicit(&g_padding, memory_order_acquire);
-        uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
-        uint64_t avail = wr >= rd ? wr - rd : 0u;
+        uint64_t state = atomic_load_explicit(&g_wr, memory_order_acquire);
+        uint32_t deferred = ring_deferred(state);
+        uint64_t avail = ring_cursor(state - rd);
         if (!atomic_load_explicit(&g_primed, memory_order_relaxed)) {
             if (avail + pending < ORB_AUDIO_PRIME_FRAMES) {
                 ring_decay(out, 0u, frames);
@@ -102,10 +171,19 @@ static void ring_drain(int16_t *out, uint32_t frames) {
         pad = frames - take;
         if (pad > pending) pad = pending;
         /* If the producer replaced padding, read its new PCM cursor. */
-        if (!pad || atomic_compare_exchange_strong_explicit(&g_padding, &pending,
-                pending - pad, memory_order_acq_rel, memory_order_acquire)) break;
+        hold = 0;
+        if (pad) {
+            if (!atomic_compare_exchange_strong_explicit(&g_padding, &pending,
+                    pending - pad, memory_order_acq_rel, memory_order_acquire)) continue;
+        } else if (take < frames && deferred) {
+            hold = frames - take;
+            if (hold > deferred) hold = deferred;
+            if (!ring_claim_hold(state, hold)) continue;
+        }
+        break;
     }
     if (take > 0) {
+        g_held = 0;
         uint32_t start = (uint32_t)(rd & ORB_AUDIO_RING_MASK);
         uint32_t first = ORB_AUDIO_RING_CAP - start;
         if (first > take) first = take;
@@ -113,14 +191,14 @@ static void ring_drain(int16_t *out, uint32_t frames) {
         if (take > first) {
             memcpy(&out[first * 2u], &g_ring[0], (size_t)(take - first) * 4u);
         }
-        atomic_store_explicit(&g_rd, rd + take, memory_order_release);
+        atomic_store_explicit(&g_rd, ring_cursor(rd + take), memory_order_release);
         for (uint32_t i = 0; i < take && g_fade_remaining; ++i) {
             int held = (int)--g_fade_remaining;
-            int live = (int)ORB_AUDIO_RECOVERY_FRAMES - held;
+            int live = (int)g_fade_length - held;
             for (unsigned ch = 0; ch < 2; ++ch) {
                 unsigned at = i * 2u + ch;
                 out[at] = (int16_t)((held * g_fade_from[ch] + live * out[at]) /
-                                    (int)ORB_AUDIO_RECOVERY_FRAMES);
+                                    (int)g_fade_length);
             }
         }
         g_last_l = out[(take - 1u) * 2u];
@@ -129,6 +207,10 @@ static void ring_drain(int16_t *out, uint32_t frames) {
     if (pad) {
         ring_decay(out, take, take + pad);
         take += pad;
+    }
+    if (hold) {
+        ring_hold(out, take, take + hold);
+        take += hold;
     }
     if (take < frames) {
         /* Initial priming is not a missed read. Count only active drains. */
@@ -171,8 +253,9 @@ static void *audio_drain_thread(void *arg) {
         g_handle = open_audio_port();
         retry_in = ORB_AUDIO_RETRY_GRAINS;
         g_last_l = g_last_r = 0;
+        g_held = 0;
         g_fade_from[0] = g_fade_from[1] = 0;
-        g_fade_remaining = ORB_AUDIO_RECOVERY_FRAMES;
+        g_fade_remaining = g_fade_length = ORB_AUDIO_RECOVERY_FRAMES;
     }
     return NULL;
 }
@@ -185,6 +268,7 @@ int orbitals_audio_ps5_open(void) {
     atomic_store_explicit(&g_wr, 0, memory_order_relaxed);
     atomic_store_explicit(&g_rd, 0, memory_order_relaxed);
     atomic_store_explicit(&g_padding, 0, memory_order_relaxed);
+    g_held = 0;
     atomic_store_explicit(&g_stop, 0, memory_order_release);
     atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
     g_last_l = 0;
@@ -249,9 +333,10 @@ int orbitals_audio_ps5_reclaim(uint32_t frames) {
 
 int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
     if (!stereo_s16 || frames == 0u) return 0;
-    uint64_t wr = atomic_load_explicit(&g_wr, memory_order_relaxed);
+    uint64_t state = atomic_load_explicit(&g_wr, memory_order_relaxed);
+    uint64_t wr = ring_cursor(state);
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_acquire);
-    uint64_t used = (wr >= rd) ? (wr - rd) : 0u;
+    uint64_t used = ring_cursor(wr - rd);
     if (used + frames + atomic_load_explicit(&g_padding, memory_order_acquire) > ORB_AUDIO_RING_CAP) {
         return -1; /* caller retries briefly */
     }
@@ -262,6 +347,17 @@ int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
     if (frames > first) {
         memcpy(&g_ring[0], &stereo_s16[first * 2u], (size_t)(frames - first) * 4u);
     }
-    atomic_store_explicit(&g_wr, wr + frames, memory_order_release);
+    /* The consumer may have used some emergency frames during the copy.
+       Only this producer advances the PCM cursor or creates a new tail. */
+    for (;;) {
+        uint32_t credit = ring_deferred(state);
+        if (!credit) {
+            atomic_store_explicit(&g_wr, ring_cursor(wr + frames), memory_order_release);
+            break;
+        }
+        uint64_t next = ring_state(wr + frames, credit > frames ? credit - frames : 0);
+        if (atomic_compare_exchange_strong_explicit(&g_wr, &state,
+                next, memory_order_acq_rel, memory_order_acquire)) break;
+    }
     return 0;
 }

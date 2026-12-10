@@ -79,7 +79,9 @@ static void produce(void){
         unsigned w=gr32(stream.buf+4100);
         unsigned written=prefill && !sent ? (stream.cap-1)/packet*packet : packet;
         for(unsigned i=0;i<written;i++){
-            float pair[]={.25f,secondary ? 0.f : -.25f};
+            /* Mode 3 injects the same pauses without a second stream.
+               Keep the negative marker baseline on its free channel. */
+            float pair[]={.25f,secondary && secondary!=3 ? 0.f : -.25f};
             if(marker && sent+i>=marker && sent+i<marker+12000) pair[1]=.25f;
             memcpy(GP(stream.data+w*8),pair,sizeof pair);
             w=(w+1)%stream.cap;
@@ -589,6 +591,35 @@ def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, c
     assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
+@pytest.mark.parametrize("packet,worker,ppm,seed", [
+    (768, 35, 0, 101297), (960, 35, 0, 101297),
+    (1024, 21, -79, 733489070), (1280, 35, 0, 101297),
+])
+def test_late_solo_packet_reaches_device_before_fade(device_clock, packet, worker, ppm, seed):
+    # After 90 s of steady playback the writer pauses for 95 ms each second
+    # with additional shorter delays. A second stream must not mask a gap.
+    args = [worker, ppm, packet, 14, seed, 0, 128, 0, 3, 3, "auto",
+            2500, 0, 0, packet, 90, 1, 0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup", [
+    (512, 21, -79, 733489070, 220), (640, 0, -373, 477741064, 190),
+    (1024, 0, 417, 448530993, 64),
+])
+def test_primary_refill_burst_keeps_the_whole_word(device_clock, packet, worker, ppm, seed, warmup):
+    # The worker can spend the first late write in a single turn. Give the
+    # next one a chance to arrive while real PCM still covers the deadline.
+    args = [worker, ppm, packet, 14, seed, 0, warmup+60, warmup*48000-4800,
+            3, 3, "auto", 2500, 0, 0, packet, warmup, 1, 0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
 @pytest.mark.parametrize("option", ["auto", "40"])
 def test_supply_counters_distinguish_a_late_writer_from_a_refill(device_clock, option):
     # The same delayed writer can exhaust a short queue or be covered
@@ -631,6 +662,18 @@ def test_recovered_bursts_do_not_wait_out_the_full_restart_timer(
     assert onset == missed == short == 0
     assert breaks <= 1 and step <= 35
     assert zeros <= fades <= limit_ms * 48
+
+
+def test_missed_retry_slots_do_not_extend_an_interruption(device_clock):
+    # The regular timer is healthy, but every extra handoff is unavailable.
+    # Waiting for one here moved a short pause to a longer gap seconds later.
+    args = [35, -3, 960, 14, 966299649, 0, 124, 0, 3, 3, "auto",
+            2500, 0, 0, 960, 64, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= fades <= 48 * 48
 
 
 def test_regular_polls_without_extra_writes_do_not_shorten_restart(device_clock):

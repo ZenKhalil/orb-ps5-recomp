@@ -627,6 +627,7 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_buffer_option(const char* value);\n"
         "void orbitals_audio_size_buffer(unsigned packet_frames);\n"
         "void orbitals_audio_note_poll(u64 now);\n"
+        "void orbitals_audio_note_retry_poll(void);\n"
         "void orbitals_audio_note_retry(void);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
@@ -685,13 +686,17 @@ static void audio_output_worker(void* unused){""",
         "    unsigned queued=output_queue.count;":
             """
     int primary_only=!secondary_active();
-    /* A short source packet need not fade while the device still has
-       seven full grains of real PCM (37 ms). Release the lock so the mixer can
-       finish the packet, then check both queues again. Wait before
-       rendering any source to keep the streams on the same clock. */
+    /* Keep seven device reads ready. On a sustained shortage with a
+       responsive mixer, the last single-source packet can still arrive
+       before playback. Retain two real reads and cover a late worker
+       with a replaceable tail. Never advance another source on its own. */
     if(host_ready && output_queue.buffer_frames && output_queue.catchup_margin &&
        output_queue.primed && output_queue.count<=SWR_AUDIO_FRAMES &&
-       orbitals_audio_ps5_pcm_frames()>=7u*ORB_AUDIO_GRAIN){
+       (orbitals_audio_ps5_pcm_frames()>=7u*ORB_AUDIO_GRAIN ||
+        (primary_only && output_queue.auto_reserve && output_queue.envelope==1.f &&
+         output_queue.since_push>=3*SWR_AUDIO_FRAMES &&
+         __atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED) &&
+         __atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) && orbitals_audio_ps5_defer()))){
       pm_unlock(&queue_lock);
       plat_sleep_ns(500000);
       continue;
@@ -763,6 +768,13 @@ static int requested_dialogue=1;
 static int audio_fast_poll;
 static unsigned paired_floor;
 static unsigned audio_extra_writes;
+/* A regular mixer clock can still miss every between-poll opportunity.
+   Keep the late delivery window open for one 5 ms tick, including a
+   short refill burst that consumes several packets in one worker turn. */
+static unsigned audio_retry_window;
+void orbitals_audio_note_retry_poll(void){
+  __atomic_store_n(&audio_retry_window,3,__ATOMIC_RELAXED);
+}
 void orbitals_audio_note_retry(void){
   __atomic_fetch_add(&audio_extra_writes,1,__ATOMIC_RELAXED);
 }
@@ -772,6 +784,8 @@ void orbitals_audio_note_retry(void){
 void orbitals_audio_note_poll(u64 now){
   static u64 last;
   static unsigned consecutive;
+  unsigned left=__atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED);
+  if(left) __atomic_store_n(&audio_retry_window,left-1,__ATOMIC_RELAXED);
   if(last && now>last && now-last<3750000ull){
     if(consecutive<400 && ++consecutive==400)
       __atomic_store_n(&audio_fast_poll,1,__ATOMIC_RELAXED);
@@ -1608,6 +1622,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
 
 static int smx_retry_small(void){
   extern u64 guest_ns(void);
+  orbitals_audio_note_retry_poll();
   pm_lock(&g_smx_lk);
   u64 now=guest_ns();
   int delivered=orbitals_audio_threaded() && now<=g_smx_deadline+100000000ull &&
@@ -1670,6 +1685,12 @@ static int smx_retry_small(void){
          regular poll. Never add retries for idle streams without debt. */
       if(threaded && (got || (s->late_frames>=16*SWR_AUDIO_FRAMES && s->data_ev &&
                               orbitals_audio_buffered()))) smx_request_retry(s);
+      /* Check once between polls after 30 ms of missed primary audio.
+         Reserve the faster retry cadence for a returning writer or a
+         ring near expiry. Idle and steady streams need no extra wake. */
+      else if(threaded && !got && !smx_retry && !owner && s->data_ev &&
+              s->late_frames>=6*SWR_AUDIO_FRAMES && orbitals_audio_buffered() &&
+              smx_small_debt(s)) smx_retry=1;
       if(!got && s->consumed && room>=SWR_AUDIO_FRAMES){
         __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);
         /* Separate a sustained primary shortage from isolated misses
