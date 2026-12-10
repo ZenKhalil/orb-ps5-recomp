@@ -2,6 +2,18 @@
 #ifndef ORBITALS_SMX_DOWNMIX_H
 #define ORBITALS_SMX_DOWNMIX_H
 
+/* Only the 5.1, 6.1 and 7.1 layouts below have a discrete front center.
+   Keep it at the original level. Leave 3 dB of headroom on other speakers
+   and 6 dB on the effects channel before summing to stereo. */
+static inline float orbitals_focus_gain(unsigned channel) {
+    return channel == 2 ? 1.f : channel == 3 ? .5f : .70710678f;
+}
+
+static inline void orbitals_focus_surround(float *ch, unsigned channels) {
+    if (channels < 6 || channels > 8) return;
+    for (unsigned i = 0; i < channels; ++i) ch[i] *= orbitals_focus_gain(i);
+}
+
 /* OpenStream supplies a count without a speaker mask. Use SDL's default PCM
    order for these layouts, retaining the existing 5.1 and 7.1 mix levels.
    The caller has already placed front left and front right in the output. */

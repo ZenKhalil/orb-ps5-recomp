@@ -268,6 +268,7 @@ int main(int argc, char** argv) {
     unsigned channels = atoi(argv[1]);
     SmxStream s = {.opened=1, .buf=64, .data=4352, .cap=10, .format=2,
                    .bps=2, .channels=channels, .stride=2*channels, .gain=0.5f};
+    s.dialogue_focus=argc>2 && !strcmp(argv[2],"focus");
     unsigned read = s.cap-2;
     gw32(s.buf+68, read);
     gw32(s.buf+4100, (read+channels)%s.cap);
@@ -277,9 +278,15 @@ int main(int argc, char** argv) {
         memcpy(GP(s.data)+frame*s.stride+ch*s.bps, &impulse, sizeof impulse);
     }
     float mix[16] = {0};
+    float decoded[16];
+    for(unsigned i=0;i<channels;++i)
+        smx_read_stereo(&s,(read+i)%s.cap,&decoded[2*i],&decoded[2*i+1]);
     if (smx_pull(&s, mix, channels) != channels || s.consumed != channels ||
         gr32(s.buf+68) != (read+channels)%s.cap) return 1;
-    for (unsigned i=0; i<channels*2; ++i) printf("%.8f\n", mix[i]);
+    for (unsigned i=0; i<channels*2; ++i){
+        if(fabsf(mix[i]-decoded[i]*s.gain)>1e-6f) return 2;
+        printf("%.8f\n", mix[i]);
+    }
     return 0;
 }
 """)
@@ -294,17 +301,24 @@ int main(int argc, char** argv) {
     "M", "L R", "L R LFE", "L R BL BR", "L R LFE BL BR",
     "L R C LFE SL SR", "L R C LFE BC SL SR", "L R C LFE BL BR SL SR",
 ])
-def test_stream_channel_impulses_reach_stereo(smx_runner, layout):
+@pytest.mark.parametrize("focus", [False, True])
+def test_stream_channel_impulses_reach_stereo(smx_runner, layout, focus):
     speakers = layout.split()
     channels = len(speakers)
-    run = subprocess.run([smx_runner, str(channels)], check=True, capture_output=True, text=True)
+    args = [smx_runner, str(channels), "focus" if focus else "original"]
+    run = subprocess.run(args, check=True, capture_output=True, text=True)
     surround = 2 ** -0.5
     gains = {
         "M": (1, 1), "L": (1, 0), "R": (0, 1), "C": (surround, surround),
         "LFE": (0.5, 0.5), "BL": (surround, 0), "BR": (0, surround),
         "BC": (0.5, 0.5), "SL": (surround, 0), "SR": (0, surround),
     }
-    expected = [gain * 0.25 for speaker in speakers for gain in gains[speaker]]
+    def scale(speaker):
+        if not focus or "C" not in speakers or speaker == "C":
+            return 1
+        return 0.5 if speaker == "LFE" else surround
+
+    expected = [gain * 0.25 * scale(speaker) for speaker in speakers for gain in gains[speaker]]
     assert list(map(float, run.stdout.split())) == pytest.approx(expected, abs=1e-7)
 
 

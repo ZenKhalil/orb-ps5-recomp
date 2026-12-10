@@ -56,6 +56,16 @@ int main(int argc,char **argv){
         swr_audio_volume_set(50);
     }else if(mode==4){
         swr_audio_volume_set(0);
+    }else if(mode==8 || mode==9){
+        /* A steady front center with a burst on front and rear right.
+           Left carries only center, including after the stereo limiter. */
+        for(unsigned i=0;i<6400;i++){
+            float ch[6]={0,0,.2f,0,0,0};
+            if(i>=at && i<at+960){ ch[1]=.65f; ch[5]=.4f; }
+            if(mode==9) orbitals_focus_surround(ch,6);
+            data[2*i]=ch[0]; data[2*i+1]=ch[1];
+            orbitals_smx_add_surround(ch,6,data+2*i,data+2*i+1);
+        }
     }else if(mode>=5){
         /* A sustained loud mix followed by a louder, one-sided burst.
            Move the first onset inside and outside the lookahead window. */
@@ -103,6 +113,23 @@ def test_quiet_channel_recovers_after_an_isolated_effect(peak_probe):
     onset = 720 + 48
     assert 10_900 < left[onset + 80 * 48] < 11_500
     assert left[onset + 115 * 48] > 13_500
+
+
+@pytest.mark.parametrize("offset", [0, 47, 239])
+def test_center_survives_competing_surround_effects(peak_probe, offset):
+    original = capture(peak_probe, offset, mode=8)
+    focused = capture(peak_probe, offset, mode=9)
+    assert focused == capture(peak_probe, offset, 17, mode=9)
+    assert max(map(abs, focused)) <= 29_491
+    onset = 720 + offset + 48
+    assert focused[2 * (onset - 60)] == original[2 * (onset - 60)]
+    for i in range(onset, onset + 960):
+        center, right = focused[2*i:2*i+2]
+        old_center, old_right = original[2*i:2*i+2]
+        assert center > old_center > 0
+        # Subtract the common center before comparing the effect level.
+        ratio = ((right - center) / center) / ((old_right - old_center) / old_center)
+        assert ratio == pytest.approx(2 ** -0.5, abs=0.001)
 
 
 @pytest.mark.parametrize("size", [1, 17, 64, 239])

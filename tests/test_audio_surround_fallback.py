@@ -41,6 +41,7 @@ def test_audio_surround_fallback(tmp_path):
 #include "orbitals_smx_downmix.h"
 
 #define NF 240
+static int dialogue_focus;
 
 static void render(
     unsigned channels, unsigned produced,
@@ -157,6 +158,7 @@ static void set_gain(u8 *p, float x){ memcpy(p,&x,4); }
 
 int main(int argc,char **argv){
     unsigned n=atoi(argv[1]), mode=atoi(argv[2]);
+    dialogue_focus=argc>4 && atoi(argv[4]);
     const float s=.70710678f;
     /* L/R, optional LFE, then the rear pair. 5.1 adds front center. */
     const float expected[4][6][2]={
@@ -166,7 +168,8 @@ int main(int argc,char **argv){
         {{1,0},{0,1},{s,s},{.5f,.5f},{s,0},{0,s}}
     };
     SvcObj o={0};
-    u8 v[0x170]={0}, mix[0x930]={0}, sink[0x140]={0}, status[16]={0}, route[0x70]={0};
+    u8 v[0x170]={0}, mix[2*0x930]={0}, sink[0x140]={0}, status[16]={0}, route[0x70]={0};
+    unsigned mix_size=mode ? 0x930 : 0;
     float out[NF*2];
     v[8]=v[9]=1; v[11]=2; put(v+12,48000); put(v+24,n); set_gain(v+32,1);
     put(v+0x60,64); put(v+0x68,NF*n*2); put(v+0x74,NF);
@@ -174,7 +177,16 @@ int main(int argc,char **argv){
     set_gain(mix,1); put(mix+8,buffers); mix[12]=1;
     /* Every channel has an explicit right-only route in this mode. */
     route[0x64]=1; set_gain(route+8,.25f);
-    if(mode==5){
+    if(mode==6 || mode==7){
+        /* Voice -> stereo submix -> front pair of the 5.1 final mix. */
+        u8 *sub=mix+0x930;
+        mix_size=sizeof mix;
+        put(v+0x58,1);
+        set_gain(sub,1); put(sub+8,2); sub[12]=1;
+        put(sub+0x10,1); put(sub+0x924,0);
+        set_gain(sub+0x24,1); set_gain(sub+0x24+(NC+1)*4,1);
+    }
+    if(mode==5 || mode==7){
         sink[0]=sink[1]=sink[0x12b]=1; put(sink+0x120,6);
         for(int i=0;i<6;i++) sink[0x124+i]=i;
         for(int i=0;i<4;i++) set_gain(sink+0x12c+4*i,.25f);
@@ -187,9 +199,13 @@ int main(int argc,char **argv){
         }
         if(mode==3) assert(swr_audio_read_pcm16(64,NF,n,1,out));
         else assert(swr_audio_mix(&o,v,1,sizeof v,route,mode==4?sizeof route:0,
-                                  mix,mode?sizeof mix:0,sink,sizeof sink,status,out)==1);
+                                  mix,mix_size,sink,sizeof sink,status,out)==1);
         for(unsigned f=0;f<NF;f++) for(unsigned k=0;k<2;k++){
             float gain=expected[n-3][j][k];
+            if(mode==6 || mode==7)
+                gain*=mode==7 ? .25f : s;
+            else if(dialogue_focus && n==6 && mode!=4 && mode!=5)
+                gain*=j==2 ? 1.f : j==3 ? .5f : s;
             if(mode==4) gain=k?.25f:0;
             if(mode==5 && gain) gain=.25f;
             if(!(fabsf(out[2*f+k]-gain*((f&1)?.25f:-.25f))<1e-6f)){
@@ -233,3 +249,13 @@ def test_smaller_voice_keeps_discrete_speakers_for_custom_sink(routing_probe, ch
     # The sink assigns 0.25 to each speaker. Prematurely folding the rear
     # pair or LFE into the fronts would apply the default gain as well.
     subprocess.run([routing_probe, str(channels), "5", "6"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("mode,buffers", [(0, 6), (1, 6), (1, 4), (2, 2), (3, 6), (4, 2), (5, 6)])
+def test_dialogue_focus_keeps_center_and_custom_matrices(routing_probe, mode, buffers):
+    subprocess.run([routing_probe, "6", str(mode), str(buffers), "1"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("mode", [6, 7], ids=["default-sink", "custom-sink"])
+def test_dialogue_focus_is_applied_only_at_the_final_surround_sink(routing_probe, mode):
+    subprocess.run([routing_probe, "6", str(mode), "6", "1"], check=True, timeout=5)

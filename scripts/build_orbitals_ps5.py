@@ -483,11 +483,14 @@ g_logf=fopen(p,"w");
     )
     # With no speaker mask or routing matrix, use the same channel order
     # as the system mixer. Keep explicit guest routes and 5.1 sink gains.
-    audio_c = '#include "orbitals_smx_downmix.h"\n' + audio_c
+    audio_c = '#include "orbitals_smx_downmix.h"\nstatic int dialogue_focus;\n' + audio_c
     surround_fallback = """          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
     corrected_fallback = """          } else if(channels>2){
             float gains[2];
             orbitals_voice_gains(channels,ch,gains);
+            if(dialogue_focus && channels==6){
+              gains[0]*=orbitals_focus_gain(ch); gains[1]*=orbitals_focus_gain(ch);
+            }
             for(unsigned f=0;f<produced;f++){
               stereo[f*2]+=decoded[ch][f]*gains[0];
               stereo[f*2+1]+=decoded[ch][f]*gains[1];
@@ -495,10 +498,22 @@ g_logf=fopen(p,"w");
           } else { for(unsigned f=0;f<produced;f++) stereo[f*2+ch]+=decoded[ch][f]; }"""
     routing_edits = {
         surround_fallback: corrected_fallback,
+        "    float l=ch[0],r=channels>1?ch[1]:ch[0];":
+            "    if(dialogue_focus) orbitals_focus_surround(ch,channels);\n"
+            "    float l=ch[0],r=channels>1?ch[1]:ch[0];",
+        "    float downmix[4]={1.f,.70710678f,.5f,.70710678f};":
+            """    float downmix[4]={1.f,.70710678f,.5f,.70710678f};
+    /* A custom sink matrix below always takes precedence. */
+    if(dialogue_focus){
+      downmix[0]=.70710678f; downmix[2]=.25f; downmix[3]=.5f;
+    }""",
         "else if(dest>=0){ routing[ch]":
-            "else if(dest>=0 && channels>2 && nbuf[dest]>=2 && nbuf[dest]<=6 && nbuf[dest]!=channels)\n"
+            "else if(dest>=0 && channels>2 && nbuf[dest]>=2 && nbuf[dest]<=6 && nbuf[dest]!=channels){\n"
             "            orbitals_voice_route(channels,ch,nbuf[dest],routing[ch]);\n"
-            "          else if(dest>=0){ routing[ch]",
+            "            /* A submix may still feed a surround sink with its own gains. */\n"
+            "            if(dialogue_focus && channels==6 && dest==map[0]) for(unsigned k=0;k<nbuf[dest];k++)\n"
+            "              routing[ch][k]*=orbitals_focus_gain(ch);\n"
+            "          } else if(dest>=0){ routing[ch]",
         "    if(channels==6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; r+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }":
             "    if(channels>2) orbitals_smx_add_surround(ch,channels,&l,&r);",
         "      stereo[f*2]+=l*volume; stereo[f*2+1]+=r*volume;":
@@ -529,6 +544,8 @@ g_logf=fopen(p,"w");
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
         "void orbitals_audio_flush_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
+        "void orbitals_audio_dialogue_option(const char* value);\n"
+        "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
@@ -603,6 +620,12 @@ static void audio_output_worker(void* unused){""",
     worker_trace = {
         "static void audio_output_worker(void* unused){":
             """static int audio_trace;
+/* Apply at startup. A live INI reload must not change existing timelines. */
+static int requested_dialogue=1;
+void orbitals_audio_dialogue_option(const char* value){
+  __atomic_store_n(&requested_dialogue,strcmp(value,"0")!=0,__ATOMIC_RELAXED);
+}
+int orbitals_audio_dialogue_enabled(void){ return dialogue_focus; }
 static u64 audio_worker_late_ns;
 u64 orbitals_take_worker_lateness(void){
   return __atomic_exchange_n(&audio_worker_late_ns,0,__ATOMIC_RELAXED);
@@ -615,7 +638,8 @@ static void audio_output_worker(void* unused){""",
     float pcm[SWR_AUDIO_FRAMES*2];
     pm_lock(&queue_lock);""",
         "void swr_audio_init(void){":
-            'void swr_audio_init(void){\n  audio_trace=orbitals_audio_trace_enabled();',
+            'void swr_audio_init(void){\n  audio_trace=orbitals_audio_trace_enabled();\n'
+            '  dialogue_focus=__atomic_load_n(&requested_dialogue,__ATOMIC_RELAXED);',
         "if(ticks%1000==0){ LOG(": "if(ticks%1000==0){ if(audio_trace) LOG(",
         "if(!e->aux_logged){ LOG(": "if(audio_trace && !e->aux_logged){ LOG(",
         "if(!v->was_logged && starts<128)": "if(audio_trace && !v->was_logged && starts<128)",
@@ -653,7 +677,17 @@ static void audio_output_worker(void* unused){""",
     # 4) main.c: share swr_interp_entry with statically linked module.c & wire swr_dynamic_calls statically
     main_c = (rt / "main.c").read_text(encoding="utf-8")
     assert '{"audio_slowdown","1",' in main_c, "main.c audio_slowdown INI default anchor missing"
-    main_c = main_c.replace('{"audio_slowdown","1",', '{"audio_slowdown","0",', 1)
+    option = '    else if(!strcmp(k,"audio_slowdown"))'
+    if main_c.count(option) != 1:
+        raise ValueError("Expected one audio option parser")
+    main_c = main_c.replace(
+        option, '    else if(!strcmp(k,"audio_dialogue_focus")) orbitals_audio_dialogue_option(v);\n' + option,
+    )
+    main_c = main_c.replace(
+        '{"audio_slowdown","1",',
+        '{"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
+        '  {"audio_slowdown","0",', 1,
+    )
     main_c = main_c.replace(
         "1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample (F1)",
         "1 = smooth the small playback speed adjustments used to manage the PS5 audio queue",
@@ -1054,6 +1088,10 @@ static u32 svc_unmap_memory(u64 dst, u64 src, u64 size){
     if svc_c.count(smx_surround) != 1:
         raise ValueError("expected one stereo downmix in svc_core.c")
     svc_c = svc_c.replace(smx_surround, "    if(n>2) orbitals_smx_add_surround(ch, n, &l, &rr);", 1)
+    fronts = "    float l=ch[0], rr= n>1? ch[1] : ch[0];"
+    if svc_c.count(fronts) != 1:
+        raise ValueError("Expected one system mixer front pair")
+    svc_c = svc_c.replace(fronts, "    if(s->dialogue_focus) orbitals_focus_surround(ch,n);\n" + fronts)
     svc_c = svc_c.replace(
         "  if(take<frames) s->underruns++;",
         "  if(take<frames){ s->underruns++; orbitals_hud_note_audio_underruns(s->underruns); }",
@@ -1276,7 +1314,7 @@ static void smx_retry_small(void){
     rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
-        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate;"
+        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -1296,6 +1334,7 @@ static void smx_read_stereo(const SmxStream* s, u32 cursor,
   u32 n=s->channels<8?s->channels:8;
   for(u32 j=0;j<n;j++)
     ch[j]=smx_sample(f+j*s->bps,s->format);
+  if(s->dialogue_focus) orbitals_focus_surround(ch,n);
   *left=ch[0];
   *right=n>1?ch[1]:ch[0];
   if(n>2) orbitals_smx_add_surround(ch,n,left,right);
@@ -1400,7 +1439,8 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     reset_anchor = "s->opened=1; s->consumed=0; s->underruns=0;"
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
-        reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;", 1
+        reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
+        "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 
     rate_log = '      if(rate!=48000) LOG("ns2 audio: stream %u asks for %u Hz, the mixer plays 48000 Hz\\n",s->id,rate);'

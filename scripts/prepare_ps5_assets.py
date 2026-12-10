@@ -84,6 +84,7 @@ def write_orbitals_ini(
         f"ps5_framegen={int(framegen)}\n"
         "lsfg=0\n"
         "audio_slowdown=0\n"
+        "audio_dialogue_focus=1\n"
         "resolution=1\n"
         "game_dynamic_resolution=0\n"
         "log=0\n"
