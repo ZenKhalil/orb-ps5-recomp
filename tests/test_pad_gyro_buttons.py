@@ -42,7 +42,7 @@ int g_pad1_connected, g_pad2_connected;
 volatile int g_quit;
 char g_datadir[1024];
 static uint32_t buttons[2];
-static int missing_p1;
+static int missing_p1, missing_p2, offline[2], moving[2];
 static uint8_t connection_count[2];
 u64 plat_ns(void) { return tick; }
 int plat_mkdir(const char *p) { return 0; }
@@ -67,11 +67,15 @@ int32_t scePadSetVibrationMode(int32_t h, int32_t mode) { return 0; }
 int32_t scePadSetMotionSensorState(int32_t h, bool enabled) { return 0; }
 int32_t scePadSetVibration(int32_t h, const void *v) { return 0; }
 int32_t scePadReadState(int32_t h, void *data) {
-    if (h == 1 && missing_p1) return -1;
+    if (h == 1 ? missing_p1 : missing_p2) return -1;
     OrbPs5PadData *d = data;
     d->connected_count = connection_count[h-1];
-    d->connected = 1; d->buttons = buttons[h-1];
+    d->connected = !offline[h-1]; d->buttons = buttons[h-1];
     d->lx = d->ly = d->rx = d->ry = 128;
+    if (moving[h-1]) {
+        d->lx = 202; d->ly = 45; d->rx = 29; d->ry = 203;
+        d->l2 = 220; d->r2 = 255;
+    }
     d->angular_velocity.x = 1.f; d->acceleration.y = 1.f;
     return 0;
 }
@@ -346,7 +350,56 @@ static void check_menu_circle_debounce(void) {
     CHECK(!orbitals_hud_menu_open() && !g_pad.buttons);
 }
 
+static void check_missed_read(int slot, const char *mode) {
+    PadState *pad = slot ? &g_pad2 : &g_pad;
+    int *connected = slot ? &g_pad2_connected : &g_pad1_connected;
+    int *missing = slot ? &missing_p2 : &missing_p1;
+    const uint32_t button = PS5_BTN_SQUARE;
+    orbitals_input_ini("gyro", "always");
+    moving[slot] = 1;
+    if (!strcmp(mode, "startup")) {
+        *missing = 1;
+        step(button, button);
+        CHECK(!*connected && !pad->buttons && !pad->lx);
+        *missing = 0;
+    }
+    step(button, button);
+    step(button, button);
+    PadState held = *pad;
+    CHECK(*connected && held.lx > 0 && held.ly > 0 && held.rx < 0 && held.ry < 0);
+    CHECK((held.buttons & 0x308) == 0x308);  /* Y and both analog triggers */
+    u64 last_sample = P[slot].last_t;
+    *missing = 1;
+    moving[slot] = 0;
+    for (int i = 0; i < 2; ++i) {
+        tick += 6666667;  /* step() supplies the other 10 ms of a 60 Hz poll */
+        poll(0, 0);
+        CHECK(*connected && pad->buttons == held.buttons);
+        CHECK(pad->lx == held.lx && pad->ly == held.ly && pad->rx == held.rx && pad->ry == held.ry);
+        CHECK(!pending(slot) && P[slot].last_t == last_sample);
+        CHECK(!((slot ? g_pad : g_pad2).buttons));
+        if (!strcmp(mode, "disconnect")) {
+            *missing = 0;
+            offline[slot] = 1;
+            step(0, 0);
+            CHECK(!*connected && !pad->buttons && !pad->lx && !P[slot].id);
+            return;
+        }
+    }
+    if (!strcmp(mode, "timeout")) {
+        step(0, 0);
+        CHECK(!*connected && !pad->buttons && !pad->lx && !pad->ry);
+    }
+    *missing = 0;
+    step(0, 0);
+    CHECK(*connected && !pad->buttons && !pad->lx && !pad->ly && !pad->rx && !pad->ry);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "missed-read")) {
+        check_missed_read(atoi(argv[2]), argv[3]);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "circle-overlap")) {
         check_menu_circle_overlap(atoi(argv[2]));
         return 0;
@@ -473,3 +526,9 @@ def test_menu_circle_at_command_deadline(poll_gyro, tmp_path, elapsed_ms):
 
 def test_overlapping_circle_obeys_menu_debounce(poll_gyro, tmp_path):
     subprocess.run([poll_gyro, "circle-debounce"], cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("slot", [0, 1], ids=["p1", "p2"])
+@pytest.mark.parametrize("mode", ["startup", "recovery", "disconnect", "timeout"])
+def test_transient_read_error_preserves_movement(poll_gyro, tmp_path, slot, mode):
+    subprocess.run([poll_gyro, "missed-read", str(slot), mode], cwd=tmp_path, check=True, timeout=5)

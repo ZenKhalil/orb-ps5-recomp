@@ -95,6 +95,7 @@ typedef struct OrbPadSlot {
     int32_t handle;
     int connected;
     int motion_on;
+    uint64_t last_read_ns;
     uint64_t motion_retry_ns;
     uint64_t rumble_end_ns;
     int rumble_active;
@@ -147,14 +148,24 @@ static void pad_disconnect_gyro(int s) {
     }
 }
 
-static int pad_read_connected(int s, OrbPs5PadData *data) {
+enum PadRead { PAD_ABSENT, PAD_HELD, PAD_FRESH };
+
+static enum PadRead pad_read_connected(int s, OrbPs5PadData *data, uint64_t now) {
     OrbPadSlot *slot = &g_slots[s];
-    if (scePadReadState(slot->handle, data) != 0) return 0;
+    if (scePadReadState(slot->handle, data) != 0) {
+        /* Bridge two missed 60 Hz polls without dropping co-op or releasing
+           held controls. Failed reads never extend the 40 ms deadline. */
+        if (!slot->state.connected || now - slot->last_read_ns >= 40000000ULL)
+            return PAD_ABSENT;
+        *data = slot->state;
+        return PAD_HELD;
+    }
     if (!data->connected || data->connected_count != slot->state.connected_count) {
         pad_disconnect_gyro(s);
     }
+    slot->last_read_ns = now;
     slot->state = *data;
-    return data->connected;
+    return data->connected ? PAD_FRESH : PAD_ABSENT;
 }
 
 static void pad_close_slot(int s) {
@@ -450,7 +461,8 @@ void video_poll(void) {
         if (g_slots[s].handle >= 0) {
             OrbPs5PadData d;
             memset(&d, 0, sizeof d);
-            if (pad_read_connected(s, &d)) {
+            enum PadRead read_state = pad_read_connected(s, &d, now);
+            if (read_state != PAD_ABSENT) {
                 connected = 1;
                 raw_btns[s] |= d.buttons;
                 ps.buttons = map_ps5_to_switch_buttons(d.buttons, d.l2, d.r2);
@@ -462,7 +474,7 @@ void video_poll(void) {
 
                 expire_rumble(&g_slots[s], now);
 
-                if (orbitals_gyro_wanted() && g_slots[s].motion_on) {
+                if (read_state == PAD_FRESH && orbitals_gyro_wanted() && g_slots[s].motion_on) {
                     PadMotion m;
                     m.t_ns = now;
                     m.gyro[0] = d.angular_velocity.x;
