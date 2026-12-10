@@ -79,6 +79,26 @@ int main(int argc, char **argv) {
     if (!swr_aq_init(&q,argc==4 ? 8192 : 4096)) return 1;
     q.reserve=1440; q.prime=q.prime_timeout=960; q.catchup_margin=480;
 
+    if(argc==4 && argv[3][0]=='r'){
+        tick(1680);
+        if(partial) for(int i=0;i<6;i++) tick(0);
+        if(!q.primed || !!q.recovery_frames!=!!partial) return 13;
+        /* A prompt refill brings both runs back to the same depth. */
+        tick(1680-q.count);
+        unsigned start=q.count;
+        for(int i=0;i<18;i++) tick(240);
+        if(smooth && partial){
+            /* The previous rate correction is still fading out. */
+            if(q.rate<.999 || q.rate>=1. || q.count-start>=48) return 14;
+        }else if(q.count!=start || q.rate!=1.) return 14;
+        for(int i=0;i<172;i++) tick(240);
+        unsigned rebuilt=q.count-start;
+        for(int i=0;i<220;i++) tick(240);
+        if(q.recovery_frames || q.count>1920 || fabs(q.rate-1.)>1e-8) return 15;
+        printf("%u %.6f %.6f\n",rebuilt,slowest,fastest);
+        swr_aq_free(&q);
+        return 0;
+    }
     if(argc==4) return pause_probe(partial);
 
     /* Time out priming, then start below a quarter of the reserve. */
@@ -128,3 +148,19 @@ def test_queued_dialogue_preserves_pauses(speed_probe, smooth, pause_ms):
     played, skipped = map(int, result.split())
     assert skipped == 0
     assert gap / 1.015 - 1 <= played <= gap / .992 + 1
+
+
+@pytest.mark.parametrize("smooth", [0, 1])
+@pytest.mark.parametrize("shortage", [0, 1])
+def test_rebuild_reserve_only_after_a_shortage(speed_probe, smooth, shortage):
+    result = subprocess.check_output(
+        [speed_probe, str(smooth), str(shortage), "recover"], text=True, timeout=5
+    )
+    rebuilt, low, high = map(float, result.split())
+    assert low >= 0.992 and high <= 1.015
+    if shortage and not smooth:
+        assert 240 <= rebuilt <= 360
+    elif shortage:
+        assert 0 < rebuilt < 48
+    else:
+        assert rebuilt == 0

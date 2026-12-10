@@ -337,7 +337,15 @@ g_logf=fopen(p,"w");
         "     supply is steady, drain excess at the same bounded rate. */\n"
         "  if(q->stall_frames) high+=4*q->catchup_margin;\n"
         "  else if(q->recovery_frames) high+=2*q->catchup_margin;\n"
-        "  double target=(q->count > high) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0);\n"
+        "  /* Once the mixer has gone 100 ms without a new shortage, use the\n"
+        "     existing rate correction to restore some headroom. Leave 10 ms\n"
+        "     between the thresholds and keep the normal startup target. */\n"
+        "  unsigned low=q->reserve;\n"
+        "  /* Smooth mode already ramps back over many samples. Raising its\n"
+        "     target here prolongs the ramp after supply has stabilized. */\n"
+        "  if(!smooth && q->recovery_frames && q->recovery_frames<48000-4800)\n"
+        "    low+=2*q->catchup_margin;\n"
+        "  double target=(q->count > high) ? 1.015 : (q->count < low ? 0.992 : 1.0);\n"
         "  if(!smooth) q->rate=target;",
         1,
     )

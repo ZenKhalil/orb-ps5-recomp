@@ -79,7 +79,9 @@ def test_smx_audio_no_zero_hole_and_nvn_o3_hot_cool(tmp_path) -> None:
     assert "if(p == 44) return 705;" in build_rt
     assert "return 735;" in build_rt
     assert "scePthreadSetprio(pthread_self(), 635)" in build_rt
-    assert "q->count < q->reserve ? 0.992 : 1.0" in build_rt
+    assert "unsigned low=q->reserve;" in build_rt
+    assert "if(!smooth && q->recovery_frames && q->recovery_frames<48000-4800)" in build_rt
+    assert "q->count < low ? 0.992 : 1.0" in build_rt
     # Lock-free RomFS pread + NOPEN 256
     staged = stage_runtime_sources(DEFAULT_UPSTREAM, tmp_path / "staged")
     fs = (staged / "svc_fs.c").read_text(encoding="utf-8")
