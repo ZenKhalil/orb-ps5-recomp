@@ -455,7 +455,12 @@ g_logf=fopen(p,"w");
     )
     audio_c = audio_c.replace(
         "while(sdl.queue(device,dst,frames*4)!=0 && !audio_stopping()) plat_sleep_ns(5000000);",
-        "while(orbitals_audio_ps5_write_s16(dst,frames)!=0 && !audio_stopping()) plat_sleep_ns(2000000);",
+        """/* The limiter may still hold the last millisecond of a fade. */
+  if(starved){
+    for(unsigned i=0;i<frames*2;i++) if(dst[i]){ starved=0; break; }
+  }
+  while((starved ? orbitals_audio_ps5_pad(frames) : orbitals_audio_ps5_write_s16(dst,frames))!=0
+        && !audio_stopping()) plat_sleep_ns(2000000);""",
         1,
     )
     assert "#if defined(_WIN32)\n  plat_thread_high_priority();\n#endif" in audio_c, "audio.c prio anchor missing"
@@ -515,13 +520,33 @@ g_logf=fopen(p,"w");
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
-        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* The device clock can run ahead even when the worker wakes on time.
-       If the ring is low and the mixer has a spare packet, move it forward
-       without changing the next regular deadline. */
+        "static void host_write(const float* samples,unsigned frames){":
+            "static void host_write_packet(const float* samples,unsigned frames,int starved){",
+        "static void audio_output_worker(void* unused){":
+            """static void host_write(const float* samples,unsigned frames){
+  host_write_packet(samples,frames,0);
+}
+static void audio_output_worker(void* unused){""",
+        "  u64 next=plat_ns();": "  u64 next=plat_ns(),late_until=0,empty_until=0;",
+        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* Only borrow from a fresh packet during overlapping stalls.
+       With at least 50 ms left in the mixer, give the device up to
+       its 30 ms reserve. Otherwise keep the usual one-packet rule. */
+    unsigned target=reserve && queued>=10*SWR_AUDIO_FRAMES ? 6*SWR_AUDIO_FRAMES : SWR_AUDIO_FRAMES;
     int refill=host_ready && queued>=2*SWR_AUDIO_FRAMES
-               && orbitals_audio_ps5_queued_bytes()<SWR_AUDIO_FRAMES*4u;
-    host_write(pcm,SWR_AUDIO_FRAMES);""",
+               && orbitals_audio_ps5_queued_bytes()<target*4u;
+    host_write_packet(pcm,SWR_AUDIO_FRAMES,starved);
+    /* When a delayed producer catches up, replace a packet of unplayed
+       padding with the next full packet without advancing the clock.
+       Allow four frames at 1.015x plus the interpolation neighbour. */
+    if(!refill && host_ready && !starved && primary_only && queued>=SWR_AUDIO_FRAMES+5 &&
+       orbitals_audio_ps5_reclaim(SWR_AUDIO_FRAMES)) refill=1;""",
         "    next+=5000000ull;": "    if(!refill) next+=5000000ull;",
+        "    now=plat_ns(); if(!queued && now>next+100000000ull) next=now;":
+            """    now=plat_ns();
+    /* A slower device can hold the worker at its 40 ms high-water mark.
+       Settle drift only while writing silence into a full device queue. */
+    if(starved && now>next+5000000ull && host_ready && orbitals_audio_ps5_queued_bytes()>=48000*4/25) next=now;
+    else if(!queued && now>next+100000000ull) next=now;""",
         "static float host_gain=1.f;":
             '#include "orbitals_audio_limiter.h"\nstatic OrbitalsLimiter live_limiter;\nstatic float host_gain=1.f;',
         "  host_gain=swr_audio_gain(samples,frames,host_gain);": """  float limited[SWR_AUDIO_FRAMES*2];
@@ -536,7 +561,13 @@ g_logf=fopen(p,"w");
             'static int host_stop,worker_running;\n#include "orbitals_audio_sources.h"',
         "swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);\n"
         "    unsigned queued=output_queue.count;":
-            "unsigned queued=render_sources(pcm,g_opt_audio_slowdown);",
+            """
+    int primary_only=!secondary_active();
+    int starved=primary_only && mixer_starved();
+    if(starved) empty_until=now+400000000ull;
+    int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
+                output_queue.stall_frames && output_queue.recovery_frames;
+    unsigned queued=render_sources(pcm,g_opt_audio_slowdown);""",
         "swr_aq_free(&output_queue);":
             "while(audio_sources) free_source(&audio_sources); swr_aq_free(&output_queue);",
         submit + "{": submit + "{\n  orbitals_audio_submit_source(NULL,samples,frames,sample_end);\n}\n"
@@ -565,6 +596,7 @@ static void audio_output_worker(void* unused){""",
         "    float pcm[SWR_AUDIO_FRAMES*2];\n    pm_lock(&queue_lock);":
             """    if(now-next>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
       __atomic_store_n(&audio_worker_late_ns,now-next,__ATOMIC_RELAXED);
+    if(now-next>=20000000ull) late_until=now+1000000000ull;
     float pcm[SWR_AUDIO_FRAMES*2];
     pm_lock(&queue_lock);""",
         "void swr_audio_init(void){":

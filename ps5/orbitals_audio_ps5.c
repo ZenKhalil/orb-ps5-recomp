@@ -35,6 +35,10 @@ enum {
 static int16_t g_ring[ORB_AUDIO_RING_CAP * 2u];
 static _Atomic uint64_t g_wr = 0;
 static _Atomic uint64_t g_rd = 0;
+/* An empty mixer may run several packets ahead of the device. Leave its
+   silence at the tail so a late packet can still meet its playback time.
+   The PCM cursors always refer to real writes, even for digital silence. */
+static _Atomic uint32_t g_padding = 0;
 static _Atomic int g_stop = 0;
 static _Atomic int g_primed = 0;
 static _Atomic uint64_t g_short_frames = 0;
@@ -55,8 +59,8 @@ static int g_inited = 0;
 static uint32_t ring_avail(void) {
     uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_acquire);
-    if (wr <= rd) return 0u;
-    uint64_t d = wr - rd;
+    uint64_t d = wr > rd ? wr - rd : 0u;
+    d += atomic_load_explicit(&g_padding, memory_order_acquire);
     return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
 }
 
@@ -78,16 +82,25 @@ static void ring_decay(int16_t *out, uint32_t start, uint32_t frames) {
 
 static void ring_drain(int16_t *out, uint32_t frames) {
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_relaxed);
-    uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
-    uint64_t avail = (wr >= rd) ? (wr - rd) : 0u;
-    if (!atomic_load_explicit(&g_primed, memory_order_relaxed)) {
-        if (avail < ORB_AUDIO_PRIME_FRAMES) {
-            ring_decay(out, 0u, frames);
-            return;
+    uint32_t take, pad;
+    for (;;) {
+        uint32_t pending = atomic_load_explicit(&g_padding, memory_order_acquire);
+        uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
+        uint64_t avail = wr >= rd ? wr - rd : 0u;
+        if (!atomic_load_explicit(&g_primed, memory_order_relaxed)) {
+            if (avail + pending < ORB_AUDIO_PRIME_FRAMES) {
+                ring_decay(out, 0u, frames);
+                return;
+            }
+            atomic_store_explicit(&g_primed, 1, memory_order_relaxed);
         }
-        atomic_store_explicit(&g_primed, 1, memory_order_relaxed);
+        take = avail > frames ? frames : (uint32_t)avail;
+        pad = frames - take;
+        if (pad > pending) pad = pending;
+        /* If the producer replaced padding, read its new PCM cursor. */
+        if (!pad || atomic_compare_exchange_strong_explicit(&g_padding, &pending,
+                pending - pad, memory_order_acq_rel, memory_order_acquire)) break;
     }
-    uint32_t take = avail > frames ? frames : (uint32_t)avail;
     if (take > 0) {
         uint32_t start = (uint32_t)(rd & ORB_AUDIO_RING_MASK);
         uint32_t first = ORB_AUDIO_RING_CAP - start;
@@ -108,6 +121,10 @@ static void ring_drain(int16_t *out, uint32_t frames) {
         }
         g_last_l = out[(take - 1u) * 2u];
         g_last_r = out[(take - 1u) * 2u + 1u];
+    }
+    if (pad) {
+        ring_decay(out, take, take + pad);
+        take += pad;
     }
     if (take < frames) {
         /* Initial priming is not a missed read. Count only active drains. */
@@ -163,6 +180,7 @@ int orbitals_audio_ps5_open(void) {
     }
     atomic_store_explicit(&g_wr, 0, memory_order_relaxed);
     atomic_store_explicit(&g_rd, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_padding, 0, memory_order_relaxed);
     atomic_store_explicit(&g_stop, 0, memory_order_release);
     atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
     g_last_l = 0;
@@ -213,12 +231,24 @@ uint32_t orbitals_audio_ps5_queued_bytes(void) {
     return ring_avail() * 4u;
 }
 
+int orbitals_audio_ps5_pad(uint32_t frames) {
+    if (frames > ORB_AUDIO_RING_CAP - ring_avail()) return -1;
+    atomic_fetch_add_explicit(&g_padding, frames, memory_order_release);
+    return 0;
+}
+
+int orbitals_audio_ps5_reclaim(uint32_t frames) {
+    uint32_t pending = atomic_load_explicit(&g_padding, memory_order_acquire);
+    return pending >= frames && atomic_compare_exchange_strong_explicit(
+        &g_padding, &pending, pending - frames, memory_order_acq_rel, memory_order_acquire);
+}
+
 int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
     if (!stereo_s16 || frames == 0u) return 0;
     uint64_t wr = atomic_load_explicit(&g_wr, memory_order_relaxed);
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_acquire);
     uint64_t used = (wr >= rd) ? (wr - rd) : 0u;
-    if (used + frames > ORB_AUDIO_RING_CAP) {
+    if (used + frames + atomic_load_explicit(&g_padding, memory_order_acquire) > ORB_AUDIO_RING_CAP) {
         return -1; /* caller retries briefly */
     }
     uint32_t start = (uint32_t)(wr & ORB_AUDIO_RING_MASK);

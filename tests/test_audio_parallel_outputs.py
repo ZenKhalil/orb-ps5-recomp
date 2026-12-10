@@ -50,6 +50,7 @@ void logf_(int level,const char *fmt,...) {}
 void plat_sleep_ns(i64 ns) { exit(90); } /* No polling for room on the mixer thread. */
 void orbitals_audio_ps5_close(void) {}
 int orbitals_audio_ps5_open(void) { return 1; }
+int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
 u64 plat_ns(void) { return 0; }

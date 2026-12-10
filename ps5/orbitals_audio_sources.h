@@ -80,6 +80,23 @@ void orbitals_audio_flush_source(const void *owner) {
     pm_unlock(&queue_lock);
 }
 
+/* Check before rendering, under queue_lock. Even silent guest PCM or a
+   fade in progress pins the other port to the current device timeline. */
+static int secondary_active(void) {
+    for (OrbitalsAudioSource *s = audio_sources; s; s = s->next)
+        if (s->queue.primed || s->queue.count) return 1;
+    return 0;
+}
+
+/* Only the tail of a long interruption is replaceable. Keep all guest
+   PCM (including zeros) and fade-outs on their original timeline. */
+static int mixer_starved(void) {
+    const SwrAudioQueue *q = &output_queue;
+    if (!q->catchup_margin || !q->recovery_frames || q->primed || q->count) return 0;
+    /* A packet before the long-stall threshold, or a repeat in the same burst. */
+    return q->stall_frames || q->since_push + SWR_AUDIO_FRAMES >= 2 * q->reserve;
+}
+
 /* Mix once per device tick, before applying the shared peak limiter. */
 static unsigned render_sources(float *pcm, int smooth) {
     swr_aq_render(&output_queue, pcm, SWR_AUDIO_FRAMES, smooth);

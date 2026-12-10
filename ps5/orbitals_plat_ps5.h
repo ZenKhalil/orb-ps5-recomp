@@ -91,6 +91,8 @@ void orbitals_vm_install_fault_handlers(void);
 int orbitals_audio_ps5_open(void);
 void orbitals_audio_ps5_close(void);
 int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames);
+int orbitals_audio_ps5_pad(uint32_t frames);
+int orbitals_audio_ps5_reclaim(uint32_t frames);
 uint32_t orbitals_audio_ps5_queued_bytes(void);
 
 #ifdef __cplusplus

@@ -38,9 +38,10 @@ volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
 static unsigned busy_log, log_calls;
-static unsigned peak_depth, stall_ms, duration;
+static unsigned peak_depth, stall_ms, duration, recovery;
 static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
+static unsigned marker, begin, end, secondary;
 static u8 memory[32768];
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
@@ -56,10 +57,11 @@ static void produce(void){
     static unsigned gap;
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(tick%20==0) gap=rng()%(gap_ticks+1);
-    if((tick<400 || tick>=(duration-3)*200 || tick%20>=gap) && sent<due && sent==stream.consumed){
+    if((tick<400 || tick>=(duration-recovery)*200 || tick%20>=gap) && sent<due && sent==stream.consumed){
         unsigned w=gr32(stream.buf+4100);
         for(unsigned i=0;i<packet;i++){
-            float pair[]={.25f,-.25f};
+            float pair[]={.25f,secondary ? 0.f : -.25f};
+            if(marker && sent+i>=marker && sent+i<marker+12000) pair[1]=.25f;
             memcpy(GP(stream.data+w*8),pair,sizeof pair);
             w=(w+1)%stream.cap;
         }
@@ -68,6 +70,11 @@ static void produce(void){
     }
     if(busy_log) aout_tick();
     smx_tick();
+    if(secondary && tick>=300){
+        float right[480]={0};
+        for(unsigned i=0;i<240;i++) right[2*i+1]=.25f;
+        if(swr_aq_push(source_queue(&secondary),right,240)!=240) exit(20);
+    }
 }
 
 void pm_lock(PMutex *m){}
@@ -95,24 +102,29 @@ static void drain(void){
     int16_t pcm[256*2];
     unsigned before=ring_avail();
     ring_drain(pcm,256);
+    if(marker) for(unsigned i=0;i<256;i++){
+        if(!begin && pcm[2*i+1]>4096) begin=grains*256+i;
+        if(begin && !end && pcm[2*i+1]<-4096) end=grains*256+i;
+    }
     unsigned consumed=before-ring_avail();
     if(!first_prime && consumed) first_prime=grains+1;
     if(next_drain>=100000000ull) missed+=256-consumed;
     if(next_drain>=3000000000ull){
         late_missed+=256-consumed;
         for(unsigned i=0;i<256;i++) if(!pcm[i*2]) late_zeros++;
+        if(secondary) for(unsigned i=0;i<256;i++) if(!pcm[i*2+1]) exit(21);
     }
     if(before>peak_depth) peak_depth=before;
     /* 256 frames at 48 kHz take 16/3 ms. Derive each deadline from the
        sample count to avoid accumulating integer rounding errors. */
     ++grains;
-    next_drain=grains*16000000000000ull/(3u*(1000000+ppm));
+    next_drain=(__uint128_t)grains*16000000000000ull/(3u*(1000000+ppm));
 }
 
 void plat_sleep_ns(i64 ns){
     u64 wake=now+ns;
     /* The producer and device keep running while the worker is delayed. */
-    if(stall_ms && wake>=next_stall && next_stall<(packet ? duration-3 : 18)*1000000000ull){
+    if(stall_ms && wake>=next_stall && next_stall<(packet ? duration-recovery : 18)*1000000000ull){
         if(packet){
             wake+=(rng()%(1+stall_ms*1000))*1000ull;
             next_stall+=(95+rng()%210)*1000000ull;
@@ -169,10 +181,29 @@ int main(int argc,char **argv){
         smx_tick();  /* Output backpressure is not an empty source. */
         orbitals_take_mixer_stats(&late,&empty);
         if(empty) return 16;
+        OrbitalsAudioSource idle={0};
+        audio_sources=&idle;
+        output_queue.primed=output_queue.count=0;
+        output_queue.catchup_margin=480;
+        output_queue.reserve=1440;
+        output_queue.recovery_frames=48000;
+        output_queue.since_push=2400;
+        if(secondary_active() || mixer_starved()) return 22;
+        output_queue.since_push+=240;
+        if(!mixer_starved()) return 23;
+        idle.queue.count=1;
+        if(!secondary_active()) return 24;
+        idle.queue.count=0;
+        idle.queue.primed=1;
+        if(!secondary_active()) return 25;
+        audio_sources=NULL;
         swr_aq_free(&output_queue);
         return 0;
     }
     duration=argc>=8 ? atoi(argv[7]) : (argc>=5 ? 60 : 20);
+    if(argc>=9) marker=atoi(argv[8]);
+    if(argc>=10) secondary=atoi(argv[9]);
+    recovery=argc>=11 ? atoi(argv[10]) : 3;
     stall_ms=atoi(argv[1]);
     ppm=atoi(argv[2]);
     worker_running=host_ready=1;
@@ -191,11 +222,16 @@ int main(int argc,char **argv){
     u64 worker_late=orbitals_take_worker_lateness();
     if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
     if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
+    if(marker){
+        if(!begin || end<=begin) return 18;
+        printf("%u ",end-begin);
+    }
     if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
                   output_queue.consumed+output_queue.count!=output_queue.accepted ||
                   output_queue.accepted!=stream.consumed)) return 3;
     printf("%u %u %u %u %u %u %u\n",stalls,first_prime,missed,late_missed,
            late_zeros,peak_depth,output_queue.count);
+    while(audio_sources) free_source(&audio_sources);
     swr_aq_free(&output_queue);
 }
 """)
@@ -206,6 +242,50 @@ int main(int argc,char **argv){
                     "-I", Path(__file__).resolve().parents[1] / "ps5", "-I",
                     DEFAULT_UPSTREAM / "runtime", source, "-lm", "-o", binary], check=True)
     return binary
+
+
+@pytest.mark.parametrize("worker,gap,seed,limit_ms", [
+    (0, 0, 101297, 253),
+    (35, 65, 101297, 295),
+    (18, 70, 49711, 300),
+])
+def test_speech_interval_at_device_output(device_clock, worker, gap, seed, limit_ms):
+    # Mark 250 ms at the onset of repeated stalls. Time the actual stereo
+    # output, including fades and silence, independently of either cursor.
+    args = [worker, 0, 512, gap // 5, seed, 0, 60, 96000]
+    result = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    interval, _, first_prime, _, short, _, peak, _ = map(int, result.split())
+    assert 246 * 48 <= interval <= limit_ms * 48
+    assert first_prime == 3 and short == 0 and peak <= 2160
+
+
+@pytest.mark.parametrize("worker,gap,seed,limit", [
+    (35, 65, 101297, 7555),
+    (27, 70, 49711, 12873),
+])
+def test_primary_recovery_does_not_pull_another_port_ahead(device_clock, worker, gap, seed, limit):
+    # A second, steady port joins before the stalls. The C probe checks
+    # its right channel continuously. Bound left-channel silence by the
+    # same two schedules before adding the emergency refill.
+    args = [worker, 0, 512, gap // 5, seed, 0, 60, 0, 1]
+    result = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    _, first, _, short, zeros, peak, _ = map(int, result.split())
+    assert first == 3 and short == 0 and zeros <= limit and peak <= 2160
+
+
+@pytest.mark.parametrize("seed,previous_depth", [(49711, 2709), (854193, 2058)])
+@pytest.mark.parametrize("recovery", [3, 7])
+def test_repeated_severe_stalls_with_a_slow_device(device_clock, seed, previous_depth, recovery):
+    # Keep the same 297 seconds of injections. At the 1.5% maximum
+    # correction it takes 6 seconds to clear 90 ms of backlog. Check
+    # against the old depth after 3 s and the normal limit after 7 s.
+    args = [35, -100, 512, 14, seed, 0, 297 + recovery, 0, 0, recovery]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=30)
+    stalls, first, missed, short, zeros, peak, queued = map(int, raw.split())
+    assert stalls > 1000 and first == 3
+    assert missed <= 35 * 48 and short == 0
+    assert zeros <= 600 * 48 and peak <= 2160
+    assert queued <= (previous_depth if recovery == 3 else 1920)
 
 
 @pytest.mark.parametrize("ppm", [-100, 0, 100])
@@ -255,13 +335,15 @@ def test_device_clock_drift_with_continuous_supply(device_clock, packet, ppm):
     (30, 243, 1024, 45, 693419575, 1814),
     (25, 81, 512, 40, 790465534, 842),
     (13, -133, 1024, 50, 319388982, 1443),
+    (32, 41, 1536, 60, 619106843, 4398),
 ])
 def test_moderate_stalls_with_clock_drift(
     device_clock, worker_ms, ppm, packet, gap_ms, seed, max_silent_frames
 ):
     # Five-minute schedules where a recovering mixer used up its headroom
     # before the next burst. Bound silence by the pre-regression measurements
-    # from 607fd71. The constant input contains no intentional pauses.
+    # from 607fd71 and, for the 60 ms case, 1a3b1f7. The constant
+    # input contains no intentional pauses.
     args = [worker_ms, ppm, packet, gap_ms // 5, seed, 0, 300]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=30)
     stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, raw.split())

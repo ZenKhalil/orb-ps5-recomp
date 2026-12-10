@@ -209,6 +209,34 @@ int main(void) {
     assert(out[0]==(47*left-32768)/48 && out[1]==(47*right+32767)/48);
     assert(out[94]==-32768 && out[95]==32767);
     assert(!orbitals_audio_ps5_queued_bytes());
+
+    /* Wrap the FIFO inside a real digital pause. A late packet may
+       replace unplayed mixer padding, never the guest's own zeros. */
+    g_rd=g_wr=ORB_AUDIO_RING_CAP-128;
+    g_primed=0;
+    orbitals_take_device_short_frames();
+    int16_t pause[480]={0};
+    assert(!orbitals_audio_ps5_write_s16(pause,240));
+    assert(!orbitals_audio_ps5_pad(480));
+    assert(!orbitals_audio_ps5_write_s16(pcm,240));
+    assert(orbitals_audio_ps5_reclaim(240));
+    assert(ring_avail()==720);
+    ring_drain(out,256);
+    assert(!memcmp(out,pause,sizeof pause));
+    assert(!memcmp(out+480,pcm,16*4));
+    ring_drain(out,256);
+    assert(!memcmp(out,pcm+32,224*4));
+    assert(out[448]<0 && out[448]>-32768 && out[449]>0 && out[449]<32767);
+    assert(g_rd==g_wr && ring_avail()==208);
+    assert(!orbitals_audio_ps5_reclaim(240));
+    ring_drain(out,208);
+    assert(!ring_avail() && !orbitals_take_device_short_frames());
+    assert(!orbitals_audio_ps5_pad(ORB_AUDIO_RING_CAP));
+    assert(orbitals_audio_ps5_pad(1)==-1);
+    assert(orbitals_audio_ps5_pad(UINT32_MAX)==-1);
+    assert(orbitals_audio_ps5_write_s16(pcm,1)==-1);
+    assert(orbitals_audio_ps5_reclaim(ORB_AUDIO_RING_CAP));
+    assert(!ring_avail() && !orbitals_audio_ps5_reclaim(1));
 }
 """, encoding="utf-8")
     binary = tmp_path / "recovery"
