@@ -96,6 +96,10 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
         "#define HEAP_BASE      0x1000000000ull",
         1,
     )
+    thread_flag = "  int is_main;"
+    if rt_h_patched.count(thread_flag) != 1:
+        raise ValueError("Expected one main-thread flag")
+    rt_h_patched = rt_h_patched.replace(thread_flag, "  int is_main, ps5_smx_boosted;")
     write_if_changed(staged_dir / "rt.h", rt_h_patched)
 
     # 1b) mem.c: place alias/stack/kern in W3 [144, 256) GiB and mark OS/RADV/heap holes MS_INACCESSIBLE
@@ -682,8 +686,13 @@ g_logf=fopen(p,"w");
         "  }\n"
         "  return 0;\n"
         "}\n"
-        "static inline int ps5_thread_prio_(const KThread* t){\n"
-        "  return ps5_wwise_entry_(t) ? 640 : ps5_nx_prio_(t ? t->prio : 44);\n"
+        "static inline int ps5_thread_prio_(const KThread* t, int requested){\n"
+        "  return ps5_wwise_entry_(t) ? 640 : ps5_nx_prio_(requested);\n"
+        "}\n"
+        "/* Called under g_klock. Retry a failed promotion on the next audio wait. */\n"
+        "static inline void ps5_smx_wait_(KThread* t, const KObj* event){\n"
+        '  if(t->ps5_smx_boosted || !event->name || strcmp(event->name,"sysmix stream data")) return;\n'
+        "  if(scePthreadSetprio(pthread_self(), 635)==0) t->ps5_smx_boosted=1;\n"
         "}\n"
         + kern_c
     )
@@ -699,24 +708,34 @@ g_logf=fopen(p,"w");
     assert svc0d_anchor in kern_c, "kernel.c SVC 0x0D anchor missing"
     kern_c = kern_c.replace(
         svc0d_anchor,
-        "  case 0x0D: { KThread* n=(KThread*)h_get_type((u32)x[0],KO_THREAD); if(!n){ x[0]=R_BADHANDLE; return; } n->prio=(int)(u32)x[1]; void* hp=__atomic_load_n(&n->host,__ATOMIC_ACQUIRE); if(hp) (void)scePthreadSetprio(*(pthread_t*)hp, ps5_thread_prio_(n)); x[0]=0; return; }",
+        """  case 0x0D: {
+    KThread* n=(KThread*)h_get_type((u32)x[0],KO_THREAD);
+    if(!n){ x[0]=R_BADHANDLE; return; }
+    int requested=(int)(u32)x[1], priority=ps5_thread_prio_(n,requested);
+    /* Serialize with audio promotion and the transition to exited, before
+       svc_exit_thread frees the host handle. Keep the guest priority visible. */
+    pm_lock(&g_klock);
+    n->prio=requested;
+    if(n->state==1 && !n->ps5_smx_boosted){
+      void* hp=__atomic_load_n(&n->host,__ATOMIC_ACQUIRE);
+      if(hp) (void)scePthreadSetprio(*(pthread_t*)hp,priority);
+    }
+    pm_unlock(&g_klock);
+    x[0]=0; return;
+  }""",
         1,
     )
-    # Keep ONLY the single Wwise guest audio thread waiting on "sysmix stream data" at PS5 prio 635
-    # (below aout_clock 630, strictly above tid=81 635/present_main 655/aq_main 665/UE5 685-715) so 2P load spikes never cause audio underruns.
+    # An overloaded producer may always find its event ready. Only promote a
+    # multi-object waiter when the actual selected event is the audio event.
+    ready = "if(objs[i]->is_signaled(objs[i])){ *out_idx=i;"
+    if kern_c.count(ready) != 1:
+        raise ValueError("Expected one signaled wait result")
+    kern_c = kern_c.replace(ready, ready + " if(timeout!=0) ps5_smx_wait_(t,objs[i]);")
     wait_anchor = '    t->woken=0; t->wait_kind=1; t->wait_name= n? objs[0]->name : "sleep"; t->wait_timeout=timeout;'
     assert wait_anchor in kern_c, "kernel.c svc_wait_sync wait_name anchor missing"
     kern_c = kern_c.replace(
         wait_anchor,
-        wait_anchor + "\n"
-        '    if(n && objs[0]->name && !strcmp(objs[0]->name, "sysmix stream data")) {\n'
-        "      static __thread int ps5_wwise_smx_boosted_ = 0;\n"
-        "      if(!ps5_wwise_smx_boosted_) {\n"
-        "        ps5_wwise_smx_boosted_ = 1;\n"
-        "        (void)scePthreadSetprio(pthread_self(), 635);\n"
-        '        LOG("[ps5-prio] promoted Wwise sysmix stream thread tid=%llu -> prio 635\\n", (unsigned long long)t->id);\n'
-        "      }\n"
-        "    }",
+        wait_anchor + "\n    if(n==1) ps5_smx_wait_(t,objs[0]);",
         1,
     )
     kern_c += """
