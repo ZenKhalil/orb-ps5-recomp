@@ -774,31 +774,68 @@ KObj* h_get_type_ref(u32 h,int type){
         "  if(take<frames){ s->underruns++; orbitals_hud_note_audio_underruns(s->underruns); }",
         1,
     )
-    svc_c = svc_c.replace(
-        "    memset(mix,0,sizeof mix);\n"
-        "    for(SmxStream* s=g_smx;s;s=s->next){\n"
-        "      if(!s->opened) continue;\n"
-        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);",
-        "    memset(mix,0,sizeof mix);\n"
-        "    u32 pulled=0;\n"
-        "    for(SmxStream* s=g_smx;s;s=s->next){\n"
-        "      if(!s->opened) continue;\n"
-        "      u32 got=smx_pull(s,mix,SWR_AUDIO_FRAMES);\n"
-        "      if(got>pulled) pulled=got;",
-        1,
-    )
-    svc_c = svc_c.replace(
-        "    pm_unlock(&g_smx_lk);\n"
-        "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);",
-        "    pm_unlock(&g_smx_lk);\n"
-        "    if(pulled) swr_audio_submit_at(mix,pulled,end);",
-        1,
-    )
+    # A late producer may supply several packets together. Recover only the
+    # frames withheld on recent ticks, using at most one extra packet per tick.
+    refill = r"""
+static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int single){
+  if(!single || s->rate!=48000 || deadline>s->refill_until){
+    s->late_frames=0;
+    s->refill_until=0;
+  }
+  u32 requested=frames;
+  if(s->late_frames && s->cap){
+    u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
+    if(r<s->cap && w<s->cap){
+      u32 filled=w>=r ? w-r : s->cap-r+w;
+      if(filled>frames){
+        u32 extra=filled-frames;
+        if(extra>s->late_frames) extra=s->late_frames;
+        if(extra>frames) extra=frames;
+        requested+=extra;
+      }
+    }
+  }
+  u32 got=smx_pull(s,mix,requested);
+  if(single && s->rate==48000){
+    if(got>frames) s->late_frames-=got-frames;
+    if(got<frames && s->refill_until){
+      s->late_frames+=frames-got;
+      if(s->late_frames>4*frames) s->late_frames=4*frames;
+    }
+    /* Expire unused credit after a pause or sustained lack of surplus. */
+    if(got && (!s->late_frames || got!=frames))
+      s->refill_until=deadline+25000000ull;
+  }
+  return got;
+}
+
+"""
+    tick_edits = {
+        "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SWR_AUDIO_FRAMES*4];",
+        "if(s->opened) active=1;": "if(s->opened) active++;",
+        "    memset(mix,0,sizeof mix);": "    memset(mix,0,sizeof mix);\n    u32 pulled=0;",
+        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);":
+            "      u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,active==1);\n"
+            "      if(got>pulled) pulled=got;",
+        "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);": r"""    if(pulled>SWR_AUDIO_FRAMES){
+      u32 late=pulled-SWR_AUDIO_FRAMES;
+      swr_audio_submit_at(mix,late,end-5000000ull);
+      swr_audio_submit_at(mix+late*2,SWR_AUDIO_FRAMES,end);
+    } else if(pulled) swr_audio_submit_at(mix,pulled,end);""",
+    }
+    tick_start = svc_c.index("static void smx_tick(void)")
+    tick_end = svc_c.index("static void smx_stream_destroy", tick_start)
+    tick = svc_c[tick_start:tick_end]
+    for old, new in tick_edits.items():
+        if tick.count(old) != 1:
+            raise ValueError(f"Expected one system mixer tick anchor: {old}")
+        tick = tick.replace(old, new, 1)
+    svc_c = svc_c[:tick_start] + refill + tick + svc_c[tick_end:]
     # Keep fractional source positions across audio packets.
     rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
-        rate_field, rate_field + "\n  u32 rate_phase;", 1
+        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until;", 1
     )
 
     rate_helper = r"""
@@ -895,7 +932,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     reset_anchor = "s->opened=1; s->consumed=0; s->underruns=0;"
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
-        reset_anchor, reset_anchor + " s->rate_phase=0;", 1
+        reset_anchor, reset_anchor + " s->rate_phase=0; s->late_frames=0; s->refill_until=0;", 1
     )
 
     rate_log = '      if(rate!=48000) LOG("ns2 audio: stream %u asks for %u Hz, the mixer plays 48000 Hz\\n",s->id,rate);'
