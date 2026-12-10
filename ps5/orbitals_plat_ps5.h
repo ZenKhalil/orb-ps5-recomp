@@ -88,6 +88,7 @@ void orbitals_vm_register_nvn_guard_cb(int (*cb)(void));
 void orbitals_vm_install_fault_handlers(void);
 
 /* PS5 AudioOut 240<->256 ring backend (orbitals_audio_ps5.c) */
+enum { ORB_AUDIO_GRAIN = 256u };
 int orbitals_audio_ps5_open(void);
 void orbitals_audio_ps5_close(void);
 int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames);

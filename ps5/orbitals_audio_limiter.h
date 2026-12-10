@@ -13,7 +13,18 @@ typedef struct {
     double sum;
     float gain;
     unsigned cursor, filled, lowest;
+    int empty_window;
 } OrbitalsLimiter;
+
+/* The last millisecond of input is still inside the limiter. Preserve that
+   prefix unless the entire delay line already held replaceable silence. */
+static inline unsigned orbitals_limit_padding(OrbitalsLimiter *s, unsigned frames, unsigned empty_tail) {
+    if (empty_tail > frames) empty_tail = 0;
+    unsigned pad = empty_tail > ORBITALS_LOOKAHEAD ? empty_tail - ORBITALS_LOOKAHEAD : 0;
+    if (empty_tail == frames && s->empty_window) pad = frames;
+    s->empty_window = empty_tail >= ORBITALS_LOOKAHEAD;
+    return pad;
+}
 
 /* Delay only live output. A peak can then lower the gain gradually over the
    preceding millisecond, even when it is the first sample of a new packet. */

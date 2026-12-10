@@ -97,6 +97,20 @@ static int mixer_starved(void) {
     return q->stall_frames || q->since_push + SWR_AUDIO_FRAMES >= 2 * q->reserve;
 }
 
+/* Check after rendering, still under queue_lock. A fade can end mid-block.
+   During the first gap, start one tick earlier only when the device
+   already has its full reserve. */
+static unsigned mixer_empty_tail(int primary_only) {
+    const SwrAudioQueue *q = &output_queue;
+    if (!primary_only || !q->empty_tail || !q->recovery_frames || q->primed) return 0;
+    if (q->stall_frames || q->since_push + SWR_AUDIO_FRAMES >= 2 * q->reserve)
+        return q->empty_tail;
+    if (q->since_push + 2 * SWR_AUDIO_FRAMES >= 2 * q->reserve &&
+        orbitals_audio_ps5_queued_bytes() / 4 >= q->reserve)
+        return q->empty_tail;
+    return 0;
+}
+
 /* Mix once per device tick, before applying the shared peak limiter. */
 static unsigned render_sources(float *pcm, int smooth) {
     swr_aq_render(&output_queue, pcm, SWR_AUDIO_FRAMES, smooth);

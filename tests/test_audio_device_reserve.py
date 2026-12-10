@@ -151,6 +151,55 @@ void plat_sleep_ns(i64 ns){
 
 int main(int argc,char **argv){
     if(argc==1) return orbitals_audio_trace_enabled();
+    if(argc==2 && !strcmp(argv[1],"padding")){
+        float pcm[SWR_AUDIO_FRAMES*2]={0};
+        worker_running=host_ready=1;
+        if(!swr_aq_init(&output_queue,48000)) return 30;
+        swr_audio_set_low_latency(1);
+        /* A queued pause is guest PCM even when waiting for enough to start. */
+        if(swr_aq_push(&output_queue,pcm,240)!=240) return 31;
+        render_sources(pcm,0);
+        if(output_queue.empty_tail || output_queue.count!=240) return 32;
+        output_queue.waiting=output_queue.prime_timeout;
+        render_sources(pcm,0);
+        if(output_queue.empty_tail || !output_queue.primed) return 33;
+        /* Stop partway through a fade. Only frames after it can be replaced. */
+        output_queue.count=0;
+        output_queue.previous[0]=.5f;
+        output_queue.envelope=1.f;
+        output_queue.stall_frames=ORBITALS_STALL_WINDOW;
+        swr_aq_render(&output_queue,pcm,120,0);
+        if(output_queue.empty_tail || !output_queue.primed) return 43;
+        render_sources(pcm,0);
+        unsigned tail=mixer_empty_tail(1);
+        if(tail<119 || tail>120 || mixer_empty_tail(0)) return 34;
+        if(!pcm[0] || pcm[(240-tail)*2]) return 35;
+        g_wr=ORB_AUDIO_GRAIN;
+        host_write_packet(pcm,240,tail);
+        if(g_padding!=tail-ORBITALS_LOOKAHEAD || ring_avail()!=ORB_AUDIO_GRAIN+240) return 36;
+        if(!g_ring[(ORB_AUDIO_GRAIN+ORBITALS_LOOKAHEAD)*2]) return 37;
+        render_sources(pcm,0);
+        if(mixer_empty_tail(1)!=240) return 38;
+        host_write_packet(pcm,240,240);
+        if(g_padding!=240+tail-ORBITALS_LOOKAHEAD || ring_avail()!=ORB_AUDIO_GRAIN+480) return 39;
+        /* A silent recording after an underrun must still occupy the PCM ring. */
+        unsigned before=g_wr;
+        host_write_packet(pcm,240,0);
+        if(g_wr!=before+240 || ring_avail()!=ORB_AUDIO_GRAIN+720) return 40;
+        /* A nearly empty ring needs one uninterrupted write. */
+        g_rd=g_wr-64;
+        g_padding=0;
+        host_write_packet(pcm,240,tail);
+        if(g_padding || ring_avail()!=304) return 44;
+        for(unsigned n=0;n<=ORBITALS_LOOKAHEAD;n++){
+            OrbitalsLimiter limiter={0};
+            if(orbitals_limit_padding(&limiter,240,n)) return 41;
+            unsigned expected=n==ORBITALS_LOOKAHEAD ? 240 : 240-ORBITALS_LOOKAHEAD;
+            if(orbitals_limit_padding(&limiter,240,240)!=expected) return 42;
+        }
+        swr_aq_free(&output_queue);
+        return 0;
+    }
     if(argc==2){
         u64 late, empty;
         int16_t pcm[512];
@@ -244,9 +293,13 @@ int main(int argc,char **argv){
     return binary
 
 
+def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
+    subprocess.run([device_clock, "padding"], check=True, timeout=10)
+
+
 @pytest.mark.parametrize("worker,gap,seed,limit_ms", [
     (0, 0, 101297, 253),
-    (35, 65, 101297, 295),
+    (35, 65, 101297, 290),
     (18, 70, 49711, 300),
 ])
 def test_speech_interval_at_device_output(device_clock, worker, gap, seed, limit_ms):
@@ -257,6 +310,90 @@ def test_speech_interval_at_device_output(device_clock, worker, gap, seed, limit
     interval, _, first_prime, _, short, _, peak, _ = map(int, result.split())
     assert 246 * 48 <= interval <= limit_ms * 48
     assert first_prime == 3 and short == 0 and peak <= 2160
+
+
+@pytest.mark.parametrize("worker,ppm,packet,gap_ms,seed,max_silent_frames", [
+    (18, -100, 1024, 60, 251, 1007),
+    (18, -100, 1024, 70, 49711, 1319),
+    (18, 0, 1024, 60, 251, 1095),
+    (18, 0, 1024, 70, 49711, 1319),
+    (18, 100, 1024, 60, 251, 1099),
+    (18, 100, 1024, 70, 49711, 1322),
+    (19, -100, 1024, 60, 998911, 461),
+    (19, -100, 1536, 60, 998911, 844),
+    (19, -100, 1536, 70, 83157, 1982),
+    (19, 0, 1024, 60, 998911, 461),
+    (19, 0, 1536, 60, 998911, 845),
+    (19, 0, 1536, 70, 83157, 1982),
+    (19, 100, 1536, 60, 998911, 886),
+    (19, 100, 1536, 70, 83157, 1900),
+    (25, -100, 1536, 60, 66881, 624),
+    (27, -100, 1024, 65, 99354, 1831),
+    (27, -100, 1024, 70, 49711, 1290),
+    (27, -100, 1536, 60, 251, 828),
+    (27, -100, 1536, 60, 49711, 1333),
+    (27, -100, 1536, 65, 150879, 2562),
+    (27, 0, 1024, 65, 99354, 1681),
+    (27, 0, 1536, 60, 251, 843),
+    (27, 0, 1536, 60, 49711, 1333),
+    (27, 100, 1024, 65, 99354, 1681),
+    (27, 100, 1536, 60, 251, 843),
+    (27, 100, 1536, 60, 49711, 1334),
+    (28, -100, 512, 60, 998911, 260),
+    (28, -100, 1024, 60, 60123, 745),
+    (28, -100, 1024, 60, 998911, 415),
+    (28, -100, 1536, 60, 998911, 775),
+    (28, 0, 512, 60, 998911, 260),
+    (28, 0, 1024, 70, 83157, 1197),
+    (28, 0, 1536, 60, 998911, 778),
+    (28, 100, 512, 60, 998911, 260),
+    (28, 100, 1536, 60, 998911, 834),
+    (33, -100, 512, 60, 251, 1182),
+    (33, -100, 1024, 55, 251, 388),
+    (33, -100, 1024, 60, 251, 855),
+    (33, -100, 1536, 50, 251, 184),
+    (33, -100, 1536, 55, 150879, 530),
+    (33, -100, 1536, 60, 99354, 1126),
+    (33, -100, 1536, 65, 251, 2002),
+    (33, 0, 512, 60, 251, 1140),
+    (33, 0, 1024, 55, 150879, 615),
+    (33, 0, 1024, 65, 49711, 973),
+    (33, 0, 1536, 50, 251, 188),
+    (33, 0, 1536, 55, 251, 1611),
+    (33, 0, 1536, 65, 150879, 2554),
+    (33, 100, 512, 60, 251, 1181),
+    (33, 100, 1536, 50, 251, 151),
+    (33, 100, 1536, 55, 251, 1455),
+    (35, -100, 1024, 60, 66881, 409),
+    (35, -100, 1024, 60, 998911, 340),
+    (35, -100, 1536, 60, 101297, 1589),
+    (35, -100, 1536, 60, 998911, 1276),
+    (35, 0, 1024, 60, 60123, 811),
+    (35, 0, 1536, 60, 998911, 1213),
+    (35, 100, 1536, 60, 998911, 1283),
+])
+def test_partial_block_recovery_after_overlapping_stalls(
+    device_clock, worker, ppm, packet, gap_ms, seed, max_silent_frames
+):
+    # All 58 one-minute schedules where whole-block replacement added
+    # silence. Keep the individual limits measured before that change.
+    args = [worker, ppm, packet, gap_ms // 5, seed, 0, 60]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    stalls, first, missed, short, zeros, peak, queued = map(int, raw.split())
+    assert stalls > 250 and first == 3 and missed <= worker * 48
+    assert short == 0 and zeros <= max_silent_frames
+    assert peak <= 2160 and queued <= 1920
+
+
+@pytest.mark.parametrize("worker,ppm,packet,seed", [
+    (23, -42, 512, 1045519048),
+    (34, 55, 960, 636582175),
+])
+def test_early_replacement_keeps_the_device_reserve(device_clock, worker, ppm, packet, seed):
+    args = [worker, ppm, packet, 14, seed, 0, 60]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    _, _, _, short, _, peak, queued = map(int, raw.split())
+    assert short == 0 and peak <= 2160 and queued <= 4800
 
 
 @pytest.mark.parametrize("worker,gap,seed,limit", [

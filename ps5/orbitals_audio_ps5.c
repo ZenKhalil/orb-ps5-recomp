@@ -24,7 +24,6 @@ extern int32_t scePthreadSetprio(pthread_t thread, int prio);
 enum {
     ORB_AUDIO_RING_CAP = 8192u,
     ORB_AUDIO_RING_MASK = ORB_AUDIO_RING_CAP - 1u,
-    ORB_AUDIO_GRAIN = 256u,
     ORB_AUDIO_PRIME_FRAMES = 512u,
     ORB_AUDIO_RECOVERY_FRAMES = 48u, /* 1 ms at 48 kHz */
     ORB_AUDIO_FREQ = 48000u,

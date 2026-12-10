@@ -323,6 +323,7 @@ g_logf=fopen(p,"w");
         aq_anchor,
         "  /* Preserve recovered audio during repeated gaps without changing\n"
         "     the normal startup buffer or slowing playback further. */\n"
+        "  q->empty_tail=0;\n"
         "  unsigned high=q->reserve+(q->catchup_margin ? q->catchup_margin : q->reserve);\n"
         "  unsigned before=q->since_push;\n"
         "  if((q->primed || q->recovery_frames) && before<2*q->reserve) q->since_push+=frames;\n"
@@ -331,7 +332,7 @@ g_logf=fopen(p,"w");
         "    /* Enter recovery after a 60 ms gap. While it is active, another gap\n"
         "       long enough to empty a normal 40 ms queue renews the window. */\n"
         "    if((before<2*q->reserve && q->since_push>=2*q->reserve) ||\n"
-        "       (q->stall_frames && before<high && q->since_push>=high)) q->stall_frames=19200;\n"
+        "       (q->stall_frames && before<high && q->since_push>=high)) q->stall_frames=ORBITALS_STALL_WINDOW;\n"
         "    else q->stall_frames=q->stall_frames>frames ? q->stall_frames-frames : 0;\n"
         "    if(q->primed && (before>q->reserve || q->count<q->catchup_margin)) q->recovery_frames=48000;\n"
         "    else q->recovery_frames=q->recovery_frames>frames ? q->recovery_frames-frames : 0;\n"
@@ -361,8 +362,10 @@ g_logf=fopen(p,"w");
     # Keep the longer fallback for normal playback. Low-latency streams should
     # resume a partial burst within their configured priming interval.
     policy = {
+        "#define SWR_AUDIO_QUEUE_H":
+            "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
-            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames;\n  unsigned reserve,prime;",
+            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n  unsigned reserve,prime;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
@@ -388,6 +391,12 @@ g_logf=fopen(p,"w");
       continue;
     }"""
     fade_changes = {
+        "      } else { out[i*2]=out[i*2+1]=0; continue; }":
+            """      } else {
+        /* Count only silence after the source and its fade have run out. */
+        if(!q->count) ++q->empty_tail;
+        out[i*2]=out[i*2+1]=0; continue;
+      }""",
         "  float previous[2],envelope;": "  OrbitalsAudioFade fade; float previous[2],envelope;",
         "      out[i*2]=q->previous[0]*q->envelope;\n      out[i*2+1]=q->previous[1]*q->envelope;":
             "      orbitals_audio_hold(&q->fade,q->previous,q->envelope,out+i*2);",
@@ -455,12 +464,15 @@ g_logf=fopen(p,"w");
     )
     audio_c = audio_c.replace(
         "while(sdl.queue(device,dst,frames*4)!=0 && !audio_stopping()) plat_sleep_ns(5000000);",
-        """/* The limiter may still hold the last millisecond of a fade. */
-  if(starved){
-    for(unsigned i=0;i<frames*2;i++) if(dst[i]){ starved=0; break; }
-  }
-  while((starved ? orbitals_audio_ps5_pad(frames) : orbitals_audio_ps5_write_s16(dst,frames))!=0
-        && !audio_stopping()) plat_sleep_ns(2000000);""",
+        """/* Keep the PCM prefix and let late packets replace only the empty tail. */
+  unsigned pad=orbitals_limit_padding(&live_limiter,frames,empty_tail);
+  for(unsigned i=(frames-pad)*2;i<frames*2;i++) if(dst[i]){ pad=0; break; }
+  /* A drain between the two writes needs a complete device grain. */
+  if(pad && pad<frames && orbitals_audio_ps5_queued_bytes()<4u*ORB_AUDIO_GRAIN) pad=0;
+  if(frames>pad)
+    while(orbitals_audio_ps5_write_s16(dst,frames-pad)!=0 && !audio_stopping()) plat_sleep_ns(2000000);
+  if(pad)
+    while(orbitals_audio_ps5_pad(pad)!=0 && !audio_stopping()) plat_sleep_ns(2000000);""",
         1,
     )
     assert "#if defined(_WIN32)\n  plat_thread_high_priority();\n#endif" in audio_c, "audio.c prio anchor missing"
@@ -521,20 +533,20 @@ g_logf=fopen(p,"w");
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
         "static void host_write(const float* samples,unsigned frames){":
-            "static void host_write_packet(const float* samples,unsigned frames,int starved){",
+            "static void host_write_packet(const float* samples,unsigned frames,unsigned empty_tail){",
         "static void audio_output_worker(void* unused){":
             """static void host_write(const float* samples,unsigned frames){
   host_write_packet(samples,frames,0);
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),late_until=0,empty_until=0;",
-        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* Only borrow from a fresh packet during overlapping stalls.
-       With at least 50 ms left in the mixer, give the device up to
-       its 30 ms reserve. Otherwise keep the usual one-packet rule. */
-    unsigned target=reserve && queued>=10*SWR_AUDIO_FRAMES ? 6*SWR_AUDIO_FRAMES : SWR_AUDIO_FRAMES;
+        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* During the first 20 ms of a stall, set aside overdue worker ticks
+       before borrowing from the mixer's 50 ms safety margin. */
+    u64 owed=fresh_stall ? (now-next)/5000000ull : 0;
+    unsigned target=reserve && queued>=(10+owed)*SWR_AUDIO_FRAMES ? 6*SWR_AUDIO_FRAMES : SWR_AUDIO_FRAMES;
     int refill=host_ready && queued>=2*SWR_AUDIO_FRAMES
                && orbitals_audio_ps5_queued_bytes()<target*4u;
-    host_write_packet(pcm,SWR_AUDIO_FRAMES,starved);
+    host_write_packet(pcm,SWR_AUDIO_FRAMES,empty_tail);
     /* When a delayed producer catches up, replace a packet of unplayed
        padding with the next full packet without advancing the clock.
        Allow four frames at 1.015x plus the interpolation neighbour. */
@@ -567,7 +579,9 @@ static void audio_output_worker(void* unused){""",
     if(starved) empty_until=now+400000000ull;
     int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
                 output_queue.stall_frames && output_queue.recovery_frames;
-    unsigned queued=render_sources(pcm,g_opt_audio_slowdown);""",
+    int fresh_stall=output_queue.stall_frames>ORBITALS_STALL_WINDOW-4*SWR_AUDIO_FRAMES;
+    unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
+    unsigned empty_tail=starved ? SWR_AUDIO_FRAMES : mixer_empty_tail(primary_only);""",
         "swr_aq_free(&output_queue);":
             "while(audio_sources) free_source(&audio_sources); swr_aq_free(&output_queue);",
         submit + "{": submit + "{\n  orbitals_audio_submit_source(NULL,samples,frames,sample_end);\n}\n"
