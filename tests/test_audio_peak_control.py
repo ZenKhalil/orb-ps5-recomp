@@ -1,0 +1,103 @@
+"""Measure the actual PCM16 sent to the device around sudden loud effects."""
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.build_orbitals_ps5 import DEFAULT_UPSTREAM, stage_runtime_sources
+
+
+@pytest.fixture(scope="module")
+def peak_probe(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc or sys.platform not in ("darwin", "linux"):
+        pytest.skip("host playback requires a POSIX compiler")
+    work = tmp_path_factory.mktemp("peaks")
+    staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
+    source = work / "probe.c"
+    source.write_text(r"""
+#include "audio.c"
+volatile int g_quit;
+static unsigned pos;
+static int16_t result[6400*2];
+void pm_lock(PMutex *m){}
+void pm_unlock(PMutex *m){}
+void plat_sleep_ns(i64 n){ exit(2); }
+u64 plat_ns(void){ return 0; }
+int orbitals_audio_ps5_open(void){ return 1; }
+uint32_t orbitals_audio_ps5_queued_bytes(void){ return 0; }
+int orbitals_audio_ps5_write_s16(const int16_t *p,uint32_t n){
+    if(pos+n>6400) exit(3);
+    memcpy(result+pos*2,p,n*2*sizeof *p);
+    pos+=n;
+    return 0;
+}
+int main(int argc,char **argv){
+    unsigned at=720+atoi(argv[1]), block=atoi(argv[2]);
+    int mode=atoi(argv[3]);
+    worker_running=1;
+    float data[6400*2];
+    for(unsigned i=0;i<6400;i++){
+        data[2*i]=.5f;
+        data[2*i+1]=-.25f;
+    }
+    data[2*at+1]=-3.f;
+    if(mode==1){
+        for(unsigned i=at;i<at+960;i+=13) data[2*i+1]=(i&1) ? 5.f : -2.f;
+    }else if(mode==2){
+        data[2*at+1]=NAN; data[2*at+3]=INFINITY; data[2*at+5]=-INFINITY;
+    }else if(mode==3){
+        swr_audio_volume_set(50);
+    }else if(mode==4){
+        swr_audio_volume_set(0);
+    }
+    for(unsigned i=0;i<6400;i+=block) host_write(data+i*2,6400-i<block ? 6400-i : block);
+    if(pos!=6400) return 4;
+    return fwrite(result,sizeof *result,2*pos,stdout)==2*pos ? 0 : 5;
+}
+""")
+    binary = work / "peaks"
+    strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    subprocess.run([cc, "-std=gnu11", "-O2", "-fshort-wchar", "-ffunction-sections",
+                    "-fdata-sections", strip, "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
+                    "-I", Path(__file__).resolve().parents[1] / "ps5", source, "-lm", "-o", binary],
+                   check=True)
+    return binary
+
+
+def capture(binary, offset, size=240, mode=0):
+    raw = subprocess.check_output([binary, str(offset), str(size), str(mode)], timeout=5)
+    return memoryview(raw).cast("h")
+
+
+@pytest.mark.parametrize("offset", [0, 1, 47, 120, 239])
+def test_effect_does_not_click_on_the_other_channel(peak_probe, offset):
+    pcm = capture(peak_probe, offset)
+    left, right = pcm[::2], pcm[1::2]
+    assert max(abs(a - b) for a, b in zip(left[240:], left[241:])) <= 345
+    onset = 720 + offset + 48
+    assert list(left[:48]) == [0] * 48
+    assert left[48] == left[onset - 48] == 16384
+    assert 27_000 < -right[onset] <= 29_491
+    assert abs(left[onset] * 6 + right[onset]) <= 4
+    assert left[-1] > 12_000
+    assert all(a <= b for a, b in zip(left[onset:], left[onset + 1:]))
+
+
+@pytest.mark.parametrize("size", [1, 17, 64, 239])
+def test_rapid_peaks_are_independent_of_block_size(peak_probe, size):
+    pcm = capture(peak_probe, 239, size, 1)
+    assert max(map(abs, pcm)) <= 29_491
+    assert pcm == capture(peak_probe, 239, 240, 1)
+
+
+def test_invalid_values_volume_and_mute(peak_probe):
+    pcm = capture(peak_probe, 0, mode=2)
+    assert list(pcm[768*2:771*2]) == [16384, 0] * 3
+    assert list(pcm[-2:]) == [16384, -8192]
+    full, half = capture(peak_probe, 0), capture(peak_probe, 0, mode=3)
+    assert max(abs(x - 2*y) for x, y in zip(full, half)) <= 1
+    assert not any(capture(peak_probe, 0, mode=4))

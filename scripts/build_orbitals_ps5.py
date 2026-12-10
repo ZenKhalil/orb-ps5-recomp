@@ -446,6 +446,16 @@ g_logf=fopen(p,"w");
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
+        "static float host_gain=1.f;":
+            '#include "orbitals_audio_limiter.h"\nstatic OrbitalsLimiter live_limiter;\nstatic float host_gain=1.f;',
+        "  host_gain=swr_audio_gain(samples,frames,host_gain);": """  float limited[SWR_AUDIO_FRAMES*2];
+  if(__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){
+    orbitals_limit(&live_limiter,samples,limited,frames);
+    samples=limited;
+  } else {
+    /* The synchronous fallback has no continuous worker to drain a delay line. */
+    host_gain=swr_audio_gain(samples,frames,host_gain);
+  }""",
         "static SwrAudioQueue output_queue;":
             'static SwrAudioQueue output_queue;\n#include "orbitals_audio_sources.h"',
         "swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);\n"
