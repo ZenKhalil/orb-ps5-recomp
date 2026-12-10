@@ -186,3 +186,35 @@ def test_worker_and_mixer_recover_from_independent_stalls(device_clock, packet, 
     assert late_zeros <= (0 if gap_ms == 30 else 2 * gap_ms * 48)
     assert peak <= 1920 + 240
     assert queued <= 1920
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+@pytest.mark.parametrize("gap_ms", [55, 60, 65])
+@pytest.mark.parametrize("seed", [7, 101297])
+def test_long_producer_gaps_do_not_permanently_lose_time(device_clock, packet, gap_ms, seed):
+    # The probe also checks all 2,880,000 source frames reach the output queue.
+    result = subprocess.check_output(
+        [device_clock, "35", "0", str(packet), str(gap_ms // 5), str(seed)], text=True, timeout=10
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls > 250 and first_prime == 3
+    assert missed <= 35 * 48 and late_missed == 0
+    # A gap can exceed the reserve. Keep silence bounded over the entire minute.
+    assert late_zeros <= {55: 100, 60: 180, 65: 400}[gap_ms] * 48
+    assert peak <= 1920 + 240
+    assert queued <= 4800
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+def test_overlapping_gaps_do_not_discard_the_last_partial_packet(device_clock, packet):
+    # This schedule hits repeated producer stalls while the worker is refilling.
+    # A two-window cap used to leave 2,576 frames outstanding on the smallest ring.
+    result = subprocess.check_output(
+        [device_clock, "27", "0", str(packet), "14", "49711"], text=True, timeout=10
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls > 250 and first_prime == 3
+    assert missed <= 27 * 48 and late_missed == 0
+    assert late_zeros <= 500 * 48
+    assert peak <= 1920 + 240
+    assert queued <= 1920

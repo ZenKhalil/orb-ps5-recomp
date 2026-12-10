@@ -243,7 +243,7 @@ static int check_late_write(unsigned rate) {
         }
         gw32(s.buf+4100,w);
         float mix[SMX_BURST_TICKS*240*2]={0};
-        unsigned got=smx_refill(&s,mix,240,tick*5000000ull,1);
+        unsigned got=smx_refill(&s,mix,240,tick*5000000ull,SMX_BUFFERED,720);
         if(got>480) return 25;
         for(unsigned i=0;i<got;i++,received++){
             u64 pos=(u64)received*rate;

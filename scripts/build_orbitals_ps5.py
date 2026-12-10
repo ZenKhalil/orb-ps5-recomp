@@ -446,7 +446,7 @@ g_logf=fopen(p,"w");
     audio_h = audio_h.replace(
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
-        "int orbitals_audio_has_room(const void* owner,unsigned frames);\n" + declaration
+        "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
@@ -870,10 +870,11 @@ KObj* h_get_type_ref(u32 h,int type){
     )
     # The guest may require room for a complete 512-frame write. Two device
     # packets leave a 32-frame tail blocking that write on a one-packet ring.
-    # Ten empty 5 ms ticks are followed by a write on the eleventh tick.
-    # Keep that tick and its possible partial packet in the recovery window.
+    # The output worker can drain late writes independently. Synchronous
+    # playback still needs its shorter window to avoid blocking the timer.
     refill = r"""
-enum { SMX_BURST_TICKS=3, SMX_HISTORY_TICKS=11 };
+enum { SMX_BURST_TICKS=3, SMX_SYNC_TICKS=11, SMX_QUEUE_TICKS=20 };
+enum SmxMode { SMX_SHARED, SMX_SYNC, SMX_BUFFERED };
 
 static u64 smx_available_output(const SmxStream* s, u32 filled){
   if(!filled || !s->rate || s->rate==48000 || s->rate>192000) return filled;
@@ -886,13 +887,19 @@ static u64 smx_available_output(const SmxStream* s, u32 filled){
   return positions<advances ? positions : advances;
 }
 
-static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int single){
-  if(!single || deadline>s->refill_until){
+static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
+                      enum SmxMode mode, u32 room){
+  /* Consecutive short interruptions can accumulate more missed samples
+     than one gap. Count those separately from playback queue space. */
+  u32 history=mode==SMX_BUFFERED ? SMX_QUEUE_TICKS : SMX_SYNC_TICKS;
+  /* Never track more work than a full window of maximum-size reads. */
+  u32 max_late=history*frames*(mode==SMX_BUFFERED ? SMX_BURST_TICKS : 1);
+  if(mode==SMX_SHARED || deadline>s->refill_until){
     s->late_frames=0;
     s->refill_until=0;
   }
   u32 requested=frames;
-  if(s->late_frames && s->cap){
+  if(room>frames && s->late_frames && s->cap){
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
     if(r<s->cap && w<s->cap){
       u32 filled=w>=r ? w-r : s->cap-r+w;
@@ -900,22 +907,25 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
       if(available>frames){
         u64 extra=available-frames;
         if(extra>s->late_frames) extra=s->late_frames;
+        if(extra>room-frames) extra=room-frames;
         if(extra>(SMX_BURST_TICKS-1)*frames) extra=(SMX_BURST_TICKS-1)*frames;
         requested+=(u32)extra;
       }
     }
   }
-  u32 got=smx_pull(s,mix,requested);
-  if(single){
+  /* A full output queue is a missed tick too. Don't move the guest cursor
+     until space returns, and account for the missed time exactly once. */
+  u32 got=room<frames ? 0 : smx_pull(s,mix,requested);
+  if(mode!=SMX_SHARED){
     if(got>frames) s->late_frames-=got-frames;
     /* A partial packet starts playback, but empty ticks before it do not. */
     if(got<frames && (got || s->refill_until)){
       s->late_frames+=frames-got;
-      if(s->late_frames>SMX_HISTORY_TICKS*frames) s->late_frames=SMX_HISTORY_TICKS*frames;
+      if(s->late_frames>max_late) s->late_frames=max_late;
     }
     /* Expire unused credit after a pause or sustained lack of surplus. */
     if(got && (!s->late_frames || got!=frames))
-      s->refill_until=deadline+SMX_HISTORY_TICKS*5000000ull;
+      s->refill_until=deadline+history*5000000ull;
   }
   return got;
 }
@@ -939,15 +949,19 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
         "if(s->opened) active=1;": "if(s->opened) active++;",
         "    memset(mix,0,sizeof mix);":
             "    memset(mix,0,sizeof mix);\n    u32 pulled=0;\n    int threaded=orbitals_audio_threaded();",
-        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      if(s->separate && threaded){
+        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      /* A stalled consumer leaves the samples on the guest ring. Limit the
+         mixer's backlog to 100 ms even after several consecutive gaps. */
+      enum SmxMode mode=threaded ? SMX_BUFFERED : active==1 ? SMX_SYNC : SMX_SHARED;
+      SmxStream* owner=s->separate && threaded ? s : NULL;
+      u32 room=threaded ? orbitals_audio_room(owner,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES)
+                        : SMX_BURST_TICKS*SWR_AUDIO_FRAMES;
+      if(owner){
         /* One stream running short must not insert zeros into another's packet. */
-        if(orbitals_audio_has_room(s,SMX_BURST_TICKS*SWR_AUDIO_FRAMES)){
-          float packet[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2]={0};
-          u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,1);
-          smx_submit(s,packet,n,g_smx_deadline+5000000ull);
-        }
-      }else if(!threaded || orbitals_audio_has_room(NULL,SMX_BURST_TICKS*SWR_AUDIO_FRAMES)){
-        u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,threaded || active==1);
+        float packet[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2]={0};
+        u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
+        smx_submit(s,packet,n,g_smx_deadline+5000000ull);
+      }else{
+        u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
         if(got>pulled) pulled=got;
       }""",
         "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);":
@@ -1341,7 +1355,7 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         raise ValueError("Expected one direct output tick")
     svc_c = svc_c.replace(
         port_tick,
-        "    if(orbitals_audio_threaded() && !orbitals_audio_has_room(a,SWR_AUDIO_FRAMES)) break;\n"
+        "    if(orbitals_audio_threaded() && orbitals_audio_room(a,0)<SWR_AUDIO_FRAMES) break;\n"
         + port_tick,
     )
     # The port may run out of real PCM partway through a device tick.

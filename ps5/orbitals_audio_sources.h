@@ -39,10 +39,12 @@ int orbitals_audio_threaded(void) {
 /* Each system stream has one clock writer. Direct port writers serialize
    on g_aout_lk. Only the consumer can change the available room between
    this check and submission, and it can only increase it. */
-int orbitals_audio_has_room(const void *owner, unsigned frames) {
+unsigned orbitals_audio_room(const void *owner, unsigned limit) {
     pm_lock(&queue_lock);
     SwrAudioQueue *q = source_queue(owner);
-    int room = q && frames <= q->capacity - q->count;
+    unsigned capacity = q ? q->capacity : 0;
+    if (limit && limit < capacity) capacity = limit;
+    unsigned room = q && q->count < capacity ? capacity - q->count : 0;
     pm_unlock(&queue_lock);
     return room;
 }
