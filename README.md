@@ -24,7 +24,7 @@ The defaults also apply to existing installs. To change them, edit `/data/orbita
 
 | Setting | What it does |
 | --- | --- |
-| `audio_buffer_ms=auto` | Starts with 90 ms in the mixer, or 120 ms for small input buffers. If the mixer consistently wakes late at startup, it can reserve 150 or 300 ms. The output device adds about 40 ms. More buffering can put sound behind the picture. |
+| `audio_buffer_ms=auto` | Starts with 90, 120 or 200 ms depending on the input buffer size. If the mixer consistently wakes late, the target can rise to 150 or 300 ms. It falls again when timing recovers. The output device adds about 40 ms. More buffering can put sound behind the picture. |
 | `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
 
 If you notice lip-sync delay, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.

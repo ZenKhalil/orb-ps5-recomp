@@ -44,7 +44,7 @@ static unsigned packet, gap_ticks, sent, seed=101297;
 static unsigned marker, begin, end, secondary;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
-static unsigned skip_percent, jitter=8213;
+static unsigned skip_percent, skip_until, mid_buffer, jitter=8213;
 static u8 memory[32768];
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
@@ -105,6 +105,9 @@ void orbitals_ps5_klog(const char *msg){}
 
 static void drain(void){
     int16_t pcm[256*2];
+    if(skip_until && next_drain>=5000000000ull && next_drain<6000000000ull)
+        mid_buffer=output_queue.buffer_frames;
+    if(skip_percent && (output_queue.rate<.99899 || output_queue.rate>1.00101)) exit(46);
     unsigned before=ring_avail();
     ring_drain(pcm,256);
     if(marker) for(unsigned i=0;i<256;i++){
@@ -155,7 +158,8 @@ void plat_sleep_ns(i64 ns){
             next_write+=poll_us*1000ull;
             /* Lose intermediate polls only after playback has started. */
             jitter=1664525u*jitter+1013904223u;
-            if(next_write>=2000000000ull && next_write%5000000 && (jitter>>8)%100<skip_percent)
+            if(next_write>=2000000000ull && (!skip_until || next_write<skip_until*1000000000ull) &&
+               next_write%5000000 && (jitter>>8)%100<skip_percent)
                 next_write+=2500000;
         }else drain();
     }
@@ -280,6 +284,7 @@ int main(int argc,char **argv){
         buffer_auto=requested_auto;
         if(argc>=13) poll_us=atoi(argv[12]);
         if(argc>=14) skip_percent=atoi(argv[13]);
+        if(argc>=15) skip_until=atoi(argv[14]);
         stream.data_ev=&data_ready;
     }
     swr_audio_set_low_latency(1);
@@ -299,6 +304,7 @@ int main(int argc,char **argv){
         if(!begin || end<=begin) return 18;
         printf("%u ",end-begin);
     }
+    if(skip_until) printf("%u ",mid_buffer);
     if(argc>=12) printf("%u %u %u %u ",begin, onset_zeros, output_queue.buffer_frames, faded);
     if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
                   output_queue.consumed+output_queue.count!=output_queue.accepted ||
@@ -337,7 +343,7 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
 @pytest.mark.parametrize("poll_us,option", [(2500, "default"), (5000, "auto"), (5000, "300")])
 def test_buffered_voice_timing(device_clock, worker, ppm, packet, gap, seed, marker,
                                poll_us, option):
-    buffer_ms = 120 if packet <= 720 else 90
+    buffer_ms = 200 if packet <= 720 else 120 if packet <= 1200 else 90
     if option == "300" or (poll_us == 5000 and packet <= 720):
         buffer_ms = 300
     elif poll_us == 5000 and packet <= 1200:
@@ -359,7 +365,7 @@ def test_secondary_playback_continues_during_producer_stalls(device_clock, ppm):
     args = [35, ppm, 512, 13, 101297, 0, 60, 0, 1, 3, "default", 2500]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     _, _, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
-    assert depth == 120 * 48
+    assert depth == 200 * 48
     assert fades == missed == short == zeros == 0
 
 
@@ -368,7 +374,7 @@ def test_secondary_playback_continues_during_producer_stalls(device_clock, ppm):
     ("301", 90), ("40ms", 90), ("", 90), ("999999999999999999999", 90),
 ])
 def test_buffer_setting(device_clock, option, expected):
-    args = [0, 0, 1024, 0, 7, 0, 5, 0, 0, 3, option, 2500]
+    args = [0, 0, 1536, 0, 7, 0, 5, 0, 0, 3, option, 2500]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     assert int(raw.split()[2]) == expected * 48
 
@@ -387,12 +393,29 @@ def test_coarse_mixer_respects_an_explicit_buffer(device_clock, option, expected
     (19, -100, 998911, 60, 50),
     (34, 90, 664396052, 300, 50),
     (14, -93, 608275658, 300, 50),
+    (18, -100, 49711, 60, 75),
+    (23, -42, 1045519048, 60, 100),
 ])
 def test_small_ring_survives_intermittent_missed_polls(device_clock, worker, ppm, seed, seconds, skip):
     args = [worker, ppm, 512, 14, seed, 0, seconds, 96000, 0, 3, "auto", 2500, skip]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15)
     interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
-    assert depth == 120 * 48 and start - 96000 <= 185 * 48
+    assert depth == (300 if skip == 100 else 200) * 48
+    assert 0 < start - 96000 <= 265 * 48
+    assert abs(interval - 12000) <= 24
+    assert onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,option,slow,recovered", [
+    (512, "auto", 300, 200), (1024, "auto", 150, 120),
+    (1536, "auto", 90, 90), (512, "125", 125, 125),
+])
+def test_live_target_recovers_without_restarting_audio(device_clock, packet, option, slow, recovered):
+    # Drop the intermediate poll for two minutes, then return to full cadence.
+    args = [27, 0, packet, 8, 49711, 0, 150, 120 * 48000, 0, 3, option, 2500, 100, 120]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    interval, mid, _, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert (mid, depth) == (slow * 48, recovered * 48)
     assert abs(interval - 12000) <= 24
     assert onset == fades == missed == short == zeros == 0
 

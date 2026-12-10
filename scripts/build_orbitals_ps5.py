@@ -355,7 +355,8 @@ g_logf=fopen(p,"w");
         "  /* Buffered playback leaves speech at its recorded rate inside\n"
         "     the target band. Only correct clock drift outside that band. */\n"
         "  if(q->buffer_frames && q->catchup_margin)\n"
-        "    target=q->count>q->buffer_frames+3840 ? 1.015 :\n"
+        "    /* Let a 100 ms change of target unwind at clock-drift speed. */\n"
+        "    target=q->count>q->buffer_frames+5760 ? 1.015 :\n"
         "           q->count>q->buffer_frames+480 ? 1.001 :\n"
         "           q->count+240<q->buffer_frames ? .999 : 1.;\n"
         "  if(!smooth) q->rate=target;",
@@ -665,20 +666,19 @@ void orbitals_audio_buffer_option(const char* value){
 }
 /* A coarse mixer clock loses the intermediate refill between deadlines.
    A small ring can then take several deadlines to recover a missed burst.
-   Choose the reserve once, before any stream has started playback. */
+   Change the live target without interrupting a playing stream. */
 void orbitals_audio_size_buffer(unsigned ring_frames,int coarse){
   if(!buffer_auto || !ring_frames || ring_frames>5*SWR_AUDIO_FRAMES) return;
   /* A ring holding at most three ticks cannot replace a 70 ms gap in
      the next 30 ms without intermediate polls. Allow for missed polls
      even when the clock starts on time. */
   int small=ring_frames<=3*SWR_AUDIO_FRAMES;
-  if(!coarse && !small) return;
+  unsigned frames=(coarse ? (small ? 300u : 150u) : (small ? 200u : 120u))*48u;
   pm_lock(&queue_lock);
-  if(output_queue.buffer_frames && output_queue.catchup_margin &&
-     !output_queue.consumed && !secondary_active()){
-    unsigned frames=(coarse ? (small ? 300u : 150u) : 120u)*48u;
+  if(output_queue.buffer_frames && output_queue.catchup_margin){
     __atomic_store_n(&output_queue.buffer_frames,frames,__ATOMIC_RELAXED);
-    output_queue.prime=output_queue.prime_timeout=frames;
+    if(!output_queue.consumed && !secondary_active())
+      output_queue.prime=output_queue.prime_timeout=frames;
   }
   pm_unlock(&queue_lock);
 }
@@ -748,7 +748,7 @@ static void audio_output_worker(void* unused){""",
     )
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
-        '{"audio_buffer_ms","auto","auto = adapt at startup, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
+        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
         '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )
@@ -1322,17 +1322,21 @@ static void smx_retry_small(void){
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
         # poll still services at most eight ticks. Rebase after a long pause.
-        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    /* Sample actual poll intervals, excluding catch-up rounds. One
-       late wake during startup should not add latency for the whole game. */
+        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    /* Exclude catch-up rounds. Size the first buffer before playback,
+       then require sustained changes before moving the target again. */
     static u64 last_poll;
-    static unsigned polls, coarse;
-    if(!round && polls<12 && orbitals_audio_threaded()){
+    static unsigned polls, coarse, window;
+    if(!round && orbitals_audio_threaded()){
+      if(!g_smx_deadline){ last_poll=0; polls=coarse=0; window=12; }
       if(last_poll && now>last_poll){
         if(now-last_poll>=4000000ull) coarse++;
-        if(++polls==12){
-          for(SmxStream* s=g_smx;s;s=s->next)
-            if(s->opened && !s->separate && s->rate==48000 && s->cap>1)
-              orbitals_audio_size_buffer(s->cap-1,coarse>=10);
+        if(++polls==window){
+          int slow=coarse*5>=window*4;
+          if(window==12 || slow || coarse*5<=window)
+            for(SmxStream* s=g_smx;s;s=s->next)
+              if(s->opened && !s->separate && s->rate==48000 && s->cap>1)
+                orbitals_audio_size_buffer(s->cap-1,slow);
+          window=200; polls=coarse=0;
         }
       }
       last_poll=now;
