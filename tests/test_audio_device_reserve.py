@@ -44,6 +44,7 @@ static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
 static unsigned marker, begin, end, secondary, warmup;
 static unsigned count_breaks, breaks, in_fade, max_step;
+static unsigned blocked_ticks, retry_phase, retry_step;
 static int last_level=8192;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
@@ -62,7 +63,7 @@ static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
 static void produce(void){
     static unsigned gap;
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
-    if(next_write%100000000==5000000) gap=rng()%(gap_ticks+1);
+    if(next_write%100000000==5000000) gap=blocked_ticks ? blocked_ticks : rng()%(gap_ticks+1);
     if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
         (tick%20>=gap && (secondary<2 || tick%200>=19))) && sent<due &&
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
@@ -77,6 +78,8 @@ static void produce(void){
         sent+=packet;
         gw32(stream.buf+4100,w);
     }
+    if(retry_phase){ smx_retry_small(); return; }
+    smx_retry=0;
     if(busy_log) aout_tick();
     smx_tick();
     if(secondary && secondary!=3 && tick>=300 && next_write%5000000==0){
@@ -172,6 +175,14 @@ void plat_sleep_ns(i64 ns){
                 float pcm[480];
                 for(unsigned i=0;i<480;i++) pcm[i]=.25f;
                 if(swr_aq_push(&output_queue,pcm,240)!=240) exit(2);
+            }
+            /* Exercise the optional read slots with the mixer and device
+               running together. Keep the original missed-poll tests intact. */
+            if(blocked_ticks){
+                if(!retry_phase) retry_step=2500000/(smx_retry+1);
+                next_write+=retry_step;
+                retry_phase=(retry_phase+retry_step)%2500000;
+                continue;
             }
             next_write+=poll_us*1000ull;
             /* Lose intermediate polls only after playback has started. */
@@ -464,6 +475,7 @@ int main(int argc,char **argv){
             warmup=atoi(argv[16]);
             next_stall=warmup*1000000000ull;
             count_breaks=argc>=18 && atoi(argv[17]);
+            if(argc>=19) blocked_ticks=atoi(argv[18]);
         }
         g_smx=&stream;
     }
@@ -501,6 +513,21 @@ int main(int argc,char **argv){
 
 def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("packet,blocked_ms", [(512, 80), (512, 85), (512, 90), (640, 95), (1024, 90)])
+@pytest.mark.parametrize("worker", [0, 35])
+def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, blocked_ms, worker):
+    # The writer is unavailable at the start of every 100 ms cycle.
+    # Verify a quarter-second marker halfway through, including every
+    # output sample around it, after the device has been under load.
+    args = [worker, 0, packet, 0, 101297, 0, 60, 30*48000, 0, 3, "auto",
+            2500, 0, 0, packet, 2, 1, blocked_ms//5]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    length, breaks, step, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert start >= 30*48000
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
 def test_reserve_follows_overlap_and_service_cadence(device_clock):

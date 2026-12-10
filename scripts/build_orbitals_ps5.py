@@ -1513,7 +1513,11 @@ static void smx_retry_small(void){
         }
         if(got>pulled) pulled=got;
       }
-      if(threaded && got) smx_request_retry(s);
+      /* Near the end of the 100 ms refill window, a writer can wake
+         just after an empty tick. Check for its packet before the next
+         regular poll. Never add retries for idle streams without debt. */
+      if(threaded && (got || (s->late_frames>=16*SWR_AUDIO_FRAMES && s->data_ev &&
+                              orbitals_audio_buffered()))) smx_request_retry(s);
       if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
         __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
         "      /* the SDK writes when its data event says there is room */":

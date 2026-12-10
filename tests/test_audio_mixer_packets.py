@@ -316,7 +316,7 @@ def test_small_ring_gets_bounded_recovery_polls(packet_probe, secondary, packet,
 
 @pytest.mark.parametrize("secondary", [0, 1])
 @pytest.mark.parametrize("packet,blackout_ms", [
-    (512, 80), (512, 85), (512, 90), (640, 85), (768, 85), (1024, 90),
+    (512, 80), (512, 85), (512, 90), (640, 85), (640, 95), (768, 85), (1024, 90),
 ])
 def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, secondary, packet, blackout_ms):
     # A 512-frame writer needs ten chances to replace a packet in 100 ms.
