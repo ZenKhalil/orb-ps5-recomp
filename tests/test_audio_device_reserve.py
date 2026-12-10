@@ -567,6 +567,8 @@ int main(int argc,char **argv){
     audio_output_worker(NULL);
     if(primary_handoff) return 83;
     if(getenv("CHECK_AUDIO_DEADLINES") && orbitals_take_emergency_frames()) return 84;
+    if(getenv("REPORT_AUDIO_REPAIR"))
+        printf("%llu ",(unsigned long long)orbitals_take_emergency_frames());
     u64 worker_late=orbitals_take_worker_lateness();
     if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
     if(packet && !gap_ticks && !secondary && !skip_percent && output_queue.auto_reserve &&
@@ -641,12 +643,35 @@ def test_late_primary_meets_real_device_deadlines(device_clock, packet, worker, 
     assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup,poll,start,repaired", [
+    (512, 21, -79, 733489070, 150, 5000, 7204305, 84),
+    (1024, 33, 222, 413416815, 90, 2500, 4320950, 203),
+    (1280, 33, 222, 413416815, 90, 2500, 4320936, 315),
+])
+def test_partial_device_read_keeps_the_original_clock(
+        device_clock, packet, worker, ppm, seed, warmup, poll, start, repaired):
+    # Unlike the on-time cases above, the next write misses the physical
+    # read. Count every repaired frame, including repeated late writes.
+    args = [worker, ppm, packet, 14, seed, 0, warmup+38, warmup*48000-4800,
+            3, 3, "auto", poll, 0, 0, packet, warmup, 1]
+    if poll == 2500:
+        args += [0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "REPORT_AUDIO_REPAIR": "1"})
+    count, length, breaks, step, first, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert count == repaired and first == start
+    assert abs(length - 12000) <= 13
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
 @pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,max_silence", [
     (512, 10, 266, 996631912, 60, 112, 5280),
     (640, 24, 394, 1935160719, 60, 112, 3840),
     (512, 10, 351, 219068784, 72, 112, 5280),
     (480, 21, -250, 1590442970, 112, 150, 7226),
     (512, 27, -260, 1723226959, 34, 84, 5280),
+    (512, 35, 174, 392995928, 103, 144, 5280),
+    (576, 26, 87, 1203144404, 120, 168, 7486),
 ])
 def test_small_write_recovery_does_not_prolong_a_gap(
         device_clock, packet, worker, ppm, seed, warmup, duration, max_silence):

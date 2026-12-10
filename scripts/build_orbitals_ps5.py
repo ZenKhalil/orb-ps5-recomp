@@ -705,8 +705,9 @@ static void audio_output_worker(void* unused){""",
       int retry=fast && __atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED);
       if(solo && recovery==RECOVERY_NEW && real<7u*ORB_AUDIO_GRAIN)
         recovery=audio_recovery_mode(&output_queue,real,fast,retry);
-      int extend=solo && (recovery==RECOVERY_LATE || recovery==RECOVERY_PARTIAL || recovery==RECOVERY_TIMED);
-      unsigned minimum=(extend ? 1u : 2u)*ORB_AUDIO_GRAIN;
+      int bridge=solo && recovery==RECOVERY_BRIDGE;
+      int extend=bridge || (solo && (recovery==RECOVERY_LATE || recovery==RECOVERY_PARTIAL || recovery==RECOVERY_TIMED));
+      unsigned minimum=bridge ? ORB_AUDIO_BRIDGE : (extend ? 1u : 2u)*ORB_AUDIO_GRAIN;
       if(extend && recovery==RECOVERY_TIMED && retry){
         /* We saw a full read in the ring. After it drains, use only
            4.5 ms of the 5.33 ms device period, measured from the last
@@ -719,7 +720,7 @@ static void audio_output_worker(void* unused){""",
           orbitals_audio_ps5_defer(minimum))){
         /* Publish the last real samples before the next read. Keep one
            interpolation neighbour. Never run a secondary stream ahead. */
-        if(extend && fast && output_queue.count>1 && real<2u*ORB_AUDIO_GRAIN){
+        if(extend && (fast || bridge) && output_queue.count>1 && real<2u*ORB_AUDIO_GRAIN){
           unsigned n=output_queue.count-1;
           swr_aq_render(&output_queue,pcm,n,g_opt_audio_slowdown);
           pm_unlock(&queue_lock);
@@ -727,8 +728,8 @@ static void audio_output_worker(void* unused){""",
           next+=n*1000000000ull/48000;
           continue;
         }
-        if(extend && recovery==RECOVERY_PARTIAL) short_refill=1;
-        primary_handoff=extend;
+        if((extend && recovery==RECOVERY_PARTIAL) || (bridge && !fast)) short_refill=1;
+        primary_handoff=bridge ? 2 : extend;
         pm_unlock(&queue_lock);
         plat_sleep_ns(500000);
         continue;
@@ -938,7 +939,7 @@ static void audio_refill_primary(void){
   SwrAudioQueue* q=&output_queue;
   if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=SWR_AUDIO_FRAMES ||
      secondary_active() || !host_ready || audio_stopping() ||
-     orbitals_audio_ps5_pcm_frames()>=2u*ORB_AUDIO_GRAIN ||
+     orbitals_audio_ps5_pcm_frames()>=(primary_handoff==2 ? 4u : 2u)*ORB_AUDIO_GRAIN ||
      orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
   float pcm[SWR_AUDIO_FRAMES*2];
   i16 dst[SWR_AUDIO_FRAMES*2];
@@ -957,7 +958,7 @@ static void audio_refill_primary(void){
   }
 }
 
-enum { RECOVERY_NEW, RECOVERY_NORMAL, RECOVERY_LATE, RECOVERY_PARTIAL, RECOVERY_TIMED, RECOVERY_RESTART };
+enum { RECOVERY_NEW, RECOVERY_NORMAL, RECOVERY_LATE, RECOVERY_PARTIAL, RECOVERY_TIMED, RECOVERY_BRIDGE, RECOVERY_RESTART };
 /* Assess the first shortage once. Backlog estimates the original lead.
    Only real samples count toward the next device read. */
 static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int retry){
@@ -974,6 +975,11 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
     if(!small && q->auto_reserve>=205u*48 && !q->stall_frames &&
        q->count>=SWR_AUDIO_FRAMES/2 && lead+2*SWR_AUDIO_FRAMES>=window)
       return RECOVERY_TIMED;
+    /* Only attempt a partial read near the 100 ms delivery window.
+       Allow for one device read, one mixer tick and the poll phase. */
+    if(q->auto_reserve<=ORBITALS_DEFAULT_BUFFER && q->count>=SWR_AUDIO_FRAMES/2 &&
+       q->since_push>=10*SWR_AUDIO_FRAMES && lead+3*SWR_AUDIO_FRAMES>=window)
+      return RECOVERY_BRIDGE;
   }else if(q->stall_frames){
     if(!small && lead>=q->auto_reserve) return RECOVERY_LATE;
     /* Small writes can miss the target by the device queue plus one
@@ -982,6 +988,11 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
     if(q->auto_reserve>=205u*48 && q->since_push>=8*SWR_AUDIO_FRAMES &&
        q->count>=ORBITALS_LOOKAHEAD && lead<q->auto_reserve &&
        lead+9*SWR_AUDIO_FRAMES>=q->auto_reserve) return RECOVERY_PARTIAL;
+    /* Allow one tick of uncertainty around the 200 ms window on
+       small writes. Larger debt can span another full writer stall. */
+    if(small && lead<=41*SWR_AUDIO_FRAMES && real+q->count>=7u*ORB_AUDIO_GRAIN &&
+       q->since_push>=10*SWR_AUDIO_FRAMES && q->count>=SWR_AUDIO_FRAMES/2 &&
+       lead+SWR_AUDIO_FRAMES>=40*SWR_AUDIO_FRAMES) return RECOVERY_BRIDGE;
   }
   return RECOVERY_NORMAL;
 }

@@ -297,6 +297,92 @@ int main(void) {
     ring_drain(out,512);
     assert(!memcmp(out,pcm,sizeof pcm));
     assert(!orbitals_take_emergency_frames() && !orbitals_take_device_short_frames());
+
+    /* A deferred partial read may borrow one tail. Keep physical space
+       distinct from playable duration across both cursor and ring wrap. */
+    static int16_t data[2*ORB_AUDIO_RING_CAP];
+    for (unsigned gap=1; gap<=240; ++gap) {
+        forget_audio();
+        g_rd=g_wr=ORB_AUDIO_CURSOR_MASK-1200;
+        for (unsigned i=0; i<ORB_AUDIO_RING_CAP; ++i) {
+            data[2*i]=7000; data[2*i+1]=-3500;
+        }
+        assert(!orbitals_audio_ps5_write_s16(data,1280-gap));
+        for(int j=0;j<4;j++) ring_drain(out,256);
+        assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+        ring_drain(out,256);
+        assert(!memcmp(out,data,256*4));
+        assert(orbitals_take_emergency_frames()==gap);
+        assert(ring_deferred(g_rd)==gap && !orbitals_audio_ps5_pcm_frames());
+        assert(!orbitals_audio_ps5_write_s16(data,ORB_AUDIO_RING_CAP));
+        assert(ring_avail()==ORB_AUDIO_RING_CAP-gap);
+        assert(orbitals_audio_ps5_pad(1)==-1);
+        assert(orbitals_audio_ps5_write_s16(data,1)==-1);
+        for(int j=0;j<3;j++) {
+            ring_drain(out,256);
+            assert(!memcmp(out,data,256*4));
+        }
+        assert(!ring_deferred(g_rd));
+        assert(ring_real(g_wr)==ORB_AUDIO_RING_CAP-gap-768);
+    }
+    /* A reduced or muted channel stays quiet. A late attack must
+       survive even if every available overlap would cut through it. */
+    forget_audio();
+    g_rd=g_wr=0;
+    for(unsigned i=0;i<1040;i++){
+        data[2*i]=i<992 ? 20000 : 0;
+        data[2*i+1]=i<992 ? -20000 : -500;
+    }
+    assert(!orbitals_audio_ps5_write_s16(data,1040));
+    for(int j=0;j<4;j++) ring_drain(out,256);
+    assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+    ring_drain(out,256);
+    for(int i=16;i<256;i++) assert(!out[2*i] && abs(out[2*i+1])<=500);
+    assert(orbitals_take_emergency_frames()==240);
+    memset(data,0,sizeof data);
+    data[2*(512+210)]=24000;
+    assert(!orbitals_audio_ps5_write_s16(data,1008));
+    for(int j=0;j<3;j++) ring_drain(out,256);
+    assert(out[420]==24000 && !out[421]);
+    assert(!orbitals_audio_ps5_write_s16(data,256));
+    ring_drain(out,256);
+    assert(!ring_deferred(g_rd));
+    assert(!orbitals_take_device_short_frames());
+
+    /* A completely missing read or a longer loss is still faded and
+       reported. No old repair may be applied after the stream stops. */
+    forget_audio();
+    g_rd=g_wr=0;
+    assert(!orbitals_audio_ps5_write_s16(data,1088));
+    for(int j=0;j<4;j++) ring_drain(out,256);
+    assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+    ring_drain(out,256);
+    assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+    ring_drain(out,256);
+    assert(!orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+    assert(!ring_deferred(g_rd) && !joining && !history_size);
+    assert(orbitals_take_emergency_frames()==192+256);
+    assert(!out[510] && !out[511]);
+
+    /* The search must expire even if every possible join would
+       damage the incoming signal. Do not leave a pending splice. */
+    forget_audio();
+    g_rd=g_wr=0;
+    g_fade_remaining=0;
+    memset(data,0,sizeof data);
+    assert(!orbitals_audio_ps5_write_s16(data,1088));
+    for(int j=0;j<4;j++) ring_drain(out,256);
+    assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+    ring_drain(out,256);
+    for(int i=0;i<4096;i++) data[2*i]=i%2 ? -30000 : 30000;
+    assert(!orbitals_audio_ps5_write_s16(data,4096));
+    for(int j=0;j<6;j++) {
+        ring_drain(out,256);
+        if(j) assert(!memcmp(out,data,256*4));
+    }
+    assert(!ring_deferred(g_rd) && ring_real(g_wr)==4096-6*256);
+    assert(orbitals_take_emergency_frames()==192);
+    assert(!orbitals_take_device_short_frames());
 }
 """, encoding="utf-8")
     binary = tmp_path / "recovery"
