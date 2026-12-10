@@ -1106,10 +1106,19 @@ void orbitals_take_mixer_stats(u64* late_ns,u64* empty){
   *empty=__atomic_exchange_n(&smx_empty_ticks,0,__ATOMIC_RELAXED);
 }
 
+/* Only the mixer clock sets and consumes this hint. A ring smaller
+   than one tick needs more than two writes to recover missed deadlines. */
+static int smx_retry;
+static int smx_small_debt(const SmxStream* s){
+  return s->cap>1 && s->cap<=SWR_AUDIO_FRAMES && s->rate==48000 &&
+         s->late_frames>=SWR_AUDIO_FRAMES;
+}
+
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
-static void smx_drain_late(u64 end){
+static void smx_drain_late(u64 end,int small_only){
   for(SmxStream* s=g_smx;s;s=s->next){
+    if(small_only && !smx_small_debt(s)) continue;
     if(!s->opened || !s->cap || !s->late_frames || s->refill_until<end || s->rate!=48000) continue;
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
     if(r>=s->cap || w>=s->cap || r==w) continue;
@@ -1125,16 +1134,23 @@ static void smx_drain_late(u64 end){
     if(!got) continue;
     s->late_frames-=got;
     s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
+    if(!small_only && smx_small_debt(s)) smx_retry=1;
     if(s->data_ev) kevent_signal(s->data_ev);
     smx_submit(owner,pcm,got,end);
   }
+}
+
+static void smx_retry_small(void){
+  pm_lock(&g_smx_lk);
+  if(orbitals_audio_threaded()) smx_drain_late(g_smx_deadline,1);
+  pm_unlock(&g_smx_lk);
 }
 
 """
     tick_edits = {
         "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
       if(!round && g_smx_deadline-now<5000000ull && orbitals_audio_threaded())
-        smx_drain_late(g_smx_deadline);
+        smx_drain_late(g_smx_deadline,0);
       pm_unlock(&g_smx_lk);
       return;
     }""",
@@ -1173,6 +1189,7 @@ static void smx_drain_late(u64 end){
         got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
         if(got>pulled) pulled=got;
       }
+      if(threaded && got && smx_small_debt(s)) smx_retry=1;
       if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
         __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
         "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);":
@@ -1339,13 +1356,21 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
   u64 next=plat_ns();
   for(;;){
     aout_tick();
+    smx_retry=0;
     smx_tick();
     /* Include mixing and wake-up jitter in the poll period. Skip missed
        slots after a long stall instead of spinning on a backlog of polls. */
     next+=interval;
     u64 now=plat_ns();
     if(now>=next) next+=((now-next)/interval+1)*interval;
-    plat_sleep_ns((i64)(next-now));
+    else if(smx_retry && next-now>interval/2){
+      /* At most one extra read. Preserve the next normal poll and skip
+         the retry if a late wake already reached that deadline. */
+      plat_sleep_ns((i64)(next-now-interval/2));
+      now=plat_ns();
+      if(now<next){ smx_retry_small(); now=plat_ns(); }
+    }
+    if(now<next) plat_sleep_ns((i64)(next-now));
   }
 }""",
         1,

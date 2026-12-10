@@ -21,6 +21,8 @@ def packet_probe(tmp_path_factory):
     start = service.index("typedef struct SmxStream {")
     end = service.index("static void smx_stream_destroy", start)
     (work / "stream.inc").write_text(service[start:end])
+    start = service.index("static void aout_clock(void* arg)")
+    (work / "timer.inc").write_text(service[start:service.index("static void aout_destroy", start)])
     source = work / "packets.c"
     source.write_text(r"""
 #include "audio.c"
@@ -40,7 +42,8 @@ static unsigned events;
 void kevent_signal(KEvent *e){ events++; }
 void logf_(int level,const char *fmt,...){}
 void orbitals_hud_note_audio_underruns(uint64_t n){}
-void plat_sleep_ns(i64 ns){ exit(2); }
+static void timer_sleep(i64 ns);
+void plat_sleep_ns(i64 ns){ timer_sleep(ns); }
 int orbitals_audio_ps5_open(void){ return 1; }
 int orbitals_audio_ps5_write_s16(const int16_t *s,uint32_t n){ return 0; }
 uint32_t orbitals_audio_ps5_queued_bytes(void){ return 0; }
@@ -48,6 +51,66 @@ uint32_t orbitals_audio_ps5_queued_bytes(void){ return 0; }
 /* A constant left channel exposes fades, a numbered right channel detects
    lost, duplicated or reordered samples before the playback resampler. */
 static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
+
+static unsigned ports, sent_frames, played, wakes, retries, stall_ms;
+void plat_thread_high_priority(void){}
+static void aout_tick(void){ ports++; }
+#include "timer.inc"
+
+static void timer_sleep(i64 ns){
+    if(!g_smx || ns<=0 || ns>2500000) exit(2);
+    SmxStream *s=g_smx;
+    unsigned packet=s->cap-1;
+    SwrAudioQueue *q=source_queue(s->separate ? s : NULL);
+    while(q->count){
+        if(q->pcm[q->head*2+1]!=marker(played++)) exit(16);
+        swr_aq_pop(q);
+    }
+    if(played!=s->consumed || played+s->late_frames!=g_smx_deadline/5000000*240) exit(17);
+    /* The producer can overwrite a full packet only after a real event. */
+    if(!sent_frames || (events!=wakes && played==sent_frames)){
+        wakes=events;
+        unsigned w=gr32(s->buf+4100);
+        for(unsigned i=0;i<packet;i++){
+            float frame[]={.25f,marker(sent_frames++)};
+            memcpy(GP(s->data+w*8),frame,sizeof frame);
+            w=(w+1)%s->cap;
+        }
+        gw32(s->buf+4100,w);
+    }
+    now+=ns;
+    if(now%2500000){
+        if(now%2500000!=1250000 || packet>=240 || !stall_ms) exit(18);
+        retries++;
+    }
+    /* Delay the clock every 150 ms, then allow three seconds to recover. */
+    if(now>=2000000000ull && now<57000000000ull && now%150000000==0)
+        now+=stall_ms*1000000ull;
+    if(now>=60000000000ull){
+        printf("%u %u %u %u\n",played,s->late_frames,ports,retries);
+        while(audio_sources) free_source(&audio_sources);
+        swr_aq_free(&output_queue);
+        exit(0);
+    }
+}
+
+static int tiny_clock(unsigned packet, unsigned pause, int secondary){
+    KEvent event={0};
+    SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,.data_ev=&event,
+                 .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1,.separate=secondary};
+    g_smx=&s;
+    for(unsigned i=0;i<packet;i++){
+        float frame[]={.25f,marker(sent_frames++)};
+        memcpy(GP(s.data+i*8),frame,sizeof frame);
+    }
+    gw32(s.buf+4100,packet);
+    stall_ms=pause;
+    worker_running=1;
+    if(!swr_aq_init(&output_queue,48000)) return 19;
+    swr_audio_set_low_latency(1);
+    aout_clock(NULL);
+    return 20;
+}
 
 static int late_clock(unsigned packet, unsigned pause, int secondary){
     KEvent event={0};
@@ -106,6 +169,7 @@ static int late_clock(unsigned packet, unsigned pause, int secondary){
 }
 
 int main(int argc,char **argv){
+    if(argc==5) return tiny_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
     if(argc==4) return late_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
     unsigned packet=atoi(argv[1]), pause=atoi(argv[2]);
     SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,
@@ -215,3 +279,19 @@ def test_event_driven_writes_recover_after_timer_stalls(packet_probe, packet, mi
     # 100 ms cycle must deliver uninterrupted audio for the rest of the run.
     assert silent <= (0 if missed_polls <= 7 else 50 * 48)
     assert late_silent == 0
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("packet,stall_ms", [(128, 0), (128, 35), (160, 35), (240, 35), (512, 35)])
+def test_small_ring_gets_bounded_recovery_polls(packet_probe, secondary, packet, stall_ms):
+    result = subprocess.check_output(
+        [packet_probe, str(packet), str(stall_ms), str(secondary), "timer"], text=True, timeout=10
+    )
+    played, owed, ports, retries = map(int, result.split())
+    assert played + owed == 60 * 48000
+    assert owed <= 240
+    assert ports == 24000 - (366 * 14 if stall_ms else 0)
+    if stall_ms and packet < 240:
+        assert 0 < retries <= ports
+    else:
+        assert retries == 0

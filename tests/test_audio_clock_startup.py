@@ -59,6 +59,7 @@ def test_frontend_pumps_system_mixer_only_when_clock_failed(clock_startup, resul
 
 @pytest.mark.parametrize("work_us,oversleep_us", [
     (0, 0), (350, 0), (0, 800), (500, 1000), (2500, 0), (70000, 0),
+    (0, 1250), (0, 1800), (1500, 0),
 ])
 def test_clock_accounts_for_work_and_oversleep(tmp_path, work_us, oversleep_us):
     cc = shutil.which("cc")
@@ -77,12 +78,18 @@ typedef uint64_t u64;
 typedef int64_t i64;
 static u64 now=123456789, work, jitter;
 static unsigned polls, ports, boosted;
+static int smx_retry;
+static void smx_retry_small(void){ abort(); }
 static void plat_thread_high_priority(void){ boosted++; }
 static u64 plat_ns(void){ return now; }
 static void aout_tick(void){ ports++; }
 static void smx_tick(void){
-    if(ports!=++polls || boosted!=1) exit(1);
+    if(ports!=++polls || boosted!=1 || smx_retry) exit(1);
     if(polls==4001) exit(0);
+    /* Give the first retry a late wake, or let mixing itself take its slot.
+       Neither case may run the retry or move the next regular deadline. */
+    if(polls==(work>=2500000 ? 10 : 1) && (jitter>=1250000 || work>=1250000))
+        smx_retry=1;
     /* Inject the long pause only once. The normal cadence should resume. */
     if(work<2500000 || polls==10) now+=work;
 }
@@ -90,6 +97,10 @@ static void plat_sleep_ns(i64 ns){
     if(ns<=0 || ns>2500000) exit(2);
     now+=ns;
     u64 elapsed=now-123456789;
+    if(polls==1 && jitter>=1250000 && elapsed==1250000){
+        now+=jitter;
+        return;
+    }
     if(elapsed%2500000) exit(3);
     u64 missed=polls>=10 ? work/2500000 : 0;
     if(elapsed!=(polls+missed)*2500000ull) exit(4);
