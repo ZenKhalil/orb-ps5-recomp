@@ -39,7 +39,15 @@ u64 plat_ns(void){ return now; }
 void pm_lock(PMutex *m){}
 void pm_unlock(PMutex *m){}
 static unsigned events;
-void kevent_signal(KEvent *e){ events++; }
+void kevent_signal(KEvent *e){
+    /* The kernel lock can delay this wakeup. Already-consumed samples
+       must be available to the output thread by the time we get here. */
+    for(SmxStream *s=g_smx;s;s=s->next) if(s->data_ev==e){
+        SwrAudioQueue *q=source_queue(s->separate ? s : NULL);
+        if(q->accepted!=s->consumed) exit(21);
+    }
+    events++;
+}
 void logf_(int level,const char *fmt,...){}
 void orbitals_hud_note_audio_underruns(uint64_t n){}
 static void timer_sleep(i64 ns);

@@ -1196,8 +1196,8 @@ static void smx_drain_late(u64 end,int small_only){
     s->late_frames-=got;
     s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only && smx_small_debt(s)) smx_retry=1;
-    if(s->data_ev) kevent_signal(s->data_ev);
     smx_submit(owner,pcm,got,end);
+    if(s->data_ev) kevent_signal(s->data_ev);
   }
 }
 
@@ -1253,8 +1253,15 @@ static void smx_retry_small(void){
       if(threaded && got && smx_small_debt(s)) smx_retry=1;
       if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
         __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
+        "      /* the SDK writes when its data event says there is room */":
+            """    }
+    /* Signaling an event waits on the global kernel lock. Make every
+       threaded stream available to the worker before the first wakeup. */
+    if(threaded) smx_submit(NULL,mix,pulled,g_smx_deadline+5000000ull);
+    for(SmxStream* s=g_smx;s;s=s->next){
+      if(!s->opened) continue;""",
         "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);":
-            "    smx_submit(NULL,mix,pulled,end);",
+            "    if(!threaded) smx_submit(NULL,mix,pulled,end);",
     }
     tick_start = svc_c.index("static void smx_tick(void)")
     tick_end = svc_c.index("static void smx_stream_destroy", tick_start)
