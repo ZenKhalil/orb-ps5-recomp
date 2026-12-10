@@ -28,7 +28,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
 
-      - name: Require graphics and audio regression coverage
+      - name: Require graphics, input and audio regression coverage
         run: |
           python - <<'PY'
           import xml.etree.ElementTree as ET
@@ -37,6 +37,10 @@ jobs:
               "test_framegen_", "test_audio_", "test_smx_surround",
               "test_fsr_viewport", "test_nvn_perf_guards",
               "test_runtime_validation", "test_nvn_buffer_transfers",
+              "test_nvn_buffer_textures", "test_nvn_transfer_span",
+              "test_nvn_resource_retirement", "test_nvn_texture_diagnostics",
+              "test_frontend_diagnostics", "test_hud_upload_fence",
+              "test_motion_sensor_retry", "test_pad_gyro_buttons",
           )
           critical = [
               c for c in cases
