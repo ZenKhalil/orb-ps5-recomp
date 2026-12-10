@@ -84,6 +84,17 @@ int main(int argc, char **argv) {
     assert(swr_aq_init(&q,48000));
     q.reserve=1440; q.prime=q.prime_timeout=960; q.catchup_margin=480;
     float out[480];
+    if(argc==3){
+        if(atoi(argv[2])){
+            tick(240);
+            for(int i=0;i<12;i++) tick(0);
+        }
+        tick(gap);
+        tick(480-gap);
+        if(sent!=received) return 1;
+        swr_aq_free(&q);
+        return 0;
+    }
     for(int i=0;i<400;i++) {
         tick(240);
         swr_aq_render(&q,out,240,0);
@@ -132,3 +143,9 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize("missing_frames", [0, 1, 119, 240, 480, 719, 960, 1200, 2880])
 def test_refill_preserves_timing_and_sample_order(refill_probe, missing_frames):
     subprocess.run([refill_probe, str(missing_frames)], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("after_pause", [0, 1])
+@pytest.mark.parametrize("first_packet", [1, 119, 239])
+def test_partial_first_packet_recovers_on_next_tick(refill_probe, first_packet, after_pause):
+    subprocess.run([refill_probe, str(first_packet), str(after_pause)], check=True, timeout=10)

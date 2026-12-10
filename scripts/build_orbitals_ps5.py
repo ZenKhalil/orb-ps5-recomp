@@ -835,7 +835,8 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
   u32 got=smx_pull(s,mix,requested);
   if(single && s->rate==48000){
     if(got>frames) s->late_frames-=got-frames;
-    if(got<frames && s->refill_until){
+    /* A partial packet starts playback, but empty ticks before it do not. */
+    if(got<frames && (got || s->refill_until)){
       s->late_frames+=frames-got;
       if(s->late_frames>4*frames) s->late_frames=4*frames;
     }
