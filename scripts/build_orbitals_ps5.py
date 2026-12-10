@@ -271,6 +271,12 @@ g_logf=fopen(p,"w");
         if aq_h.count(old) != 1:
             raise ValueError(f"Expected one playback ring anchor: {old}")
         aq_h = aq_h.replace(old, new, 1)
+    # Keep the guest timeline intact, including exact zero samples between
+    # words. Only discard excess startup padding on the legacy renderer path.
+    silence = "while(q->count>2*q->reserve &&"
+    if aq_h.count(silence) != 1:
+        raise ValueError("Expected one audio queue startup padding check")
+    aq_h = aq_h.replace(silence, "while(!q->catchup_margin && !q->primed && q->count>2*q->reserve &&")
     aq_anchor = (
         "  double target=smooth?(double)q->count/(double)q->reserve:1.0;\n"
         "  if(target>1) target=1; if(target<.02) target=.02;\n"

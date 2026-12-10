@@ -47,11 +47,39 @@ static void tick(unsigned frames) {
     }
 }
 
+/* Keep a full queue while playing two markers separated by digital
+   silence. The second marker must stay on the original speech timeline. */
+static int pause_probe(unsigned gap) {
+    float in[480], out[480];
+    unsigned first=0, last=0;
+    for(unsigned block=0;block<100;block++){
+        for(unsigned i=0;i<240;i++){
+            unsigned k=block*240+i;
+            float sample=k<1200 ? .25f : k<1200+gap ? 0.f : -.25f;
+            in[2*i]=in[2*i+1]=sample;
+        }
+        if(swr_aq_push(&q,in,240)!=240) return 11;
+        if(block<19) continue;
+        swr_aq_render(&q,out,240,smooth);
+        for(unsigned i=0;i<240;i++){
+            unsigned k=(block-19)*240+i;
+            if(!first && out[2*i]<.125f) first=k;
+            if(!last && out[2*i]<-.125f) last=k;
+        }
+    }
+    if(!first || last<=first || q.consumed+q.count!=q.accepted) return 12;
+    printf("%u %llu\n",last-first,(unsigned long long)q.skipped);
+    swr_aq_free(&q);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     smooth=atoi(argv[1]);
     unsigned partial=atoi(argv[2]);
-    if (!swr_aq_init(&q,4096)) return 1;
+    if (!swr_aq_init(&q,argc==4 ? 8192 : 4096)) return 1;
     q.reserve=1440; q.prime=q.prime_timeout=960; q.catchup_margin=480;
+
+    if(argc==4) return pause_probe(partial);
 
     /* Time out priming, then start below a quarter of the reserve. */
     for (unsigned i=0; i<4; ++i) tick(0);
@@ -90,3 +118,13 @@ def test_speed_through_late_packets_and_recovery(speed_probe, smooth, partial):
     assert 238 <= advanced <= 240
     assert recovered == pytest.approx(1, abs=1e-8)
     assert jump < 0.005
+
+
+@pytest.mark.parametrize("smooth", [0, 1])
+@pytest.mark.parametrize("pause_ms", [10, 35, 180, 190, 230])
+def test_queued_dialogue_preserves_pauses(speed_probe, smooth, pause_ms):
+    gap = pause_ms * 48
+    result = subprocess.check_output([speed_probe, str(smooth), str(gap), "pause"], text=True, timeout=5)
+    played, skipped = map(int, result.split())
+    assert skipped == 0
+    assert gap / 1.015 - 1 <= played <= gap / .992 + 1
