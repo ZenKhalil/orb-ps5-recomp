@@ -86,17 +86,19 @@ def test_masked_texture_clear_preserves_channels(tmp_path):
         upstream, tmp_path
     ).read_text()
 
-    start = staged.index("static void clear_tex(")
+    start = staged.index("typedef struct { VkImage image; vk_alloc memory; } clear_slice;")
     end = staged.index("// ---------- Counters", start)
     clear = staged[start:end]
 
     assert "clear_draw(im, vf, lv" in clear
+    assert "if (!view || view == im->view) continue;" in staged
     assert "if (!mask) return;" in clear
     assert "cleared whole (a partial mask" not in clear
 
     runner_source = tmp_path / "masked_clear.c"
     runner_source.write_text(r"""
 #include <assert.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
@@ -122,7 +124,7 @@ typedef struct {
     int tex,has_view,is_uint;
     struct {
         unsigned set_levels,base_level;
-        unsigned set_layers,min_layer;
+        unsigned set_layers,min_layer,nlayers;
         unsigned set_format,format;
     } view;
     region_t r;
@@ -135,7 +137,9 @@ typedef struct {
 
 typedef struct {
     format_info *fi;
-    unsigned w,h,levels,layers;
+    unsigned w,h,levels,layers,depth;
+    VkImageView view;
+    VkSampleCountFlagBits samples;
     VkImageViewType vtype;
     VkImageUsageFlags usage;
     VkImageAspectFlags aspect;
@@ -152,7 +156,14 @@ static format_info format = {
 static vkt_image image;
 static struct { unsigned clears; } g_st;
 
-static unsigned draws, transfers, passes;
+static unsigned draws, transfers, passes, copies;
+static unsigned fallback_view, fail, destroyed, released;
+static VkImageSubresourceRange cleared;
+static VkImageCreateInfo created;
+static VkImageCopy copied[8];
+static VkImage scratch = (VkImage)(uintptr_t)2;
+static void (*retire)(void *);
+static void *pending;
 static unsigned observed_mask;
 static unsigned observed_layer;
 static unsigned observed_layers;
@@ -193,6 +204,8 @@ static void clear_draw(
     unsigned mask,int dw,unsigned sm,VkRect2D rect,
     const uint32_t values[4],float depth,uint32_t stencil
 ) {
+    if (fallback_view) return;
+    im->content=1;
     draws++;
     observed_mask=mask;
     observed_layer=layer;
@@ -209,13 +222,20 @@ static VkImageView vkt_view_raw_(
     unsigned lv,unsigned nl,unsigned layer,unsigned layers,
     VkImageAspectFlags aspect,const VkComponentMapping *mapping
 ) {
-    return (VkImageView)(uintptr_t)1;
+    assert(vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY && nl == 1);
+    observed_layer=layer;
+    observed_layers=layers;
+    return fallback_view ? im->view : (VkImageView)(uintptr_t)1;
 }
 
 static void clear_pass(
     VkImageView v,VkFormat f,int ds,int cd,int cs,
     VkRect2D rect,uint32_t layers,VkClearValue val
-) { passes++; }
+) {
+    assert(v && v != image.view && layers == observed_layers);
+    observed_rect=rect;
+    passes++;
+}
 
 static VkCommandBuffer vks_cb(void) { return VK_NULL_HANDLE; }
 static void barrier_all(VkCommandBuffer cb) {}
@@ -228,14 +248,61 @@ static void xfer_out(
     VkCommandBuffer cb,vkt_image *im,VkImageLayout l
 ) {}
 
-#define vkCmdClearColorImage(...) (++transfers)
-#define vkCmdClearDepthStencilImage(...) (++transfers)
+typedef struct { VkDeviceMemory mem; VkDeviceSize off; } vk_alloc;
+static VkResult create(const VkImageCreateInfo *ci,VkImage *out) {
+    if (fail==1) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    created=*ci;
+    *out=scratch;
+    return VK_SUCCESS;
+}
+static void destroy(VkImage img) {
+    assert(img==scratch);
+    ++destroyed;
+}
+static void vks_post_fn(void (*fn)(void *),void *arg) {
+    assert(!pending);
+    retire=fn;
+    pending=arg;
+}
+static void complete(void) {
+    assert(pending);
+    retire(pending);
+    pending=NULL;
+}
+static void record_clear(VkImage img,const VkImageSubresourceRange *range) {
+    if (img==image.img) {
+        ++transfers;
+        cleared=*range;
+    } else {
+        assert(img==scratch && range->levelCount==1 && range->layerCount==1);
+        assert(!range->baseMipLevel && !range->baseArrayLayer);
+    }
+}
+static void record_copy(VkImage src,VkImage dst,const VkImageCopy *copy) {
+    assert(src==scratch && dst==image.img && copies<8);
+    assert(copy->extent.depth==1 && copy->extent.width==created.extent.width);
+    assert(copy->extent.height==created.extent.height);
+    assert(copy->srcSubresource.baseArrayLayer==0 && copy->srcSubresource.mipLevel==0);
+    assert(copy->dstSubresource.layerCount==1 && copy->srcSubresource.layerCount==1);
+    copied[copies++]=*copy;
+}
+#define vkCreateImage(dev,ci,a,out) create(ci,out)
+#define vkGetImageMemoryRequirements(...) ((void)0)
+#define vk_alloc_mem(...) (fail==2)
+#define vkBindImageMemory(...) (fail==3 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS)
+#define vkDestroyImage(dev,img,a) destroy(img)
+#define vk_free_mem(...) (++released)
+#define vk_image_barrier(...) ((void)0)
+#define vkCmdClearColorImage(cb,img,l,val,n,r) record_clear(img,r)
+#define vkCmdClearDepthStencilImage(cb,img,l,val,n,r) record_clear(img,r)
+#define vkCmdCopyImage(cb,src,sl,dst,dl,n,copy) record_copy(src,dst,copy)
 
 """ + clear + r"""
 
 int main(void) {
     image = (vkt_image){
-        .fi=&format,.w=128,.h=128,
+        .fi=&format,.w=128,.h=128,.samples=VK_SAMPLE_COUNT_1_BIT,
+        .img=(VkImage)(uintptr_t)1,.view=(VkImageView)(uintptr_t)2,
         .levels=2,.layers=4,
         .vtype=VK_IMAGE_VIEW_TYPE_2D_ARRAY,
         .usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -286,6 +353,110 @@ int main(void) {
     clear_tex(&c);
     assert(draws==1 && transfers==0 && passes==1);
 
+    /* A sampled-only image has no attachment view. The clear must target
+       scratch, and only the requested rectangle and layers may be copied. */
+    image.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    image.rest=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    image.content=0;
+    c.mask=15;
+    c.r.xoffset=4;
+    c.has_view=1;
+    c.view.set_layers=1;
+    c.view.min_layer=1;
+    c.view.nlayers=3;
+    c.view.set_levels=1;
+    c.view.base_level=1;
+    clear_tex(&c);
+    assert(transfers==0 && passes==1 && copies==2 && image.content);
+    assert(created.imageType==VK_IMAGE_TYPE_2D && created.arrayLayers==1);
+    assert(created.extent.width==16 && created.extent.height==24);
+    assert(!destroyed && !released);
+    for (unsigned i=0;i<2;++i) {
+        assert(copied[i].dstSubresource.baseArrayLayer==2+i);
+        assert(copied[i].dstSubresource.mipLevel==1);
+        assert(copied[i].dstOffset.x==4 && copied[i].dstOffset.y==8 && !copied[i].dstOffset.z);
+    }
+    complete();
+    assert(destroyed==1 && released==1);
+
+    /* A full XY clear of some array layers is still a transfer. */
+    c.r=(region_t){0,0,1,64,64,2};
+    clear_tex(&c);
+    assert(transfers==1 && cleared.baseArrayLayer==2 && cleared.layerCount==2);
+    assert(cleared.baseMipLevel==1 && !pending);
+
+    /* A full XY clear of one Z slice is not a whole-volume clear. */
+    image.vtype=VK_IMAGE_VIEW_TYPE_3D;
+    image.layers=1;
+    image.depth=8;
+    image.usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    image.rest=VK_IMAGE_LAYOUT_GENERAL;
+    c.r.depth=1;
+    clear_tex(&c);
+    assert(passes==2 && transfers==1 && !pending);
+    assert(observed_layer==2 && observed_layers==1 && observed_rect.extent.width==64);
+
+    /* Fall back safely when the view cache returns its full sampling view. */
+    fallback_view=1;
+    image.content=0;
+    c.mask=5;
+    clear_tex(&c);
+    assert(!image.content && draws==1 && !pending);
+    c.mask=15;
+    copies=0;
+    c.r=(region_t){4,8,1,16,24,2};
+    clear_tex(&c);
+    assert(passes==2 && transfers==1 && copies==2);
+    assert(created.imageType==VK_IMAGE_TYPE_3D && created.extent.depth==1);
+    for (int i=0;i<2;++i) {
+        assert(copied[i].dstOffset.z==2+i && copied[i].dstSubresource.baseArrayLayer==0);
+        assert(copied[i].dstOffset.x==4 && copied[i].dstOffset.y==8);
+    }
+    complete();
+    assert(destroyed==2 && released==2);
+
+    /* No leaked allocations or false contents if scratch setup fails. */
+    image.content=0;
+    for (fail=1;fail<=3;++fail) {
+        clear_tex(&c);
+        assert(!image.content && !pending && copies==2 && transfers==1 && passes==2);
+    }
+    assert(destroyed==4 && released==3);
+    fallback_view=fail=0;
+
+    /* The mip has four slices. Reject invalid offsets, sizes and views. */
+    region_t bad[]={{-1,0,0,1,1,1},{0,-1,0,1,1,1},{0,0,-1,1,1,1},
+                    {0,0,0,-1,1,1},{0,0,0,1,0,1},{0,0,0,1,1,-1},
+                    {0,0,2,1,1,2},{INT32_MAX,0,0,1,1,1},{0,63,0,1,2,1}};
+    for (unsigned i=0;i<sizeof bad/sizeof *bad;++i) {
+        c.r=bad[i];
+        clear_tex(&c);
+        assert(!image.content && !pending && copies==2 && transfers==1 && passes==2);
+    }
+    c.view.nlayers=1;
+    c.r=(region_t){0,0,0,64,64,2};
+    clear_tex(&c);
+    assert(!image.content && passes==2 && transfers==1);
+    c.view.set_layers=0;
+    c.r.depth=4;
+    clear_tex(&c);
+    assert(image.content && transfers==2 && cleared.layerCount==1 && !cleared.baseArrayLayer);
+
+    /* Exhaust the valid single/multi-slice ranges at every mip. */
+    image.levels=8;
+    image.depth=128;
+    for (unsigned lv=0;lv<8;++lv) {
+        unsigned n=128 >> lv;
+        c.view.base_level=lv;
+        for (unsigned z=0;z<n;++z) for (unsigned len=1;len<=n-z;++len) {
+            c.r=(region_t){0,0,z,n,n,len};
+            unsigned before=transfers, prior=passes;
+            clear_tex(&c);
+            if (len==n) assert(transfers==before+1 && passes==prior);
+            else assert(transfers==before && passes==prior+1 && observed_layer==z && observed_layers==len);
+            assert(!pending);
+        }
+    }
     return 0;
 }
 """, encoding="utf-8")

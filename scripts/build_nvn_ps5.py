@@ -1165,52 +1165,156 @@ static int pw_state_byte(const char *text, unsigned *value) {
         else vkCmdBlitImage(cb, s->img, ls, d->img, ld, 1, &r, filt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);"""
         assert text.count(blit_before) == 1
         text = text.replace(blit_before, blit_after, 1)
-        # Preserve unselected texture channels during masked clears.
-        masked_texture_clear_before = r"""    if ((c->mask & ch) != ch && !depth) RED_ONCE(101, "texture clear with channel mask %#x: cleared whole (a partial mask needs a clear draw)", c->mask);"""
-        masked_texture_clear_after = r"""    if (!depth) {
-        unsigned mask = c->mask & ch;
+        # A failed view creation can yield the default sampling view. Never
+        # draw a masked clear into that view or mark undrawn layers dirty.
+        draw_start = text.index("static void clear_draw(")
+        draw_end = text.index("static void clear_color(", draw_start)
+        draw = text[draw_start:draw_end]
+        for old, new in (
+            ("if (!view) continue;", "if (!view || view == im->view) continue;"),
+            ("vkCmdEndRendering(cb);", "vkCmdEndRendering(cb);\n        im->content = 1;"),
+        ):
+            assert draw.count(old) == 1
+            draw = draw.replace(old, new)
+        text = text[:draw_start] + draw + text[draw_end:]
+        # A Vulkan transfer clear always writes a whole subresource. Use a
+        # slice view for attachments, or copy from a cleared scratch slice.
+        clear_start = text.index("static void clear_tex(")
+        clear_end = text.index("// ---------- Counters", clear_start)
+        clear = r"""typedef struct { VkImage image; vk_alloc memory; } clear_slice;
+
+static void free_clear_slice(void *arg) {
+    clear_slice *s = arg;
+    vkDestroyImage(g_vk.dev, s->image, NULL);
+    vk_free_mem(&s->memory);
+    free(s);
+}
+
+static int copy_clear_slice(vkt_image *im, VkFormat fmt, uint32_t level, uint32_t first,
+                            uint32_t count, VkRect2D rect, int depth, VkClearValue val) {
+    int volume = im->vtype == VK_IMAGE_VIEW_TYPE_3D;
+    int line = im->vtype == VK_IMAGE_VIEW_TYPE_1D || im->vtype == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0,
+        volume ? VK_IMAGE_TYPE_3D : line ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, fmt,
+        {rect.extent.width, rect.extent.height, 1}, 1, 1, im->samples, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    clear_slice *s = calloc(1, sizeof *s);
+    if (!s) return 0;
+    if (vkCreateImage(g_vk.dev, &ci, NULL, &s->image) != VK_SUCCESS) { free(s); return 0; }
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(g_vk.dev, s->image, &mr);
+    if (vk_alloc_mem(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &s->memory)) {
+        vkDestroyImage(g_vk.dev, s->image, NULL);
+        free(s);
+        return 0;
+    }
+    if (vkBindImageMemory(g_vk.dev, s->image, s->memory.mem, s->memory.off) != VK_SUCCESS) {
+        free_clear_slice(s);
+        return 0;
+    }
+
+    PASS_END();
+    VkCommandBuffer cb = vks_cb();
+    barrier_all(cb);
+    VkImageLayout dst = xfer_in(cb, im, 1);
+    VkImageSubresourceRange range = {im->aspect, 0, 1, 0, 1};
+    vk_image_barrier(cb, s->image, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (depth) vkCmdClearDepthStencilImage(cb, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val.depthStencil, 1, &range);
+    else vkCmdClearColorImage(cb, s->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val.color, 1, &range);
+    vk_image_barrier(cb, s->image, im->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageCopy copy = {{im->aspect, 0, 0, 1}, {0, 0, 0},
+                            {im->aspect, level, volume ? 0 : first + i, 1},
+                            {rect.offset.x, rect.offset.y, volume ? (int32_t)(first + i) : 0}, ci.extent};
+        vkCmdCopyImage(cb, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im->img, dst, 1, &copy);
+    }
+    xfer_out(cb, im, dst);
+    vks_post_fn(free_clear_slice, s);
+    return 1;
+}
+
+static void clear_tex(const p_clear_tex *c) {
+    const tex_t *t = snap(c->tex); if (!t) return;
+    vkt_image *im = vkt_resolve(t); if (!im) return;
+    if (im->fi->flags & VKF_COMPRESSED) { RED_ONCE(100, "a clear of a compressed texture: not cleared"); return; }
+    unsigned lv = c->has_view && c->view.set_levels ? c->view.base_level : 0;
+    unsigned l0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
+    if (lv >= im->levels || lv >= 32) return;
+    uint32_t w = mipd(im->w, lv), h = mipd(im->h, lv);
+    int volume = im->vtype == VK_IMAGE_VIEW_TYPE_3D;
+    uint32_t slices = volume ? mipd(im->depth, lv) : im->layers;
+    uint32_t nz = c->r.depth > 0 ? (uint32_t)c->r.depth : 1;
+    if (c->r.xoffset < 0 || c->r.yoffset < 0 || c->r.zoffset < 0 ||
+        c->r.width <= 0 || c->r.height <= 0 || c->r.depth < 0 ||
+        (uint64_t)c->r.xoffset + c->r.width > w || (uint64_t)c->r.yoffset + c->r.height > h ||
+        (uint64_t)l0 + c->r.zoffset + nz > slices ||
+        (c->has_view && c->view.set_layers && c->view.nlayers &&
+         (uint64_t)c->r.zoffset + nz > c->view.nlayers)) return;
+    uint32_t first = l0 + c->r.zoffset;
+    VkRect2D rect = {{c->r.xoffset, c->r.yoffset}, {(uint32_t)c->r.width, (uint32_t)c->r.height}};
+    int depth = (im->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    VkFormat vf = depth ? im->fi->vk :
+        vkf_view_format(t->d.format, c->has_view && c->view.set_format ? c->view.format : t->d.format);
+    if (vf == VK_FORMAT_UNDEFINED) return;
+    int attachment = im->rest == VK_IMAGE_LAYOUT_GENERAL &&
+        im->vtype != VK_IMAGE_VIEW_TYPE_1D && im->vtype != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+        (im->usage & (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    VkClearValue val;
+    if (depth) {
+        val.depthStencil.depth = c->c.f[0];
+        val.depthStencil.stencil = c->c.u[1];
+    } else {
+        unsigned ch = fmt_channels(vf), mask = c->mask & ch;
         if (!mask) return;
+        val = clear_color_value(vf, c->c.f, c->c.u, c->is_uint);
         if (mask != ch) {
-            int supported_type =
-                im->vtype == VK_IMAGE_VIEW_TYPE_2D ||
-                im->vtype == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
-                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE ||
-                im->vtype == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-            if (!supported_type ||
-                !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-                im->rest != VK_IMAGE_LAYOUT_GENERAL ||
-                vf == VK_FORMAT_UNDEFINED) {
+            if (!attachment) {
                 RED_ONCE(101, "masked texture clear unsupported for this image; preserving its channels");
                 return;
             }
-
-            if (c->r.xoffset < 0 || c->r.yoffset < 0 ||
-                c->r.zoffset < 0 ||
-                c->r.width <= 0 || c->r.height <= 0 ||
-                (uint64_t)c->r.xoffset + c->r.width > w ||
-                (uint64_t)c->r.yoffset + c->r.height > h ||
-                (uint64_t)l0 + c->r.zoffset + nz > im->layers)
-                return;
-
-            VkRect2D rect = {
-                {c->r.xoffset, c->r.yoffset},
-                {(uint32_t)c->r.width, (uint32_t)c->r.height}
-            };
-            VkClearValue val = clear_color_value(
-                vf, c->c.f, c->c.u, c->is_uint);
             uint32_t values[4];
             memcpy(values, &val.color, sizeof values);
-
-            clear_draw(im, vf, lv, l0 + c->r.zoffset,
-                       (uint32_t)nz, 0, fmt_int_kind(vf),
-                       mask, 0, 0, rect, values, 0, 0);
-            im->content = 1;
+            clear_draw(im, vf, lv, first, nz, 0, fmt_int_kind(vf), mask, 0, 0, rect, values, 0, 0);
             return;
         }
-    }"""
-        assert text.count(masked_texture_clear_before) == 1
-        text = text.replace(masked_texture_clear_before,
-                            masked_texture_clear_after, 1)
+    }
+
+    // Array layers are subresources, but a volume's Z slices share one.
+    int whole = rect.extent.width == w && rect.extent.height == h &&
+                (!volume || nz == slices) && vf == im->fi->vk;
+    if (!whole) {
+        if (attachment) {
+            VkImageView v = vkt_view_raw_(im, vf, VK_IMAGE_VIEW_TYPE_2D_ARRAY, lv, 1, first, nz, im->aspect, NULL);
+            // The view cache returns the full sampling view on failure.
+            if (v && v != im->view) {
+                clear_pass(v, vf, depth, 1, 1, rect, nz, val);
+                im->content = 1;
+                return;
+            }
+        }
+        if (!copy_clear_slice(im, vf, lv, first, nz, rect, depth, val)) {
+            RED_ONCE(102, "no scratch image for a texture region clear");
+            return;
+        }
+    } else {
+        PASS_END();
+        VkCommandBuffer cb = vks_cb();
+        barrier_all(cb);
+        VkImageLayout l = xfer_in(cb, im, 1);
+        VkImageSubresourceRange rr = {im->aspect, lv, 1, volume ? 0 : first, volume ? 1 : nz};
+        if (depth) vkCmdClearDepthStencilImage(cb, im->img, l, &val.depthStencil, 1, &rr);
+        else vkCmdClearColorImage(cb, im->img, l, &val.color, 1, &rr);
+        xfer_out(cb, im, l);
+    }
+    g_st.clears++;
+    im->content = 1;
+}
+
+"""
+        text = text[:clear_start] + clear + text[clear_end:]
         # Feed live GPU frame ms into the Orbitals PS5 HUD telemetry
         text = '#include "orbitals_hud_ps5.h"\n' + text
         text = text.replace(
