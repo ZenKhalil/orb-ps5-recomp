@@ -20,6 +20,9 @@ extern void dm_gfx_shot_at(const char *path) __attribute__((weak));
 extern void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms) __attribute__((weak));
 extern int32_t sceKernelUsleep(uint32_t microseconds);
 extern uint64_t plat_now_ns(void);
+extern void orbitals_take_mixer_stats(uint64_t *late_ns, uint64_t *empty);
+extern uint64_t orbitals_take_worker_lateness(void);
+extern uint64_t orbitals_take_device_short_frames(void);
 
 static _Atomic uint64_t g_frame_count = 0;
 static _Atomic int g_started = 0;
@@ -74,15 +77,22 @@ static void *watchdog_main(void *arg) {
 
             OrbitalsPs5Arena ar;
             if (orbitals_mem_query_arena(&ar)) {
-                char buf[256];
+                uint64_t mixer_late, empty;
+                orbitals_take_mixer_stats(&mixer_late, &empty);
+                char buf[384];
                 snprintf(
                     buf, sizeof buf,
-                    "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d\n",
+                    "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
+                    " mix_late_us=%llu empty_ticks=%llu worker_late_us=%llu short_frames=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
                     (unsigned long long)(ar.fmem_free_bytes >> 20),
-                    ar.floor_ok
+                    ar.floor_ok,
+                    (unsigned long long)(mixer_late / 1000),
+                    (unsigned long long)empty,
+                    (unsigned long long)(orbitals_take_worker_lateness() / 1000),
+                    (unsigned long long)orbitals_take_device_short_frames()
                 );
                 orbitals_ps5_klog(buf);
             }

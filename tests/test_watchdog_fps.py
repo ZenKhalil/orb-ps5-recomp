@@ -33,6 +33,12 @@ static int remove_flag(const char *path) { return 0; }
 #include "orbitals_watchdog_ps5.c"
 
 void dm_gfx_shot_at(const char *path) {}
+void orbitals_take_mixer_stats(uint64_t *late, uint64_t *empty) {
+    *late = 7821999;
+    *empty = 13;
+}
+uint64_t orbitals_take_worker_lateness(void) { return 12345678; }
+uint64_t orbitals_take_device_short_frames(void) { return 128; }
 uint64_t plat_now_ns(void) { return (elapsed_ms + 1000) * 1000000; }
 
 static void advance(unsigned ms) {
@@ -56,6 +62,7 @@ void orbitals_ps5_klog(const char *message) {
     unsigned long long frames;
     double fps;
     if (sscanf(message, "[orbitals-ps5] telemetry frames=%llu fps=%lf", &frames, &fps) == 2) {
+        if (!strstr(message, " mix_late_us=7821 empty_ticks=13 worker_late_us=12345 short_frames=128\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }

@@ -527,7 +527,17 @@ g_logf=fopen(p,"w");
     # Leave the raw dump independent and skip peak scans during gameplay.
     worker_trace = {
         "static void audio_output_worker(void* unused){":
-            "static int audio_trace;\nstatic void audio_output_worker(void* unused){",
+            """static int audio_trace;
+static u64 audio_worker_late_ns;
+u64 orbitals_take_worker_lateness(void){
+  return __atomic_exchange_n(&audio_worker_late_ns,0,__ATOMIC_RELAXED);
+}
+static void audio_output_worker(void* unused){""",
+        "    float pcm[SWR_AUDIO_FRAMES*2];\n    pm_lock(&queue_lock);":
+            """    if(now-next>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
+      __atomic_store_n(&audio_worker_late_ns,now-next,__ATOMIC_RELAXED);
+    float pcm[SWR_AUDIO_FRAMES*2];
+    pm_lock(&queue_lock);""",
         "void swr_audio_init(void){":
             'void swr_audio_init(void){\n  audio_trace=orbitals_audio_trace_enabled();',
         "if(ticks%1000==0){ LOG(": "if(ticks%1000==0){ if(audio_trace) LOG(",
@@ -1030,6 +1040,14 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
   }
 }
 
+/* The watchdog reads these without ever taking an audio lock. Empty
+   ticks count running streams that had room but supplied no frames. */
+static u64 smx_max_late_ns, smx_empty_ticks;
+void orbitals_take_mixer_stats(u64* late_ns,u64* empty){
+  *late_ns=__atomic_exchange_n(&smx_max_late_ns,0,__ATOMIC_RELAXED);
+  *empty=__atomic_exchange_n(&smx_empty_ticks,0,__ATOMIC_RELAXED);
+}
+
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
 static void smx_drain_late(u64 end){
@@ -1066,7 +1084,12 @@ static void smx_drain_late(u64 end){
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
         # poll still services at most eight ticks. Rebase after a long pause.
-        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!g_smx_deadline || now>g_smx_deadline+50000000ull){
+        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!round && g_smx_deadline && now>g_smx_deadline){
+      u64 delay=now-g_smx_deadline;
+      if(delay>__atomic_load_n(&smx_max_late_ns,__ATOMIC_RELAXED))
+        __atomic_store_n(&smx_max_late_ns,delay,__ATOMIC_RELAXED);
+    }
+    if(!g_smx_deadline || now>g_smx_deadline+50000000ull){
       int recover=0;
       if(g_smx_deadline && now<=g_smx_deadline+100000000ull && orbitals_audio_threaded())
         for(SmxStream* s=g_smx;s;s=s->next)
@@ -1082,15 +1105,18 @@ static void smx_drain_late(u64 end){
       u32 room=threaded ? orbitals_audio_room(owner,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES)
                         : SMX_BURST_TICKS*SWR_AUDIO_FRAMES;
       if(room>SMX_PACKET_MAX) room=SMX_PACKET_MAX;
+      u32 got;
       if(owner){
         /* One stream running short must not insert zeros into another's packet. */
         float packet[SMX_PACKET_MAX*2]={0};
-        u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
-        smx_submit(s,packet,n,g_smx_deadline+5000000ull);
+        got=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
+        smx_submit(s,packet,got,g_smx_deadline+5000000ull);
       }else{
-        u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
+        got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
         if(got>pulled) pulled=got;
-      }""",
+      }
+      if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
+        __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
         "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);":
             "    smx_submit(NULL,mix,pulled,end);",
     }

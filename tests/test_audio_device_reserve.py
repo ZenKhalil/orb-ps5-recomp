@@ -139,6 +139,39 @@ void plat_sleep_ns(i64 ns){
 
 int main(int argc,char **argv){
     if(argc==1) return orbitals_audio_trace_enabled();
+    if(argc==2){
+        u64 late, empty;
+        int16_t pcm[512];
+        ring_drain(pcm,256);
+        if(orbitals_take_device_short_frames()) return 11;
+        g_wr=512;
+        ring_drain(pcm,256);
+        ring_drain(pcm,256);
+        g_wr+=80;
+        ring_drain(pcm,256);
+        if(orbitals_take_device_short_frames()!=176 || orbitals_take_device_short_frames()) return 12;
+        worker_running=1;
+        if(!swr_aq_init(&output_queue,48000)) return 13;
+        stream.cap=513;
+        g_smx=&stream;
+        smx_tick();  /* No first packet yet. */
+        next_write+=5000000;
+        gw32(stream.buf+4100,240);
+        smx_tick();
+        next_write+=17000000;
+        smx_tick();  /* Three empty deadlines, first 12 ms late. */
+        orbitals_take_mixer_stats(&late,&empty);
+        if(late!=12000000 || empty!=3) return 14;
+        orbitals_take_mixer_stats(&late,&empty);
+        if(late || empty) return 15;
+        output_queue.count=4800;
+        next_write+=5000000;
+        smx_tick();  /* Output backpressure is not an empty source. */
+        orbitals_take_mixer_stats(&late,&empty);
+        if(empty) return 16;
+        swr_aq_free(&output_queue);
+        return 0;
+    }
     stall_ms=atoi(argv[1]);
     ppm=atoi(argv[2]);
     worker_running=host_ready=1;
@@ -154,6 +187,8 @@ int main(int argc,char **argv){
     AudOut port={0};
     if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
     audio_output_worker(NULL);
+    u64 worker_late=orbitals_take_worker_lateness();
+    if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
     if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
     if(packet && (stream.consumed!=60*48000 || output_queue.skipped ||
                   output_queue.accepted!=stream.consumed)) return 3;
@@ -272,3 +307,7 @@ def test_audio_trace_requires_explicit_opt_in(device_clock, value):
     env = dict(os.environ, SWR_AUDIO_IPC_TRACE=value)
     result = subprocess.run([device_clock], env=env, timeout=5)
     assert result.returncode == int(value == "1")
+
+
+def test_audio_stats_separate_late_empty_and_blocked_ticks(device_clock):
+    subprocess.run([device_clock, "stats"], check=True, timeout=5)

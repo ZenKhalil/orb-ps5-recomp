@@ -35,6 +35,12 @@ static _Atomic uint64_t g_wr = 0;
 static _Atomic uint64_t g_rd = 0;
 static _Atomic int g_stop = 0;
 static _Atomic int g_primed = 0;
+static _Atomic uint64_t g_short_frames = 0;
+
+uint64_t orbitals_take_device_short_frames(void) {
+    return atomic_exchange_explicit(&g_short_frames, 0, memory_order_relaxed);
+}
+
 static int16_t g_last_l = 0;
 static int16_t g_last_r = 0;
 static int16_t g_fade_from[2];
@@ -102,6 +108,8 @@ static void ring_drain(int16_t *out, uint32_t frames) {
         g_last_r = out[(take - 1u) * 2u + 1u];
     }
     if (take < frames) {
+        /* Initial priming is not a missed read. Count only active drains. */
+        atomic_fetch_add_explicit(&g_short_frames, frames - take, memory_order_relaxed);
         ring_decay(out, take, frames);
         if (take == 0u) {
             atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
