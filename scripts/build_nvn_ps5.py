@@ -1949,7 +1949,7 @@ static VkImageView tex_view(int tid, const vks_bind *b, VkImageLayout *layout, v
             "    VkImage hud_img; VkImageView hud_view; vk_alloc hud_mem;\n"
             "    VkBuffer hud_stage; vk_alloc hud_stage_mem;\n"
             "    frame_t *hud_upload_frame;\n"
-            "    VkDescriptorSet hud_ds; VkDescriptorSet dummy_ds; int hud_ready; uint64_t hud_prev_ns;\n"
+            "    VkDescriptorSet hud_ds; VkDescriptorSet dummy_ds; int hud_ready, hud_extra; uint64_t hud_prev_ns;\n"
             "    VkDescriptorSet fg_pend_ds; int fg_pend_hud; uint64_t fg_last_p1_ns;\n"
             "    uint64_t fg_last_enqueue_ns, fg_credit_ns;\n"
             "} g_p;",
@@ -2098,7 +2098,6 @@ free_stage:
         text = text.replace(
             "    vkBeginCommandBuffer(f->cb, &bi);",
             "    vkBeginCommandBuffer(f->cb, &bi);\n"
-            "    { uint64_t hnow_ = now_ns(); if (g_p.hud_prev_ns) orbitals_hud_note_present((double)(hnow_ - g_p.hud_prev_ns) / 1e6, g_p.ext.width, g_p.ext.height); g_p.hud_prev_ns = hnow_; }\n"
             "    orbitals_hud_sync_present_state(&g_p.upscale, &g_p.sharpness);\n"
             "    int hud_on_ = orbitals_hud_is_visible() && ensure_hud_resources();\n"
             "    /* The CPU must not overwrite pixels that a queued transfer can still read. */\n"
@@ -2268,6 +2267,7 @@ free_stage:
             "        VkResult pr2_ = sr2_ == VK_SUCCESS ? vkQueuePresentKHR(g_vk.q, &pi2_) : sr2_;\n"
             "        ReleaseSRWLockExclusive(&g_vk.qlock);\n"
             "        f2_->used = (sr2_ == VK_SUCCESS);\n"
+            "        if (pr2_ == VK_SUCCESS || pr2_ == VK_SUBOPTIMAL_KHR) g_p.hud_extra = 1;\n"
             "        if (pr2_ == VK_SUCCESS && !g_p.stale) return;\n"
             "        g_p.stale = 1;\n"
             "        if (pr2_ < 0 && pr2_ != VK_ERROR_OUT_OF_DATE_KHR) vk_lost(\"FrameGen present\", pr2_);\n"
@@ -2291,6 +2291,13 @@ free_stage:
         assert "        finish_item(n, &it, 0);\n    }" in text, "vk_present.c finish_item anchor missing"
         text = text.replace(
             "        finish_item(n, &it, 0);\n    }",
+            "        /* Only accepted first presents reach here. Count the previous pair's\n"
+            "           optional second image in the interval ending at this present. */\n"
+            "        int measured = g_p.hud_prev_ns && now >= g_p.hud_prev_ns;\n"
+            "        orbitals_hud_note_present(measured ? now - g_p.hud_prev_ns : 0,\n"
+            "                                  measured ? 1 + g_p.hud_extra : 0, g_p.ext.width, g_p.ext.height);\n"
+            "        g_p.hud_prev_ns = now;\n"
+            "        g_p.hud_extra = 0;\n"
             "        finish_item(n, &it, 0);\n        present_fg_second();\n    }",
             1,
         )

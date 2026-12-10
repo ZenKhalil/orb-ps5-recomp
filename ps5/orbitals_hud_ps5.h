@@ -36,7 +36,8 @@ int orbitals_hud_update_pad(uint32_t p1_btns, uint32_t p1_pressed, int p1_conn,
                            uint32_t p2_btns, int p2_conn, uint64_t now_ns);
 
 /* Live telemetry feeds */
-void orbitals_hud_note_present(double frame_ms, uint32_t win_w, uint32_t win_h);
+/* A zero count starts a new measurement window on the present thread. */
+void orbitals_hud_note_present(uint64_t interval_ns, unsigned presents, uint32_t win_w, uint32_t win_h);
 void orbitals_hud_note_gpu_ms(float gpu_ms);
 void orbitals_hud_note_audio_underruns(uint64_t underruns);
 

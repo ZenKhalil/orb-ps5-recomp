@@ -75,7 +75,7 @@ static _Atomic uint64_t g_saved_toast_until_ns = 0;
 /* Telemetry ring */
 static float g_ft_hist[FT_HIST_N];
 static _Atomic uint32_t g_ft_head = 0;
-static _Atomic float g_fps_ema = 0.0f;
+static _Atomic float g_present_fps = 0.0f;
 static _Atomic float g_frame_ms_ema = 0.0f;
 static _Atomic float g_gpu_ms = 0.0f;
 static _Atomic uint32_t g_win_w = 1920u;
@@ -269,17 +269,32 @@ int orbitals_hud_get_mode(void) { load_ini_defaults_once(); return atomic_load(&
 int orbitals_hud_is_visible(void) { load_ini_defaults_once(); return atomic_load(&g_mode) != ORB_HUD_OFF; }
 int orbitals_hud_menu_open(void) { load_ini_defaults_once(); return atomic_load(&g_mode) == ORB_HUD_MENU; }
 
-void orbitals_hud_note_present(double frame_ms, uint32_t win_w, uint32_t win_h) {
+void orbitals_hud_note_present(uint64_t interval_ns, unsigned presents, uint32_t win_w, uint32_t win_h) {
+    /* Count accepted images over the whole interval. A generated pair may be
+       queued back to back and a failed second present contributes nothing. */
+    static uint64_t sample_ns;
+    static unsigned sample_count;
+    if (!presents) {
+        sample_ns = sample_count = 0;
+        atomic_store(&g_present_fps, 0.0f);
+    } else {
+        sample_ns += interval_ns;
+        sample_count += presents;
+        if (sample_ns >= 500000000ull) {
+            atomic_store(&g_present_fps, (float)(sample_count * 1e9 / sample_ns));
+            sample_ns = sample_count = 0;
+        }
+    }
+    /* The frametime graph still tracks the game's primary presents. */
+    double frame_ms = (double)interval_ns / 1e6;
     if (frame_ms > 0.5 && frame_ms < 2000.0) {
         uint32_t idx = atomic_fetch_add(&g_ft_head, 1) % FT_HIST_N;
         g_ft_hist[idx] = (float)frame_ms;
-        /* Ignore single-frame load/screenshot hitches (>150ms) in the smoothed FPS counter
-           while keeping them visible as red spike bars on the frametime graph. */
+        /* Keep isolated load spikes out of the smoothed game-frame time. */
         if (frame_ms <= 150.0) {
             float prev_ms = atomic_load(&g_frame_ms_ema);
             float ema_ms = (prev_ms <= 0.1f) ? (float)frame_ms : (prev_ms * 0.85f + (float)frame_ms * 0.15f);
             atomic_store(&g_frame_ms_ema, ema_ms);
-            if (ema_ms > 0.1f) atomic_store(&g_fps_ema, 1000.0f / ema_ms);
         }
     }
     if (win_w) atomic_store(&g_win_w, win_w);
@@ -725,6 +740,13 @@ static void format_active_res_badge(char *out, size_t n) {
     }
 }
 
+static float format_present_fps(char *text, size_t size) {
+    float fps = atomic_load(&g_present_fps);
+    if (fps > 0.0f) snprintf(text, size, "%4.1f", fps);
+    else snprintf(text, size, "--.-");
+    return fps;
+}
+
 /* ---- Mode 3: Ultra-Compact 1-Line Mini Pill (FPS + Audio + Resolution) ---- */
 static void render_mini_hud(uint8_t *buf) {
     const int x = 18, y = 16, w = 236, h = 28;
@@ -733,13 +755,11 @@ static void render_mini_hud(uint8_t *buf) {
     /* Crimson starburst */
     draw_orbitals_starburst(buf, (float)(x + 15), (float)(y + 14), 8.0f, 9.0f);
 
-    /* FPS / FG2X */
-    float fps = atomic_load(&g_fps_ema);
-    int fg_on = orbitals_hud_framegen_enabled();
-    float disp_fps = fg_on ? (fps * 2.0f > 60.0f ? 60.0f : fps * 2.0f) : fps;
-    Rgba fps_col = (disp_fps >= 27.5f) ? COL_GOOD : (disp_fps >= 19.5f) ? COL_WARN : COL_BAD;
+    /* Accepted presents per second */
     char s_fps[24];
-    snprintf(s_fps, sizeof s_fps, "%4.1f %s", disp_fps, fg_on ? "FG2X" : "FPS");
+    float disp_fps = format_present_fps(s_fps, sizeof s_fps);
+    Rgba fps_col = (disp_fps >= 27.5f) ? COL_GOOD : (disp_fps >= 19.5f) ? COL_WARN : COL_BAD;
+    draw_text(buf, x + 64, y + 10, 1, fps_col, "FPS");
     draw_text(buf, x + 28, y + 10, 1, fps_col, s_fps);
 
     /* Audio pill */
@@ -786,18 +806,16 @@ static void render_compact_hud(uint8_t *buf) {
     /* Subtle divider */
     draw_rect(buf, x + 10, y + 25, w - 20, 1, (Rgba){88, 168, 240, 110});
 
-    /* Big FPS readout + Frame ms + GPU ms + FG badge */
-    float fps = atomic_load(&g_fps_ema);
+    /* Accepted presents per second, game frame time and GPU time */
+    char s_fps[24];
+    float disp_fps = format_present_fps(s_fps, sizeof s_fps);
     float fms = atomic_load(&g_frame_ms_ema);
     float gms = atomic_load(&g_gpu_ms);
-    int fg_on = orbitals_hud_framegen_enabled();
-    float disp_fps = fg_on ? (fps * 2.0f > 60.0f ? 60.0f : fps * 2.0f) : fps;
     Rgba fps_col = (disp_fps >= 27.5f) ? COL_GOOD : (disp_fps >= 19.5f) ? COL_WARN : COL_BAD;
 
-    char s_fps[24], s_ms[40], s_gpu[40];
-    snprintf(s_fps, sizeof s_fps, "%4.1f", disp_fps);
+    char s_ms[40], s_gpu[40];
     draw_text(buf, x + 12, y + 32, 2, fps_col, s_fps);
-    draw_text(buf, x + 64, y + 39, 1, fg_on ? COL_GOOD : COL_MUTED, fg_on ? "FG2X" : "FPS");
+    draw_text(buf, x + 76, y + 39, 1, COL_MUTED, "FPS");
 
     snprintf(s_ms, sizeof s_ms, "FRM %4.1fMS", fms);
     draw_text(buf, x + 12, y + 52, 1, COL_IVORY, s_ms);
@@ -866,7 +884,8 @@ static void render_control_deck(uint8_t *buf, uint64_t now_ns) {
     draw_text(buf, x + 162, y + 22, 1, COL_AMBER, "// PS5 CONTROL DECK");
 
     /* Live telemetry strip inside header */
-    float fps = atomic_load(&g_fps_ema);
+    char s_fps[24];
+    format_present_fps(s_fps, sizeof s_fps);
     float fms = atomic_load(&g_frame_ms_ema);
     float dmem_free_gb = g_arena_ok ? (float)(g_arena_cache.dmem_free_bytes >> 20) / 1024.0f : 0.0f;
     float fmem_free_mb = g_arena_ok ? (float)(g_arena_cache.fmem_free_bytes >> 20) : 0.0f;
@@ -874,8 +893,8 @@ static void render_control_deck(uint8_t *buf, uint64_t now_ns) {
 
     char strip[128], res_b[16];
     format_active_res_badge(res_b, sizeof res_b);
-    snprintf(strip, sizeof strip, "FPS %4.1f | %s | %4.1fMS | DMEM %.1fG | FMEM %.0fM | %s%s",
-             fps, res_b, fms, dmem_free_gb, fmem_free_mb, p1 ? "1P" : "--", p2 ? "+2P" : "");
+    snprintf(strip, sizeof strip, "FPS %s | %s | %4.1fMS | DMEM %.1fG | FMEM %.0fM | %s%s",
+             s_fps, res_b, fms, dmem_free_gb, fmem_free_mb, p1 ? "1P" : "--", p2 ? "+2P" : "");
     draw_rect(buf, x + 16, y + 46, w - 32, 18, (Rgba){6, 15, 27, 210});
     draw_rect(buf, x + 16, y + 46, w - 32, 1, (Rgba){74, 154, 232, 140});
     draw_rect(buf, x + 16, y + 63, w - 32, 1, (Rgba){74, 154, 232, 140});
