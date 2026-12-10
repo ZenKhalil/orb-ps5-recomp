@@ -562,6 +562,13 @@ g_logf=fopen(p,"w");
             }
           } else { for(unsigned f=0;f<produced;f++) stereo[f*2+ch]+=decoded[ch][f]; }"""
     routing_edits = {
+        # An unused or out-of-range sink slot has no signal. Mapping it
+        # to input zero would feed the left speaker into the other channels.
+        "    for(unsigned j=0;j<ninput;j++) if(inputs[j]>=nbuf[final]) inputs[j]=0;\n": "",
+        "for(unsigned j=0;j<ninput;j++) ch[j]=a->mix[(final*NC+inputs[j])*NF+f];":
+            "for(unsigned j=0;j<ninput;j++) if(inputs[j]<nbuf[final]) ch[j]=a->mix[(final*NC+inputs[j])*NF+f];",
+        "for(unsigned j=0;j<ninput;j++) for(unsigned f=0;f<NF;f++){ float x=fabsf(a->mix[(final*NC+inputs[j])*NF+f]);":
+            "for(unsigned j=0;j<ninput;j++) if(inputs[j]<nbuf[final]) for(unsigned f=0;f<NF;f++){ float x=fabsf(a->mix[(final*NC+inputs[j])*NF+f]);",
         surround_fallback: corrected_fallback,
         "    float l=ch[0],r=channels>1?ch[1]:ch[0];":
             "    if(dialogue_focus) orbitals_focus_surround(ch,channels);\n"

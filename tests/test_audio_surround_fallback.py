@@ -191,6 +191,15 @@ int main(int argc,char **argv){
         for(int i=0;i<6;i++) sink[0x124+i]=i;
         for(int i=0;i<4;i++) set_gain(sink+0x12c+4*i,.25f);
     }
+    if(mode==8 || mode==9){
+        sink[0]=sink[1]=1; put(sink+0x120,6);
+        for(unsigned i=0;i<6;i++) sink[0x124+i]=i<2 ? i : mode==8 ? 0xff : buffers;
+        if(mode==9){
+            sink[0x12b]=1;
+            for(unsigned i=0;i<4;i++) set_gain(sink+0x12c+4*i,.25f);
+        }
+        audio_trace=1;
+    }
     for(unsigned j=0;j<n;j++){
         memset(memory,0,sizeof memory);
         for(unsigned f=0;f<NF;f++){
@@ -206,6 +215,7 @@ int main(int argc,char **argv){
                 gain*=mode==7 ? .25f : s;
             else if(dialogue_focus && n==6 && mode!=4 && mode!=5)
                 gain*=j==2 ? 1.f : j==3 ? .5f : s;
+            if(mode==8 || mode==9) gain=j==k ? (mode==9 ? .25f : dialogue_focus ? s : 1.f) : 0.f;
             if(mode==4) gain=k?.25f:0;
             if(mode==5 && gain) gain=.25f;
             if(!(fabsf(out[2*f+k]-gain*((f&1)?.25f:-.25f))<1e-6f)){
@@ -259,3 +269,9 @@ def test_dialogue_focus_keeps_center_and_custom_matrices(routing_probe, mode, bu
 @pytest.mark.parametrize("mode", [6, 7], ids=["default-sink", "custom-sink"])
 def test_dialogue_focus_is_applied_only_at_the_final_surround_sink(routing_probe, mode):
     subprocess.run([routing_probe, "6", str(mode), "6", "1"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("mode", [8, 9], ids=["unused", "past-end-custom"])
+@pytest.mark.parametrize("focus", [0, 1])
+def test_unavailable_sink_channels_cannot_duplicate_front_left(routing_probe, mode, focus):
+    subprocess.run([routing_probe, "6", str(mode), "6", str(focus)], check=True, timeout=5)
