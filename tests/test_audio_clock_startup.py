@@ -83,7 +83,7 @@ typedef int64_t i64;
 static u64 now=123456789, work, jitter;
 static unsigned polls, ports, boosted;
 static int smx_retry;
-static void smx_retry_small(void){ abort(); }
+static int smx_retry_small(void){ abort(); }
 static void plat_thread_high_priority(void){ boosted++; }
 static u64 plat_ns(void){ return now; }
 static void aout_tick(void){

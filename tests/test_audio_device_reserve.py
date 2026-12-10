@@ -45,6 +45,8 @@ static unsigned packet, gap_ticks, sent, seed=101297;
 static unsigned marker, begin, end, secondary, warmup;
 static unsigned count_breaks, breaks, in_fade, max_step;
 static unsigned blocked_ticks, retry_phase, retry_step;
+static unsigned retry_slots, consecutive;
+static u64 fast_until;
 static int last_level=8192;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
@@ -78,7 +80,14 @@ static void produce(void){
         sent+=packet;
         gw32(stream.buf+4100,w);
     }
-    if(retry_phase){ smx_retry_small(); return; }
+    if(retry_phase){
+        int got=smx_retry_small();
+        if(!got && retry_slots==7 && retry_step<1250000) retry_step*=2;
+        if(got && retry_step==2500000/(retry_slots+1)){
+            if(++consecutive==2) fast_until=next_write+125000000ull;
+        }else consecutive=0;
+        return;
+    }
     smx_retry=0;
     if(busy_log) aout_tick();
     smx_tick();
@@ -179,9 +188,14 @@ void plat_sleep_ns(i64 ns){
             /* Exercise the optional read slots with the mixer and device
                running together. Keep the original missed-poll tests intact. */
             if(blocked_ticks){
-                if(!retry_phase) retry_step=2500000/(smx_retry+1);
-                next_write+=retry_step;
-                retry_phase=(retry_phase+retry_step)%2500000;
+                if(!retry_phase){
+                    retry_slots=smx_retry==7 && next_write>=fast_until ? 3 : smx_retry;
+                    retry_step=2500000/(retry_slots+1);
+                    consecutive=0;
+                }
+                unsigned elapsed=retry_step-retry_phase%retry_step;
+                next_write+=elapsed;
+                retry_phase=(retry_phase+elapsed)%2500000;
                 continue;
             }
             next_write+=poll_us*1000ull;
@@ -517,7 +531,9 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
 
 
-@pytest.mark.parametrize("packet,blocked_ms", [(512, 80), (512, 85), (512, 90), (640, 95), (1024, 90)])
+@pytest.mark.parametrize("packet,blocked_ms", [
+    (512, 80), (512, 85), (512, 90), (512, 95), (640, 95), (1024, 90),
+])
 @pytest.mark.parametrize("worker", [0, 35])
 def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, blocked_ms, worker):
     # The writer is unavailable at the start of every 100 ms cycle.

@@ -1434,14 +1434,20 @@ static void smx_request_retry(const SmxStream* s){
   if(!smx_small_debt(s)) return;
   /* If at least 30 ms is missing, a 512-frame writer may need ten
      handoffs within 10 ms. Never run this faster cadence at steady state. */
-  if(s->late_frames>=6*SWR_AUDIO_FRAMES && orbitals_audio_buffered()) smx_retry=3;
-  else if(!smx_retry) smx_retry=1;
+  int slots=1;
+  if(s->late_frames>=6*SWR_AUDIO_FRAMES && orbitals_audio_buffered()){
+    slots=3;
+    /* A small ring close to expiry may have only 5 ms left to catch up.
+       Back off as soon as the writer cannot use the faster cadence. */
+    if(s->late_frames>=16*SWR_AUDIO_FRAMES && s->cap<=513) slots=7;
+  }
+  if(slots>smx_retry) smx_retry=slots;
 }
 
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
-static void smx_drain_late(u64 end,int small_only){
-  int notify=0;
+static int smx_drain_late(u64 end,int small_only){
+  int notify=0, delivered=0;
   for(SmxStream* s=g_smx;s;s=s->next){
     s->late_notify=0;
     if(small_only && !smx_small_debt(s)) continue;
@@ -1462,18 +1468,21 @@ static void smx_drain_late(u64 end,int small_only){
     s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
+    delivered=1;
     if(s->data_ev) notify=s->late_notify=1;
   }
   /* A wake can block on the kernel lock. Submit every late input first,
      as on a regular mixer tick. Only wake streams we actually drained. */
   if(notify) for(SmxStream* s=g_smx;s;s=s->next)
     if(s->late_notify) kevent_signal(s->data_ev);
+  return delivered;
 }
 
-static void smx_retry_small(void){
+static int smx_retry_small(void){
   pm_lock(&g_smx_lk);
-  if(orbitals_audio_threaded()) smx_drain_late(g_smx_deadline,1);
+  int delivered=orbitals_audio_threaded() && smx_drain_late(g_smx_deadline,1);
   pm_unlock(&g_smx_lk);
+  return delivered;
 }
 
 """
@@ -1748,7 +1757,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
   (void)arg;
   plat_thread_high_priority();
   const u64 interval=2500000ull;
-  u64 next=plat_ns();
+  u64 next=plat_ns(),fast_until=0;
   for(;;){
     /* An oversleep has already skipped whole polls. Keep its phase
        separate from the time spent doing work in the current slot. */
@@ -1767,14 +1776,23 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
       u64 remaining=interval-(now-next)%interval;
       next=now+(remaining<250000ull ? remaining : 250000ull);
     }else if(smx_retry){
-      u64 step=interval/(smx_retry+1);
-      for(int slot=smx_retry;slot>0;--slot){
+      /* Reserve sub-millisecond polls for a writer that has recently
+         supplied consecutive packets. Back off when it stops responding. */
+      int slots=smx_retry, stride=1, consecutive=0;
+      if(slots==7 && now>=fast_until) slots=3;
+      u64 step=interval/(slots+1);
+      for(int slot=slots;slot>0;--slot){
+        if(slot%stride) continue;
         u64 at=next-slot*step;
         if(now>=at) continue;
         plat_sleep_ns((i64)(at-now));
         now=plat_ns();
         if(now>=next) break;
-        smx_retry_small();
+        int got=smx_retry_small();
+        if(!got && slots==7 && stride<4) stride*=2;
+        if(got && stride==1){
+          if(++consecutive==2) fast_until=now+125000000ull;
+        }else consecutive=0;
         now=plat_ns();
       }
     }
