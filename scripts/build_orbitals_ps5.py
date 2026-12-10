@@ -521,6 +521,31 @@ g_logf=fopen(p,"w");
         "  plat_thread_high_priority();",
         1,
     )
+    # At a fractional position on the last sample, the interpolation partner
+    # belongs to the next wave. Peek without advancing the live voice.
+    for old, new in (
+        ("u8 loop,slot; } Wave;", "u8 loop,slot,end_of_stream; } Wave;"),
+        ("w->loop=p[0x18];", "w->loop=p[0x18]; w->end_of_stream=p[0x19];"),
+    ):
+        if audio_c.count(old) != 1:
+            raise ValueError(f"Expected one renderer wave field: {old}")
+        audio_c = audio_c.replace(old, new, 1)
+    boundary = "  if(n>=w->end) n=w->end-1;"
+    if audio_c.count(boundary) != 1:
+        raise ValueError("Expected one renderer wave boundary")
+    audio_c = audio_c.replace(boundary, r"""  if(n==w->end && (w->loop || (!w->end_of_stream && v->nq>1))){
+    if(format==6){
+      if(channels!=1) return 0;
+      /* Reuse loop context and predictor carry without consuming the wave. */
+      Voice peek=*v;
+      peek.pos=(double)w->end-w->start;
+      normalize(&peek,format,co);
+      return ad_sample(&peek,&peek.q[0],peek.q[0].start,co);
+    }
+    if(!w->loop) w=&v->q[1];
+    n=w->start;
+  }else if(n>=w->end) n=w->end-1;""", 1)
+
     # With no speaker mask or routing matrix, use the same channel order
     # as the system mixer. Keep explicit guest routes and 5.1 sink gains.
     audio_c = '#include "orbitals_smx_downmix.h"\nstatic int dialogue_focus;\n' + audio_c
