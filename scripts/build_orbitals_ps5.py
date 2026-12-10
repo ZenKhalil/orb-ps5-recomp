@@ -638,7 +638,11 @@ g_logf=fopen(p,"w");
         "  if(rraw){ (void)orbitals_vm_back_range((uint64_t)(uintptr_t)d, size, 1); return romfs_read_exact(fileno(rraw),d,size,off); }",
         1,
     )
+    # Snapshot the first-read flag under the cache lock. The logger may
+    # flush to disk, so call it only after releasing that lock.
+    first_read = r'    if(!f->logged){ f->logged=1; LOG("romfs: %s (%.1f KB)\n",f->path+g_romdir_len,(double)f->size/1024.0); }'
     romread_anchor = (
+        first_read + "\n"
         "    FILE* fp=rf_open(f->path);\n"
         "    /* SWR_TRACE_BK2=1: reads of Bink movies, the first 300 one by one (time, offset in the file, size, host time), then\n"
         "       one summary a second, to see what a movie start waits for */\n"
@@ -655,7 +659,9 @@ g_logf=fopen(p,"w");
         "      pm_unlock(&g_romlock); return result;\n"
         "    }\n"
         "    static int tr_bk2=-1; if(tr_bk2<0){ const char* e=getenv(\"SWR_TRACE_BK2\"); tr_bk2= e && *e>='1' && *e<='2' ? *e-'0' : 0; }\n"
+        "    int first_read=!f->logged; f->logged=1;\n"
         "    pm_unlock(&g_romlock);\n"
+        '    if(first_read) LOG("romfs: %s (%.1f KB)\\n",f->path+g_romdir_len,(double)f->size/1024.0);\n'
         "    u64 t_rd= tr_bk2? plat_ns() : 0;\n"
         "    (void)orbitals_vm_back_range((uint64_t)(uintptr_t)d, n, 1);\n"
         "    int result=romfs_read_exact(fileno(handle->file),d,n,off-f->off);\n"

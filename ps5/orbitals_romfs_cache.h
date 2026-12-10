@@ -13,7 +13,7 @@ typedef struct {
 
 static RomFileHandle rom_handles[NOPEN];
 static u64 rom_clock;
-static unsigned rom_open, rom_limit = NOPEN, rom_waiters;
+static unsigned rom_open, rom_limit = NOPEN, rom_waiters, rom_opening;
 
 /* All cache operations run under g_romlock. The immutable RomFS index owns each path. */
 static void rom_close(RomFileHandle* h) {
@@ -50,30 +50,44 @@ static RomFileHandle* rom_acquire(const char* path) {
         }
 
         RomFileHandle* slot = !rom_open || rom_open < rom_limit ? empty : oldest;
-        if (!slot) {
+        if (!slot || rom_opening) {
             ++rom_waiters;
             pc_wait(&rom_idle, &g_romlock, -1);
             --rom_waiters;
             continue;
         }
-        int growing = !slot->file && rom_limit;
-        if (slot->file) rom_close(slot);
-        slot->file = plat_fopen(path, "rb");
-        if (slot->file) {
-            slot->path = path;
-            slot->last = ++rom_clock;
-            slot->readers = 1;
+        /* Serialize cache misses to keep descriptor accounting and same-file
+           opens in order. Cached reads can run during a slow host open. */
+        rom_opening = 1;
+        FILE* evicted = slot->file;
+        if (evicted) {
+            *slot = (RomFileHandle){0};
+            --rom_open;
+        }
+        int growing = !evicted && rom_limit;
+        pm_unlock(&g_romlock);
+        if (evicted) fclose(evicted);
+        FILE* file = plat_fopen(path, "rb");
+        int error = errno, trim = 0;
+        if (file && growing) {
+            /* Reserve a descriptor for saves even if this open used the last one. */
+            FILE* spare = plat_fopen(path, "rb");
+            if (spare) fclose(spare);
+            else trim = errno == EMFILE || errno == ENFILE;
+        }
+        pm_lock(&g_romlock);
+        rom_opening = 0;
+        if (rom_waiters) pc_broadcast(&rom_idle);
+        if (file) {
+            *slot = (RomFileHandle){path, file, ++rom_clock, 1};
             ++rom_open;
-            if (growing) {
-                /* A cache hit or replacement needs no probe. On growth, leave a
-                   descriptor available even if this open used the last one. */
-                FILE* spare = plat_fopen(path, "rb");
-                if (spare) fclose(spare);
-                else if (errno == EMFILE || errno == ENFILE) rom_trim();
-            }
+            if (trim) rom_trim();
             return slot;
         }
-        if (!rom_open || (errno != EMFILE && errno != ENFILE)) return NULL;
+        if (!rom_open || (error != EMFILE && error != ENFILE)) {
+            errno = error;
+            return NULL;
+        }
         rom_trim();
     }
 }

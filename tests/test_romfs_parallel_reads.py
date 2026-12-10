@@ -39,6 +39,11 @@ def test_cached_asset_reads(reader, tmp_path, args):
     run.check_returncode()
 
 
+@pytest.mark.parametrize("scenario", ["open", "probe", "evict", "missing", "log"])
+def test_cached_reads_continue_during_slow_open(reader, tmp_path, scenario):
+    subprocess.run([reader, "open", scenario], cwd=tmp_path, check=True, timeout=10)
+
+
 def test_staging_preserves_adjacent_romfs_helpers(tmp_path):
     upstream = tmp_path / "upstream"
     runtime = shutil.copytree(DEFAULT_UPSTREAM / "runtime", upstream / "runtime")
