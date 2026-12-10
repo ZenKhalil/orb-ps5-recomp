@@ -1,0 +1,133 @@
+"""Feed simultaneous device ports into the staged PS5 playback worker."""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.build_orbitals_ps5 import DEFAULT_UPSTREAM, stage_runtime_sources
+
+
+@pytest.fixture(scope="module")
+def outputs(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc or sys.platform not in ("darwin", "linux"):
+        pytest.skip("staged playback requires a POSIX C compiler")
+    work = tmp_path_factory.mktemp("outputs")
+    staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
+    service = (staged / "svc_core.c").read_text()
+    start = service.index("#define AOUT_MAX")
+    end = service.index("static void aout_tick(void){", start)
+    (work / "ports.inc").write_text(service[start:end])
+    assert "orbitals_audio_detach(a)" in service
+    assert "orbitals_audio_submit_source(o,pcm" in (staged / "main.c").read_text()
+    source = work / "outputs.c"
+    source.write_text(r"""
+#include <assert.h>
+#include "audio.c"
+#include "ports.inc"
+volatile int g_quit;
+u8 memory[8192], *g_mem=memory;
+void mem_query(u64 a,MemBlock* block) {
+    *block=(MemBlock){.addr=0,.size=sizeof memory,.perm=PERM_R};
+}
+void pm_lock(PMutex *m) { assert(!pthread_mutex_lock(&m->l)); }
+void pm_unlock(PMutex *m) { assert(!pthread_mutex_unlock(&m->l)); }
+void logf_(int level,const char *fmt,...) {}
+void plat_sleep_ns(i64 ns) { assert(0 && "producer blocked"); }
+void orbitals_audio_ps5_close(void) {}
+int orbitals_audio_ps5_open(void) { return 1; }
+int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
+uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
+u64 plat_ns(void) { return 0; }
+
+static void port(AudOut *p, unsigned address, u64 end) {
+    p->started=1; p->channels=2; p->volume=1;
+    p->nq=1; p->nrel=0; p->deadline=end;
+    p->frames[0]=240; p->address[0]=address;
+    assert(aout_advance(p,end) && p->nrel==1);
+}
+
+int main(int argc,char **argv) {
+    int low=atoi(argv[1]), reverse=atoi(argv[2]), warmup=atoi(argv[3]);
+    pthread_mutex_init(&queue_lock.l,NULL);
+    pthread_mutex_init(&host_lock.l,NULL);
+    worker_running=1;
+    assert(swr_aq_init(&output_queue,48000));
+    swr_audio_set_low_latency(low);
+    AudOut left={0}, right={0};
+    float smx[480], out[480];
+    for(unsigned i=0;i<240;i++){
+        gw32(64+i*4,8192u);
+        gw32(2048+i*4,4096u<<16);
+        smx[2*i]=smx[2*i+1]=.0625f;
+    }
+    if(warmup){
+        for(unsigned i=0;i<100;i++) {
+            if(warmup==2) swr_audio_submit_at(smx,240,(i+1)*5000000ull);
+            render_sources(out,0);
+        }
+        swr_audio_submit_at(smx,240,505000000ull);
+        port(&right,2048,505000000ull);
+        if(reverse) orbitals_audio_detach(&right);
+        render_sources(out,0);
+        for(unsigned i=0;i<240;i++){
+            assert(out[2*i]==.0625f && out[2*i+1]==.1875f);
+        }
+        if(!reverse) orbitals_audio_detach(&right);
+        for(unsigned i=0;i<5;i++) render_sources(out,0);
+        assert(!audio_sources);
+        swr_aq_free(&output_queue);
+        return 0;
+    }
+    unsigned audible=0,depth=0;
+    for(unsigned tick=1;tick<=2000;tick++){
+        u64 end=tick*5000000ull;
+        if(reverse) port(&right,2048,end);
+        port(&left,64,end);
+        if(!reverse) port(&right,2048,end);
+        swr_audio_submit_at(smx,240,end);
+        pm_lock(&queue_lock);
+        depth=render_sources(out,0);
+        pm_unlock(&queue_lock);
+        assert(depth<=output_queue.reserve);
+        for(unsigned i=0;i<240;i++){
+            if(!out[2*i] && !out[2*i+1]) { assert(!audible); continue; }
+            assert(out[2*i]==.3125f && out[2*i+1]==.1875f);
+            audible++;
+        }
+    }
+    assert(audible>=480000-2400 && depth<=output_queue.reserve);
+    assert(left.played==480000 && right.played==480000);
+    /* Reuse a port address while the retired port still has a tail. */
+    orbitals_audio_detach(&left);
+    orbitals_audio_detach(&right);
+    port(&left,64,10005000000ull);
+    assert(audio_sources->queue.count==240);
+    orbitals_audio_detach(&left);
+    for(unsigned i=0;i<60;i++) render_sources(out,0);
+    assert(!audio_sources);
+    swr_aq_free(&output_queue);
+}
+""")
+    binary = work / "outputs"
+    strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    subprocess.run([cc, "-std=gnu11", "-O2", "-fshort-wchar", "-pthread", "-ffunction-sections",
+                    "-fdata-sections", strip, "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
+                    "-I", Path(__file__).resolve().parents[1] / "ps5", source, "-lm", "-o", binary],
+                   check=True)
+    return binary
+
+
+@pytest.mark.parametrize("low_latency", [0, 1])
+@pytest.mark.parametrize("reverse", [0, 1])
+def test_parallel_ports_advance_once_per_tick(outputs, low_latency, reverse):
+    subprocess.run([outputs, str(low_latency), str(reverse), "0"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("low_latency", [0, 1])
+@pytest.mark.parametrize("close_immediately", [0, 1])
+@pytest.mark.parametrize("warmup", [1, 2], ids=["idle", "playing"])
+def test_short_port_starts_with_mixer(outputs, low_latency, close_immediately, warmup):
+    subprocess.run([outputs, str(low_latency), str(close_immediately), str(warmup)], check=True, timeout=10)

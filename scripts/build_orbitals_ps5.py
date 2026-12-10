@@ -422,6 +422,39 @@ g_logf=fopen(p,"w");
         margin + "\n  output_queue.catchup_margin=on ? 480u : 0u;",
         1,
     )
+    # Direct output ports and renderers run in parallel with the system mixer.
+    # Preserve the public submit function for the single, already-mixed SMX bus.
+    audio_h = (rt / "audio.h").read_text(encoding="utf-8")
+    submit = "void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end)"
+    source_submit = "void orbitals_audio_submit_source(const void* owner,const float* samples,unsigned frames,u64 sample_end)"
+    declaration = "void swr_audio_submit_at("
+    if audio_h.count(declaration) != 1:
+        raise ValueError("Expected one audio submission declaration")
+    audio_h = audio_h.replace(
+        declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n" + declaration
+    )
+    write_if_changed(staged_dir / "audio.h", audio_h)
+    source_edits = {
+        "static SwrAudioQueue output_queue;":
+            'static SwrAudioQueue output_queue;\n#include "orbitals_audio_sources.h"',
+        "swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);\n"
+        "    unsigned queued=output_queue.count;":
+            "unsigned queued=render_sources(pcm,g_opt_audio_slowdown);",
+        "swr_aq_free(&output_queue);":
+            "while(audio_sources) free_source(&audio_sources); swr_aq_free(&output_queue);",
+        submit + "{": submit + "{\n  orbitals_audio_submit_source(NULL,samples,frames,sample_end);\n}\n"
+            + source_submit + "{",
+        "    unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done);":
+            "    SwrAudioQueue* q=source_queue(owner);\n"
+            "    if(!q){ pm_unlock(&queue_lock); WARN(\"audio: output queue allocation failed\\n\"); return; }\n"
+            "    unsigned accepted=swr_aq_push(q,samples+done*2,frames-done);",
+        "void swr_audio_destroy(SvcObj* o){":
+            "void swr_audio_destroy(SvcObj* o){ orbitals_audio_detach(o);",
+    }
+    for old, new in source_edits.items():
+        if audio_c.count(old) != 1:
+            raise ValueError(f"Expected one audio output anchor: {old}")
+        audio_c = audio_c.replace(old, new, 1)
     write_if_changed(staged_dir / "audio.c", audio_c)
 
     # A stick click takes effect immediately. If its partner completes a HUD chord,
@@ -473,6 +506,10 @@ g_logf=fopen(p,"w");
         '    else snprintf(g_datadir,sizeof g_datadir,"%s%s_data/",g_exedir,g_exename); }',
         1,
     )
+    renderer_submit = "swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,block_end);"
+    if main_c.count(renderer_submit) != 1:
+        raise ValueError("Expected one renderer submission")
+    main_c = main_c.replace(renderer_submit, "orbitals_audio_submit_source(o,pcm,SWR_AUDIO_FRAMES,block_end);")
     write_if_changed(staged_dir / "main.c", main_c)
 
     # 5) nvn_glue.c: FreeBSD pthread_getthreadid_np & pthread_set_name_np (no Linux SYS_gettid)
@@ -1178,6 +1215,12 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
 }
 
 """+svc_c[end:]
+    port_submit = "swr_audio_submit_at(pcm,SWR_AUDIO_FRAMES,a->deadline);"
+    port_close = "  o->data=NULL; free(a); }"
+    if svc_c.count(port_submit) != 1 or svc_c.count(port_close) != 1:
+        raise ValueError("Expected direct output submission and close")
+    svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,SWR_AUDIO_FRAMES,a->deadline);")
+    svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).
