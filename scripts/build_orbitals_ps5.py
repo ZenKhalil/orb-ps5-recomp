@@ -859,9 +859,10 @@ KObj* h_get_type_ref(u32 h,int type){
     )
     # The guest may require room for a complete 512-frame write. Two device
     # packets leave a 32-frame tail blocking that write on a one-packet ring.
-    # Bound recovery to the same 50 ms window used by the mixer clock.
+    # Ten empty 5 ms ticks are followed by a write on the eleventh tick.
+    # Keep that tick and its possible partial packet in the recovery window.
     refill = r"""
-enum { SMX_BURST_TICKS=3, SMX_HISTORY_TICKS=10 };
+enum { SMX_BURST_TICKS=3, SMX_HISTORY_TICKS=11 };
 
 static u64 smx_available_output(const SmxStream* s, u32 filled){
   if(!filled || !s->rate || s->rate==48000 || s->rate>192000) return filled;

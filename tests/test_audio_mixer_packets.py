@@ -119,7 +119,7 @@ int main(int argc,char **argv){
 
 
 @pytest.mark.parametrize("packet", [512, 1024, 1536])
-@pytest.mark.parametrize("pause_ms", [0, 15, 20, 25, 30, 35, 40, 45])
+@pytest.mark.parametrize("pause_ms", [0, 15, 20, 25, 30, 35, 40, 45, 50])
 def test_whole_packet_producer_keeps_up(packet_probe, packet, pause_ms):
     raw = subprocess.check_output([packet_probe, str(packet), str(pause_ms // 5)],
                                   text=True, timeout=10)
@@ -131,9 +131,12 @@ def test_whole_packet_producer_keeps_up(packet_probe, packet, pause_ms):
     silence_ms = max(0, pause_ms - 25) if pause_ms > 30 else 0
     if packet == 1024 and 25 <= pause_ms <= 30:
         silence_ms = 8
+    # At 50 ms a complete write can arrive one additional tick late.
+    if pause_ms == 50:
+        silence_ms = 30
     assert silent <= silence_ms * 48
     max_fade_ms = 0
     if pause_ms > 15:
-        max_fade_ms = pause_ms + 5 if pause_ms <= 30 else 55
+        max_fade_ms = pause_ms + 5 if pause_ms <= 30 else max(55, pause_ms + 10)
     assert faded <= max_fade_ms * 48
     assert late_fades == 0
