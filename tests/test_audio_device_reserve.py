@@ -38,7 +38,7 @@ volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
 static unsigned busy_log, log_calls;
-static unsigned peak_depth, stall_ms;
+static unsigned peak_depth, stall_ms, duration;
 static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
 static u8 memory[32768];
@@ -56,7 +56,7 @@ static void produce(void){
     static unsigned gap;
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(tick%20==0) gap=rng()%(gap_ticks+1);
-    if((tick<400 || tick>=11400 || tick%20>=gap) && sent<due && sent==stream.consumed){
+    if((tick<400 || tick>=(duration-3)*200 || tick%20>=gap) && sent<due && sent==stream.consumed){
         unsigned w=gr32(stream.buf+4100);
         for(unsigned i=0;i<packet;i++){
             float pair[]={.25f,-.25f};
@@ -112,7 +112,7 @@ static void drain(void){
 void plat_sleep_ns(i64 ns){
     u64 wake=now+ns;
     /* The producer and device keep running while the worker is delayed. */
-    if(stall_ms && wake>=next_stall && next_stall<(packet ? 57 : 18)*1000000000ull){
+    if(stall_ms && wake>=next_stall && next_stall<(packet ? duration-3 : 18)*1000000000ull){
         if(packet){
             wake+=(rng()%(1+stall_ms*1000))*1000ull;
             next_stall+=(95+rng()%210)*1000000ull;
@@ -134,7 +134,7 @@ void plat_sleep_ns(i64 ns){
         }else drain();
     }
     now=wake;
-    if(now>=(packet ? 60 : 20)*1000000000ull) g_quit=1;
+    if(now>=duration*1000000000ull) g_quit=1;
 }
 
 int main(int argc,char **argv){
@@ -172,6 +172,7 @@ int main(int argc,char **argv){
         swr_aq_free(&output_queue);
         return 0;
     }
+    duration=argc>=8 ? atoi(argv[7]) : (argc>=5 ? 60 : 20);
     stall_ms=atoi(argv[1]);
     ppm=atoi(argv[2]);
     worker_running=host_ready=1;
@@ -190,7 +191,8 @@ int main(int argc,char **argv){
     u64 worker_late=orbitals_take_worker_lateness();
     if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
     if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
-    if(packet && (stream.consumed!=60*48000 || output_queue.skipped ||
+    if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
+                  output_queue.consumed+output_queue.count!=output_queue.accepted ||
                   output_queue.accepted!=stream.consumed)) return 3;
     printf("%u %u %u %u %u %u %u\n",stalls,first_prime,missed,late_missed,
            late_zeros,peak_depth,output_queue.count);
@@ -222,6 +224,20 @@ def test_worker_recovers_without_accumulating_delay(device_clock, stall_ms, ppm)
     assert missed <= stall_ms * 48
     if not stall_ms:
         assert peak <= 960
+
+
+@pytest.mark.parametrize("packet,ppm", [(512, 25), (1024, 100), (1536, 250), (512, -100)])
+def test_device_clock_drift_with_continuous_supply(device_clock, packet, ppm):
+    # At +25 ppm the first short read takes nearly four minutes to appear.
+    result = subprocess.check_output(
+        [device_clock, "0", str(ppm), str(packet), "0", "3917", "0", "300"],
+        text=True, timeout=30,
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls == missed == late_missed == late_zeros == 0
+    assert first_prime == 3
+    assert peak <= (960 if ppm > 0 else 1920 + 240)
+    assert queued <= 1920
 
 
 @pytest.mark.parametrize("packet", [512, 1024, 1536])

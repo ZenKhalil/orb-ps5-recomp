@@ -500,10 +500,10 @@ g_logf=fopen(p,"w");
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
-        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* One partial packet cannot cover the next device read. On a late
-       wake move one extra buffered packet forward before the ring empties.
-       A successful write restores at least one packet of headroom. */
-    int refill=now-next>=5000000ull && host_ready && queued>=2*SWR_AUDIO_FRAMES
+        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* The device clock can run ahead even when the worker wakes on time.
+       If the ring is low and the mixer has a spare packet, move it forward
+       without changing the next regular deadline. */
+    int refill=host_ready && queued>=2*SWR_AUDIO_FRAMES
                && orbitals_audio_ps5_queued_bytes()<SWR_AUDIO_FRAMES*4u;
     host_write(pcm,SWR_AUDIO_FRAMES);""",
         "    next+=5000000ull;": "    if(!refill) next+=5000000ull;",
