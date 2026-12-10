@@ -1629,6 +1629,18 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
             "static void aout_poll(unsigned limit);\n"
             "static void aout_tick(void){ aout_poll(8); }\n"
             "static void aout_poll(unsigned limit){",
+        "  pm_lock(&g_aout_lk);\n  for(AudOut* a=g_aouts;a;a=a->next){":
+            """  /* A guest release query can process up to a second of PCM under
+     this lock. Never delay the next mixer tick behind it. A busy port
+     keeps its deadline and the next poll can continue from that sample. */
+  if(limit==8){
+#if defined(_WIN32)
+    if(!TryAcquireSRWLockExclusive(&g_aout_lk.l)) return;
+#else
+    if(pthread_mutex_trylock(&g_aout_lk.l)) return;
+#endif
+  }else pm_lock(&g_aout_lk);
+  for(AudOut* a=g_aouts;a;a=a->next){""",
         "if(aout_advance(a,now)) kevent_signal(a->ev);":
             "if(aout_advance_limit(a,now,limit)) kevent_signal(a->ev);",
     }

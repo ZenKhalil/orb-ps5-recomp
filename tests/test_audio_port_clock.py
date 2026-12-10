@@ -30,8 +30,13 @@ u8 *g_mem=memory;
 static u64 now, submitted, expected;
 static unsigned room=48000, release_slots=1, signals, flushes;
 u64 guest_ns(void){ return now; }
-void pm_lock(PMutex *m){}
-void pm_unlock(PMutex *m){}
+#ifdef _WIN32
+void pm_lock(PMutex *m){ AcquireSRWLockExclusive(&m->l); }
+void pm_unlock(PMutex *m){ ReleaseSRWLockExclusive(&m->l); }
+#else
+void pm_lock(PMutex *m){ assert(!pthread_mutex_lock(&m->l)); }
+void pm_unlock(PMutex *m){ assert(!pthread_mutex_unlock(&m->l)); }
+#endif
 void logf_(int l,const char *fmt,...){}
 void kevent_signal(KEvent *e){ ++signals; }
 int buf_in(IpcCtx *c,int i,u64 *b,u64 *n){ *b=64; *n=32; return 1; }
@@ -108,6 +113,25 @@ static void flush_test(unsigned released,unsigned queued,int partial){
     assert(command(5,0)==1 && gr64(128)==next);
 }
 int main(int argc,char **argv){
+#ifndef _WIN32
+    assert(!pthread_mutex_init(&g_aout_lk.l,NULL));
+#endif
+    if(argc==2 && !strcmp(argv[1],"busy")){
+        g_aouts=&port;
+        command(1,0);
+        append(2400,42);
+        now=50000000;
+        pm_lock(&g_aout_lk);
+        for(unsigned i=0;i<8;i++) aout_tick();
+        pm_unlock(&g_aout_lk);
+        if(submitted || signals || port.deadline!=5000000) return 8;
+        aout_tick();
+        if(submitted!=1920 || signals) return 9;
+        aout_tick();
+        if(submitted!=2400 || signals!=1) return 10;
+        if(command(5,0)!=1 || gr64(128)!=42 || command(5,0)!=0) return 11;
+        return 0;
+    }
     if(argc==2){
         /* One second of overdue audio must not monopolize the shared
            timer. Keep every sample and release its tag only once. */
@@ -172,6 +196,10 @@ int main(int argc,char **argv){
     subprocess.run([cc, "-std=gnu11", "-fshort-wchar", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
                     "-I", Path(__file__).resolve().parents[1] / "ps5", probe, "-lm", "-o", binary], check=True)
     return binary
+
+
+def test_busy_pcm_port_does_not_block_the_mixer_timer(direct_clock):
+    subprocess.run([direct_clock, "busy"], check=True, timeout=5)
 
 
 def test_pcm_backlog_yields_between_timer_polls(direct_clock):

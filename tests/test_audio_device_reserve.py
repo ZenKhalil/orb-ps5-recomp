@@ -87,7 +87,7 @@ static void produce(void){
 }
 
 void pm_lock(PMutex *m){}
-void pm_unlock(PMutex *m){}
+void pm_unlock(PMutex *m){ if(m==&g_aout_lk && pthread_mutex_unlock(&m->l)) exit(51); }
 void mem_query(u64 a,MemBlock *b){ *b=(MemBlock){.size=sizeof memory,.perm=PERM_R}; }
 void logf_(int level,const char *fmt,...){
     if(!busy_log) return;
@@ -356,6 +356,7 @@ int main(int argc,char **argv){
         g_smx=&stream;
     }
     AudOut port={0};
+    if(pthread_mutex_init(&g_aout_lk.l,NULL)) return 52;
     if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
     audio_output_worker(NULL);
     u64 worker_late=orbitals_take_worker_lateness();
