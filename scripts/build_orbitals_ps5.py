@@ -938,7 +938,9 @@ enum { SMX_BURST_TICKS=3, SMX_SYNC_TICKS=11, SMX_QUEUE_TICKS=20, SMX_PACKET_MAX=
 enum SmxMode { SMX_SHARED, SMX_SYNC, SMX_BUFFERED };
 
 static u64 smx_available_output(const SmxStream* s, u32 filled){
-  if(!filled || !s->rate || s->rate==48000 || s->rate>192000) return filled;
+  if(!s->rate || s->rate==48000 || s->rate>192000) return filled;
+  filled+=s->held;
+  if(!filled) return 0;
   /* The last interpolated position must have both neighbours. The read
      pointer after that frame must also remain within the written data. */
   u64 last=(u64)(filled-1)*48000;
@@ -946,6 +948,24 @@ static u64 smx_available_output(const SmxStream* s, u32 filled){
   u64 positions=1+(last-s->rate_phase)/s->rate;
   u64 advances=((u64)filled*48000+47999-s->rate_phase)/s->rate;
   return positions<advances ? positions : advances;
+}
+
+/* A writer may need every slot for its next packet. Retain the final
+   interpolation neighbour (or up to three frames for a 192 kHz source)
+   locally when no more output can be produced without another write. */
+static void smx_release_tail(SmxStream* s){
+  if(!s->opened || !s->stride || !s->rate || s->rate==48000 || s->rate>192000) return;
+  u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
+  if(r>=s->cap || w>=s->cap) return;
+  u32 left=w>=r ? w-r : s->cap-r+w;
+  if(!left || left>3-s->held || smx_available_output(s,left)) return;
+  for(u32 i=0;i<left;i++){
+    float* frame=s->history[s->held++];
+    smx_read_stereo(s,r,&frame[0],&frame[1]);
+    if(++r==s->cap) r=0;
+  }
+  gw32(s->buf+68,r);
+  s->consumed+=left;
 }
 
 static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
@@ -982,6 +1002,7 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
   /* A full output queue is a missed tick too. Don't move the guest cursor
      until space returns, and account for the missed time exactly once. */
   u32 got=room<frames ? 0 : smx_pull(s,mix,requested);
+  if(room>=frames && got<(u64)frames+s->late_frames) smx_release_tail(s);
   if(mode!=SMX_SHARED){
     if(got>frames) s->late_frames-=got-frames;
     /* A partial packet starts playback, but empty ticks before it do not. */
@@ -1055,7 +1076,8 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
     rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
-        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate;", 1
+        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate;"
+        "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
     # samples or make an existing stream jump to a different output clock.
@@ -1085,6 +1107,8 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
                               u32 cursor,u32 filled,u64 rp){
   u32 produced=0,consumed=0;
   u32 phase=s->rate_phase;
+  u32 from_history=0;
+  filled+=s->held;
 
   while(produced<frames && filled){
     u32 next=phase+s->rate;
@@ -1094,13 +1118,22 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     if(advance>filled || (phase && filled<2)) break;
 
     float l,rr;
-    smx_read_stereo(s,cursor,&l,&rr);
+    u32 pending=s->held-from_history;
+    if(pending){
+      l=s->history[from_history][0];
+      rr=s->history[from_history][1];
+    }else smx_read_stereo(s,cursor,&l,&rr);
 
     if(phase){
-      u32 adjacent=cursor+1;
-      if(adjacent==s->cap) adjacent=0;
       float l2,r2;
-      smx_read_stereo(s,adjacent,&l2,&r2);
+      if(pending>1){
+        l2=s->history[from_history+1][0];
+        r2=s->history[from_history+1][1];
+      }else{
+        u32 adjacent=cursor+(pending==0);
+        if(adjacent==s->cap) adjacent=0;
+        smx_read_stereo(s,adjacent,&l2,&r2);
+      }
       float fraction=(float)phase/48000.f;
       l+=(l2-l)*fraction;
       rr+=(r2-rr)*fraction;
@@ -1115,17 +1148,24 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     if(peak>s->peak) s->peak=peak;
 
     phase=next%48000u;
+    filled-=advance;
+    u32 cached=advance<pending ? advance : pending;
+    from_history+=cached;
+    advance-=cached;
     if(advance>=s->cap-cursor)
       cursor=advance-(s->cap-cursor);
     else
       cursor+=advance;
 
-    filled-=advance;
     consumed+=advance;
     produced++;
   }
 
   s->rate_phase=phase;
+  if(from_history){
+    s->held-=from_history;
+    if(s->held) memmove(s->history,s->history+from_history,s->held*sizeof s->history[0]);
+  }
 
   if(consumed){
     gw32(rp,cursor);
@@ -1160,7 +1200,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     reset_anchor = "s->opened=1; s->consumed=0; s->underruns=0;"
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
-        reset_anchor, reset_anchor + " s->rate_phase=0; s->late_frames=0; s->refill_until=0;", 1
+        reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;", 1
     )
 
     rate_log = '      if(rate!=48000) LOG("ns2 audio: stream %u asks for %u Hz, the mixer plays 48000 Hz\\n",s->id,rate);'

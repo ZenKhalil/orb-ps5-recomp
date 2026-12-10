@@ -129,6 +129,54 @@ static int full_ring(unsigned packet, unsigned room, int secondary) {
     return 0;
 }
 
+static float sample_at(unsigned i) { return ((int)(i%101)-50)/64.f; }
+
+static int resampled_packets(unsigned rate, unsigned packet, int secondary) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=packet+1,.format=5,
+                 .rate=rate,.bps=4,.channels=2,.stride=8,.gain=1,.separate=secondary};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    SwrAudioQueue *q=source_queue(secondary ? &s : NULL);
+    unsigned sent=0, received=0, start=packet-2;
+    gw32(s.buf+68,start);
+    gw32(s.buf+4100,start);
+    for(unsigned tick=1;tick<=410;tick++){
+        /* The writer waits until the entire next packet fits. Overwrite
+           old cells immediately to catch an unretained interpolation tail. */
+        unsigned w=gr32(s.buf+4100);
+        if(w==gr32(s.buf+68) && tick%41!=0){
+            for(unsigned i=0;i<packet;i++){
+                float v=sample_at(sent++), pair[]={v,-v};
+                memcpy(GP(s.data+w*8),pair,sizeof pair);
+                w=(w+1)%s.cap;
+            }
+            gw32(s.buf+4100,w);
+        }
+        now=tick*5000000ull;
+        s.gain=tick%3 ? 1.f : .5f;
+        smx_tick();
+        while(q->count){
+            u64 position=(u64)received*rate;
+            unsigned i=position/48000;
+            double frac=(position%48000)/48000.;
+            if(i+(frac!=0)>=sent) return 25;
+            double expected=(sample_at(i)+(sample_at(i+1)-sample_at(i))*frac)*s.gain;
+            if(fabs(q->pcm[2*q->head]-expected)>2e-6 ||
+               fabs(q->pcm[2*q->head+1]+expected)>2e-6) return 26;
+            swr_aq_pop(q);
+            received++;
+        }
+        if(s.consumed>sent || gr32(s.buf+68)!=(start+s.consumed)%s.cap) return 27;
+        if(s.rate_phase!=(u64)received*rate%48000) return 28;
+        if(received+s.late_frames!=tick*240 || s.late_frames>480) return 29;
+        if(tick>=400 && !s.late_frames) break;
+    }
+    if(received<96000 || s.late_frames) return 30;
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 static int backpressure(int primary, unsigned room) {
     AudOut p={.started=1,.channels=2,.volume=1,.nq=1,.deadline=5000000,
               .address={64},.tag={123},.frames={240}};
@@ -245,6 +293,7 @@ int main(int argc,char **argv) {
     if(warmup==5) return restart(reverse,atoi(argv[4]));
     if(warmup==6) return clock_delay(atoi(argv[4]),reverse);
     if(warmup==7) return full_ring(atoi(argv[4]),atoi(argv[5]),reverse);
+    if(warmup==8) return resampled_packets(atoi(argv[4]),atoi(argv[5]),reverse);
     AudOut left={0}, right={0};
     float smx[480], out[480];
     for(unsigned i=0;i<240;i++){
@@ -379,3 +428,12 @@ def test_mixer_clock_preserves_bounded_backlog(outputs, late_ms, established):
 @pytest.mark.parametrize("room", [720, 961, 2400])
 def test_full_ring_refill_respects_space_and_buffer_size(outputs, secondary, packet, room):
     subprocess.run([outputs, "1", str(secondary), "7", str(packet), str(room)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("rate,packet", [
+    (32000, 512), (44100, 512), (44100, 1536), (47995, 512), (48005, 1536),
+    (88200, 1024), (96000, 1025), (192000, 1535),
+])
+def test_resampler_releases_room_for_whole_packets(outputs, secondary, rate, packet):
+    subprocess.run([outputs, "1", str(secondary), "8", str(rate), str(packet)], check=True, timeout=5)
