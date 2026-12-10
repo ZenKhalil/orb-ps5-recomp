@@ -647,6 +647,20 @@ NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
             text = text.replace("AcquireSRWLockExclusive(&g_lk)", "pthread_rwlock_wrlock(&g_lk)")
             text = text.replace("ReleaseSRWLockExclusive(&g_lk)", "pthread_rwlock_unlock(&g_lk)")
     elif name == "vk_tex.c":
+        # Keep the five-second deltas and wait-site resets, but avoid walking
+        # the live texture table twice under a read lock during normal play.
+        stats = "void vkt_log_stats(void) {"
+        detail_flags = """
+    extern int g_opt_diag, g_verbose, orbitals_ps5_verbose;
+    int details = g_opt_diag || g_verbose >= 2 || orbitals_ps5_verbose ||
+                  getenv("NXRT_VK_MEMREPORT") || getenv("SWR_NVN_CENSUS") || getenv("SWR_NVN_STACKS");"""
+        if text.count(stats) != 1:
+            raise ValueError("Expected one Vulkan texture report")
+        text = text.replace(stats, stats + detail_flags)
+        for scan in ("{ uint64_t rt = 0, cmp = 0, oth = 0", "{ uint64_t mb[2][4] = {{0}};"):
+            if text.count(scan) != 1:
+                raise ValueError(f"Missing texture report scan: {scan}")
+            text = text.replace(scan, "if (details) " + scan)
         # Use real pthread_rwlock_t for vk_tex.c:g_lk (never paired with a CV) so readers never block each other
         tex_glk_anchor = "static SRWLOCK g_lk = SRWLOCK_INIT;"
         assert tex_glk_anchor in text, "vk_tex.c g_lk anchor missing"

@@ -15,6 +15,8 @@ extern int32_t sceSystemServiceHideSplashScreen(void);
 extern int swr_main(int argc, char **argv);
 extern const SwrModule *swr_module(void);
 
+int orbitals_ps5_verbose;
+
 /* Seed writable /data/orbitals-ps5/Orbitals.ini once from /app0/Orbitals.ini when running from an all-in-one .ffpkg. */
 static void seed_ini_from_app0(void) {
     const char *dst_path = ORBITALS_PS5_DATA_ROOT "/Orbitals.ini";
@@ -53,7 +55,8 @@ int main(int argc, char **argv) {
      * silence stdout/stderr by default unless verbose.flag or ORBITALS_PS5_VERBOSE=1 is set. */
     {
         const char *vb = getenv("ORBITALS_PS5_VERBOSE");
-        if ((!vb || !atoi(vb)) && access(ORBITALS_PS5_DATA_ROOT "/verbose.flag", R_OK) != 0) {
+        orbitals_ps5_verbose = (vb && atoi(vb)) || access(ORBITALS_PS5_DATA_ROOT "/verbose.flag", R_OK) == 0;
+        if (!orbitals_ps5_verbose) {
             (void)freopen("/dev/null", "w", stdout);
             (void)freopen("/dev/null", "w", stderr);
         }
