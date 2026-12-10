@@ -63,7 +63,7 @@ def test_frontend_pumps_system_mixer_only_when_clock_failed(clock_startup, resul
 
 @pytest.mark.parametrize("work_us,oversleep_us", [
     (0, 0), (350, 0), (0, 800), (500, 1000), (2500, 0), (70000, 0),
-    (0, 1250), (0, 1800), (1500, 0),
+    (0, 1250), (0, 1800), (1500, 0), (3000, 0), (4900, 0),
 ])
 def test_clock_accounts_for_work_and_oversleep(tmp_path, work_us, oversleep_us):
     cc = shutil.which("cc")
@@ -108,9 +108,14 @@ static void plat_sleep_ns(i64 ns){
         now+=jitter;
         return;
     }
-    if(elapsed%2500000) exit(3);
-    u64 missed=polls>=10 ? work/2500000 : 0;
-    if(elapsed!=(polls+missed)*2500000ull) exit(4);
+    u64 overrun=0;
+    if(polls>=10 && work>=2500000){
+        /* Finish the expensive tenth poll, yield 250 us at most,
+           then resume the regular cadence from that wakeup. */
+        u64 remainder=2500000-work%2500000;
+        overrun=work-2500000+(remainder<250000 ? remainder : 250000);
+    }
+    if(elapsed!=polls*2500000ull+overrun) exit(4);
     now+=jitter;
 }
 #include "clock.inc"

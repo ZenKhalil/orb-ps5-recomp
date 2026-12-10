@@ -1410,6 +1410,13 @@ static int smx_small_debt(const SmxStream* s){
   if(s->cap<=SWR_AUDIO_FRAMES) return 1;
   return s->cap<=SMX_PACKET_MAX+1 && s->late_frames>=s->cap-1 && orbitals_audio_buffered();
 }
+static void smx_request_retry(const SmxStream* s){
+  if(!smx_small_debt(s)) return;
+  /* If at least 30 ms is missing, a 512-frame writer may need ten
+     handoffs within 10 ms. Never run this faster cadence at steady state. */
+  if(s->late_frames>=6*SWR_AUDIO_FRAMES && orbitals_audio_buffered()) smx_retry=3;
+  else if(!smx_retry) smx_retry=1;
+}
 
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
@@ -1433,7 +1440,7 @@ static void smx_drain_late(u64 end,int small_only){
     if(!got) continue;
     s->late_frames-=got;
     s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
-    if(!small_only && smx_small_debt(s)) smx_retry=1;
+    if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
     if(s->data_ev) notify=s->late_notify=1;
   }
@@ -1497,7 +1504,7 @@ static void smx_retry_small(void){
         }
         if(got>pulled) pulled=got;
       }
-      if(threaded && got && smx_small_debt(s)) smx_retry=1;
+      if(threaded && got) smx_request_retry(s);
       if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
         __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
         "      /* the SDK writes when its data event says there is room */":
@@ -1719,6 +1726,10 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
   const u64 interval=2500000ull;
   u64 next=plat_ns();
   for(;;){
+    /* An oversleep has already skipped whole polls. Keep its phase
+       separate from the time spent doing work in the current slot. */
+    u64 start=plat_ns();
+    if(start>=next+interval) next+=(start-next)/interval*interval;
     smx_retry=0;
     smx_tick();
     aout_tick();
@@ -1726,13 +1737,22 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
        slots after a long stall instead of spinning on a backlog of polls. */
     next+=interval;
     u64 now=plat_ns();
-    if(now>=next) next+=((now-next)/interval+1)*interval;
-    else if(smx_retry && next-now>interval/2){
-      /* At most one extra read. Preserve the next normal poll and skip
-         the retry if a late wake already reached that deadline. */
-      plat_sleep_ns((i64)(next-now-interval/2));
-      now=plat_ns();
-      if(now<next){ smx_retry_small(); now=plat_ns(); }
+    if(now>=next){
+      /* A busy poll can use its entire slot. Yield without spending a
+         second slot asleep while the writer waits for another event. */
+      u64 remaining=interval-(now-next)%interval;
+      next=now+(remaining<250000ull ? remaining : 250000ull);
+    }else if(smx_retry){
+      u64 step=interval/(smx_retry+1);
+      for(int slot=smx_retry;slot>0;--slot){
+        u64 at=next-slot*step;
+        if(now>=at) continue;
+        plat_sleep_ns((i64)(at-now));
+        now=plat_ns();
+        if(now>=next) break;
+        smx_retry_small();
+        now=plat_ns();
+      }
     }
     if(now<next) plat_sleep_ns((i64)(next-now));
   }

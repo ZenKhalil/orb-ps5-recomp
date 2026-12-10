@@ -92,7 +92,7 @@ static void timer_sleep(i64 ns){
     }
     now+=ns;
     if(now%2500000){
-        if(now%2500000!=1250000 || (!blackout_ms && (packet>=240 || !stall_ms))) exit(18);
+        if(now%625000 || (!blackout_ms && (now%2500000!=1250000 || packet>=240 || !stall_ms))) exit(18);
         retries++;
     }
     /* Delay the clock every 150 ms, then allow three seconds to recover. */
@@ -315,7 +315,9 @@ def test_small_ring_gets_bounded_recovery_polls(packet_probe, secondary, packet,
 
 
 @pytest.mark.parametrize("secondary", [0, 1])
-@pytest.mark.parametrize("packet,blackout_ms", [(512, 80), (512, 85), (640, 85), (768, 85)])
+@pytest.mark.parametrize("packet,blackout_ms", [
+    (512, 80), (512, 85), (512, 90), (640, 85), (768, 85), (1024, 90),
+])
 def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, secondary, packet, blackout_ms):
     # A 512-frame writer needs ten chances to replace a packet in 100 ms.
     # After an 80 ms stall the normal clock gives it just eight.
@@ -326,4 +328,4 @@ def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, seco
     played, owed, ports, retries = map(int, raw.split())
     assert played == 60 * 48000 and owed == 0
     assert ports == 24000
-    assert 0 < retries <= ports
+    assert 0 < retries <= 3 * ports
