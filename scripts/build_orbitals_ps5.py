@@ -1091,6 +1091,20 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         "static void aout_clock(void* arg){ (void)arg; plat_thread_high_priority(); for(;;){ aout_tick(); smx_tick(); plat_sleep_ns(2500000); } }",
         1,
     )
+    # The frontend always services direct ports. If the clock failed to start
+    # it also owns the system mixer, which otherwise has no polling path.
+    pump = "void swr_audout_tick(void){ aout_tick(); }"
+    clock_start = "if(plat_thread(aout_clock,NULL,256*1024))"
+    if svc_c.count(pump) != 1 or svc_c.count(clock_start) != 1:
+        raise ValueError("Expected one frontend pump and one audio clock startup")
+    svc_c = svc_c.replace(
+        pump,
+        "static int aout_frontend_clock;\n"
+        "void swr_audout_tick(void){ aout_tick(); if(aout_frontend_clock) smx_tick(); }",
+    ).replace(
+        clock_start,
+        "aout_frontend_clock=plat_thread(aout_clock,NULL,256*1024)!=0;\n  if(aout_frontend_clock)",
+    )
     # Upstream PR #46 (2fff13e5): ContinuousAdjustmentTimePoint (17.0+) entries are 0x38 bytes with clock_source_id at +0x28
     # (fixes save timestamps showing 01/01/1970 on PS5/PC).
     time_anchor = "for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x48; memset(e,0,0x48); memcpy(e+0x18+8,g_clock_id,16); memcpy(e+0x30+8,g_clock_id,16); }"
