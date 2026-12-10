@@ -240,6 +240,37 @@ def test_device_clock_drift_with_continuous_supply(device_clock, packet, ppm):
     assert queued <= 1920
 
 
+@pytest.mark.parametrize("worker_ms,ppm,packet,gap_ms,seed,max_silent_frames", [
+    (35, -207, 1536, 40, 962219525, 1296),
+    (23, 184, 1536, 45, 1002043909, 4818),
+    (21, -93, 1024, 45, 252464307, 1908),
+    (18, -40, 1024, 45, 1069337037, 2615),
+    (32, -229, 1536, 40, 324751120, 2395),
+    (27, 186, 1536, 55, 504954408, 4104),
+    (13, -175, 1536, 45, 865116802, 3881),
+    (25, -241, 512, 45, 337766109, 0),
+    (12, -42, 512, 50, 676628247, 254),
+    (30, -228, 512, 40, 1070464857, 685),
+    (20, -189, 1536, 40, 358016694, 1732),
+    (30, 243, 1024, 45, 693419575, 1814),
+    (25, 81, 512, 40, 790465534, 842),
+    (13, -133, 1024, 50, 319388982, 1443),
+])
+def test_moderate_stalls_with_clock_drift(
+    device_clock, worker_ms, ppm, packet, gap_ms, seed, max_silent_frames
+):
+    # Five-minute schedules where a recovering mixer used up its headroom
+    # before the next burst. Bound silence by the pre-regression measurements
+    # from 607fd71. The constant input contains no intentional pauses.
+    args = [worker_ms, ppm, packet, gap_ms // 5, seed, 0, 300]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=30)
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, raw.split())
+    assert stalls > 1000 and first_prime == 3
+    assert missed <= worker_ms * 48 and late_missed == 0
+    assert late_zeros <= max_silent_frames
+    assert peak <= 1920 + 240 and queued <= 1920
+
+
 @pytest.mark.parametrize("packet", [512, 1024, 1536])
 @pytest.mark.parametrize("ppm", [-100, 0, 100])
 @pytest.mark.parametrize("gap_ms", [30, 45, 50])
