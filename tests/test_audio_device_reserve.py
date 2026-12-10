@@ -220,6 +220,42 @@ void plat_sleep_ns(i64 ns){
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"handoff")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 75;
+        host_ready=worker_running=1;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(768);
+        q->primed=1;
+        q->envelope=1.f;
+        q->previous[0]=q->previous[1]=.25f;
+        float pcm[480];
+        for(unsigned i=0;i<480;++i) pcm[i]=.25f;
+        int16_t initial[512]={0}, out[512];
+        if(orbitals_audio_ps5_write_s16(initial,256) || !orbitals_audio_ps5_defer(ORB_AUDIO_GRAIN)) return 76;
+        swr_audio_submit_at(pcm,240,0);
+        if(q->consumed || orbitals_audio_ps5_pcm_frames()!=256) return 77;
+        primary_handoff=1;
+        OrbitalsAudioSource effect={0};
+        effect.queue.primed=1;
+        audio_sources=&effect;
+        swr_audio_submit_at(pcm,1,0);
+        if(q->consumed || orbitals_audio_ps5_pcm_frames()!=256) return 78;
+        audio_sources=NULL;
+        swr_audio_submit_at(pcm,240,0);
+        if(orbitals_audio_ps5_pcm_frames()!=496 || q->count+q->consumed!=481) return 79;
+        swr_audio_submit_at(pcm,240,0);
+        swr_audio_submit_at(pcm,240,0);
+        if(orbitals_audio_ps5_pcm_frames()!=736 || q->count+q->consumed!=961) return 80;
+        ring_drain(out,256);
+        ring_drain(out,256);
+        for(unsigned i=0;i<512;i++)
+            if(out[i]!=(i<2*ORBITALS_LOOKAHEAD ? 0 : 8192)) return 81;
+        if(orbitals_take_emergency_frames() || orbitals_take_device_short_frames()) return 82;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==1) return orbitals_audio_trace_enabled();
     if(argc==2 && !strcmp(argv[1],"overlap")){
         SwrAudioQueue *q=&output_queue;
@@ -529,6 +565,8 @@ int main(int argc,char **argv){
     if(pthread_mutex_init(&g_aout_lk.l,NULL)) return 52;
     if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
     audio_output_worker(NULL);
+    if(primary_handoff) return 83;
+    if(getenv("CHECK_AUDIO_DEADLINES") && orbitals_take_emergency_frames()) return 84;
     u64 worker_late=orbitals_take_worker_lateness();
     if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
     if(packet && !gap_ticks && !secondary && !skip_percent && output_queue.auto_reserve &&
@@ -567,6 +605,61 @@ int main(int argc,char **argv){
 
 def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
+
+
+def test_handoff_preserves_the_limiter_and_never_advances_an_effect(device_clock):
+    subprocess.run([device_clock, "handoff"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup,poll", [
+    (512, 35, 0, 101297, 220, 2500),
+    (640, 21, -79, 733489070, 150, 2500),
+    (640, 35, 0, 101297, 150, 2500),
+    (768, 33, 222, 413416815, 90, 2500),
+    (1536, 21, -79, 733489070, 90, 2500),
+    (1536, 35, 0, 101297, 90, 2500),
+    (512, 33, 222, 413416815, 90, 5000),
+    (512, 35, 0, 101297, 90, 5000),
+    (640, 21, -79, 733489070, 90, 5000),
+    (640, 33, 222, 413416815, 30, 5000),
+    *((p, 35, 0, 101297, 30, 5000) for p in (768, 960, 1024)),
+    *((p, 33, 222, 413416815, 30, 5000) for p in (768, 960, 1024, 1280, 1536)),
+    *((p, 21, -79, 733489070, 30, 5000) for p in (768, 960, 1024, 1536)),
+])
+def test_late_primary_meets_real_device_deadlines(device_clock, packet, worker, ppm, seed, warmup, poll):
+    # Stop the writer for 95 ms every second and randomly stall the worker.
+    # The positive marker straddles the first gap. Check both its duration
+    # and the continuous signal, including the rest of the run.
+    args = [worker, ppm, packet, 14, seed, 0, warmup+38, warmup*48000-4800,
+            3, 3, "auto", poll, 0, 0, packet, warmup, 1]
+    if poll == 2500:
+        args += [0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,max_silence", [
+    (512, 10, 266, 996631912, 60, 112, 5280),
+    (640, 24, 394, 1935160719, 60, 112, 3840),
+    (512, 10, 351, 219068784, 72, 112, 5280),
+    (480, 21, -250, 1590442970, 112, 150, 7226),
+    (512, 27, -260, 1723226959, 34, 84, 5280),
+])
+def test_small_write_recovery_does_not_prolong_a_gap(
+        device_clock, packet, worker, ppm, seed, warmup, duration, max_silence):
+    # These schedules exposed premature restarts and longer interruptions
+    # when every late writer could consume the last device read.
+    args = [worker, ppm, packet, 14, seed, 0, duration, warmup*48000-4800,
+            3, 3, "auto", 5000, 0, 0, packet, warmup, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    _, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= max_silence and fades <= max_silence + 2*240
 
 
 @pytest.mark.parametrize("packet,capacity,blocked_ms", [

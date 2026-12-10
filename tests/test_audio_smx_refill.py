@@ -54,6 +54,7 @@ int orbitals_audio_threaded(void) { return 0; }
 int orbitals_audio_buffered(void) { abort(); }
 void orbitals_audio_size_buffer(unsigned frames) { abort(); }
 void orbitals_audio_note_poll(u64 now) { abort(); }
+void orbitals_audio_note_backlog(unsigned frames) {}
 void orbitals_audio_note_retry_poll(void) {}
 void orbitals_audio_note_retry(void) { abort(); }
 unsigned orbitals_audio_room(const void *o, unsigned n) { abort(); }

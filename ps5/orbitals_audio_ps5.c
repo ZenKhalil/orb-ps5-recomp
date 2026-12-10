@@ -97,12 +97,12 @@ static uint32_t ring_avail(void) {
     return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
 }
 
-/* The worker is the only writer. New PCM replaces this tail even if
+/* One writer owns the ring at a time. New PCM replaces the tail if
    it arrives in smaller pieces than a device read. */
-int orbitals_audio_ps5_defer(void) {
+int orbitals_audio_ps5_defer(uint32_t minimum) {
     uint64_t state = atomic_load_explicit(&g_wr, memory_order_acquire);
     uint32_t real = ring_real(state);
-    if (real < 2u * ORB_AUDIO_GRAIN || atomic_load_explicit(&g_padding, memory_order_acquire))
+    if (!real || real < minimum || atomic_load_explicit(&g_padding, memory_order_acquire))
         return 0;
     if (real >= 7u * ORB_AUDIO_GRAIN) return 1;
     uint64_t next = ring_state(state, 7u * ORB_AUDIO_GRAIN - real);

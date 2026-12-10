@@ -242,10 +242,19 @@ int main(void) {
        stereo write across the ring and replace exactly its own duration. */
     g_rd=g_wr=ORB_AUDIO_RING_CAP-600;
     g_fade_remaining=0;
+    assert(!orbitals_audio_ps5_defer(1));
+    assert(!orbitals_audio_ps5_write_s16(pcm,255));
+    assert(!orbitals_audio_ps5_defer(ORB_AUDIO_GRAIN));
+    assert(orbitals_audio_ps5_defer(1));
+    assert(!orbitals_audio_ps5_write_s16(pcm+510,1));
+    assert(!orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN));
+    assert(orbitals_audio_ps5_defer(ORB_AUDIO_GRAIN));
+    assert(orbitals_audio_ps5_pcm_frames()==256 && ring_avail()==7*ORB_AUDIO_GRAIN);
+    g_rd=g_wr=ORB_AUDIO_RING_CAP-600;
     assert(!orbitals_audio_ps5_write_s16(pcm,511));
-    assert(!orbitals_audio_ps5_defer());
+    assert(!orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN));
     assert(!orbitals_audio_ps5_write_s16(pcm+1022,1));
-    assert(orbitals_audio_ps5_defer() && ring_avail()==7*ORB_AUDIO_GRAIN);
+    assert(orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN) && ring_avail()==7*ORB_AUDIO_GRAIN);
     assert(!orbitals_audio_ps5_write_s16(pause,240));
     assert(orbitals_audio_ps5_pcm_frames()==752 && ring_avail()==7*ORB_AUDIO_GRAIN);
     ring_drain(out,512);
@@ -257,7 +266,7 @@ int main(void) {
     /* A real 35 ms worker delay may exhaust the PCM. Count the exact
        emergency tail and ramp both channels over 5 ms, even across reads. */
     assert(!orbitals_audio_ps5_write_s16(pcm,512));
-    assert(orbitals_audio_ps5_defer());
+    assert(orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN));
     ring_drain(out,512);
     assert(!memcmp(out,pcm,sizeof pcm));
     ring_drain(out,32);
@@ -277,12 +286,12 @@ int main(void) {
        length between the drain's snapshot and its emergency claim. */
     g_rd=g_wr=ORB_AUDIO_CURSOR_MASK-300;
     assert(!orbitals_audio_ps5_write_s16(pcm,512));
-    assert(orbitals_audio_ps5_defer());
+    assert(orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN));
     ring_drain(out,512);
     uint64_t stale=atomic_load(&g_wr);
     assert(!orbitals_audio_ps5_pcm_frames());
     assert(!orbitals_audio_ps5_write_s16(pcm,512));
-    assert(orbitals_audio_ps5_defer());
+    assert(orbitals_audio_ps5_defer(2*ORB_AUDIO_GRAIN));
     assert(ring_deferred(stale)==ring_deferred(atomic_load(&g_wr)));
     assert(!ring_claim_hold(stale,256));
     ring_drain(out,512);
