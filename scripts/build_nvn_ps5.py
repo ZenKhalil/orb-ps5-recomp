@@ -1053,6 +1053,45 @@ static int pw_state_byte(const char *text, unsigned *value) {
 """ + reader, 1)
             text = text.replace(scan, "if (!pw_state_byte(f2 + 2 * k, &v)) break;", 1)
     elif name == "vk_replay.c":
+        # A strided transfer ends at its last block. Padding after the final
+        # row or slice may already belong to a different allocation.
+        layout_start = text.index("static int copy_layout(")
+        layout_end = text.index("static void copy_b2t(", layout_start)
+        layout = r"""static int copy_layout(const vkt_image *im, const NVNcopyRegion *r, size_t *row, size_t *img,
+                       uint32_t *row_texels, uint32_t *img_rows, size_t *span) {
+    const vkf_info *fi = im->fi;
+    if (!fi->bw || !fi->bh || !fi->bpb || r->width <= 0 || r->height <= 0 || r->depth < 0 ||
+        S->copy_stride < 0 || S->copy_img_stride < 0) return 0;
+    size_t cols = 1 + (size_t)(r->width - 1) / fi->bw;
+    size_t rows = 1 + (size_t)(r->height - 1) / fi->bh;
+    size_t slices = r->depth > 0 ? (size_t)r->depth : 1;
+    if (cols > INT32_MAX / fi->bpb) return 0;
+    size_t packed = cols * fi->bpb;
+    *row = S->copy_stride ? (size_t)S->copy_stride : packed;
+    if (*row < packed || *row > INT32_MAX || *row % fi->bpb ||
+        *row / fi->bpb > UINT32_MAX / fi->bw || rows > SIZE_MAX / *row) return 0;
+    *img = S->copy_img_stride ? (size_t)S->copy_img_stride : *row * rows;
+    if (*img < *row * rows || *img % *row || *img / *row > UINT32_MAX / fi->bh) return 0;
+    size_t last = (rows - 1) * *row + packed;
+    if (slices - 1 > (SIZE_MAX - last) / *img) return 0;
+    *span = (slices - 1) * *img + last;
+    *row_texels = (uint32_t)(*row / fi->bpb * fi->bw);
+    *img_rows = (uint32_t)(*img / *row * fi->bh);
+    return 1;
+}
+"""
+        text = text[:layout_start] + layout + text[layout_end:]
+        copies_end = text.index("// M6 phase B: a GPU copy", layout_start)
+        copies = text[layout_start:copies_end]
+        for old, new, count in (
+            ("size_t row, img;", "size_t row, img, span;", 2),
+            ("&row, &img, &rt, &ir)", "&row, &img, &rt, &ir, &span)", 2),
+            ("vkm_use(c->src, img * nz,", "vkm_use(c->src, span,", 2),
+            ("vkm_gpu_wrote(c->src, img * nz);", "vkm_gpu_wrote(c->src, span);", 1),
+        ):
+            assert copies.count(old) == count
+            copies = copies.replace(old, new)
+        text = text[:layout_start] + copies + text[copies_end:]
         # layered_buffer_transfer: preserve every requested slice.
         assert text.count('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);') == 1
         text = text.replace('    VkBufferImageCopy rg[64]; int n = 0;\n    for (int z = 0; z < (is3d ? 1 : nz) && n < 64; z++)\n        rg[n++] = (VkBufferImageCopy){o + (VkDeviceSize)z * img, rt, ir, {copy_aspect(im), level, is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                                      {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};\n    vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);', '    VkBufferImageCopy rg[64];\n    int slices = is3d ? 1 : nz;\n    for (int base = 0; base < slices;) {\n        int n = slices - base;\n        if (n > 64) n = 64;\n        for (int i = 0; i < n; ++i) {\n            int z = base + i;\n            rg[i] = (VkBufferImageCopy){\n                o + (VkDeviceSize)z * img, rt, ir,\n                {copy_aspect(im), level,\n                 is3d ? 0 : layer0 + c->r.zoffset + z, 1},\n                {c->r.xoffset, c->r.yoffset,\n                 is3d ? c->r.zoffset : 0},\n                {(uint32_t)c->r.width,\n                 (uint32_t)c->r.height,\n                 is3d ? (uint32_t)nz : 1}\n            };\n        }\n        vkCmdCopyBufferToImage(cb, b, im->img, l, (uint32_t)n, rg);\n        base += n;\n    }', 1)

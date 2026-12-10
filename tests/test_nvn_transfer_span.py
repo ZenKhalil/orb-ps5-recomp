@@ -1,0 +1,119 @@
+"""Check the guest memory span used by each staged Vulkan texture copy."""
+import shutil
+import subprocess
+
+import pytest
+
+from scripts import build_nvn_ps5 as build
+
+
+@pytest.fixture(scope="module")
+def span_probe(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+    check = subprocess.run([cc, "-E", "-x", "c", "-"], input="#include <vulkan/vulkan.h>",
+                           text=True, capture_output=True)
+    if check.returncode:
+        pytest.skip("Vulkan headers required")
+    work = tmp_path_factory.mktemp("copy_span")
+    path = build.DEFAULT_UPSTREAM / "runtime/nvn/vk/vk_replay.c"
+    staged = build.stage_patched_nvn_file(path, work).read_text()
+    start = staged.index("static int copy_layout(")
+    end = staged.index("// M6 phase B: a GPU copy", start)
+    (work / "copies.inc").write_text(staged[start:end])
+    source = work / "probe.c"
+    source.write_text(r"""
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#define VKF_COPY 0
+#define VKT_STORAGE 1
+#define NVN_TEXTURE_TARGET_3D 2
+#define PD(...) ((void)0)
+#define RED_ONCE(...) ((void)0)
+#define PASS_END() ((void)0)
+#define vks_cb() VK_NULL_HANDLE
+#define barrier_all(cb) ((void)0)
+#define xfer_in(...) VK_IMAGE_LAYOUT_GENERAL
+#define xfer_out(...) ((void)0)
+#define copy_aspect(im) VK_IMAGE_ASPECT_COLOR_BIT
+#define nvn_tex_mirror_b2t(...) 0
+typedef struct { int xoffset,yoffset,zoffset,width,height,depth; } NVNcopyRegion;
+typedef struct { struct { int target; } d; } tex_t;
+typedef struct {
+    uint64_t src;
+    const tex_t *tex;
+    struct { unsigned set_levels,base_level,set_layers,min_layer; } view;
+    int has_view;
+    NVNcopyRegion r;
+} p_copy_b2t;
+typedef struct { unsigned bw,bh,bpb,conv; } vkf_info;
+typedef struct { vkf_info *fi; unsigned levels,cls,content; VkImage img; } vkt_image;
+static struct { int64_t copy_stride,copy_img_stride; } state, *S=&state;
+static struct { int tex_copies; } g_st;
+static vkf_info fmt;
+static vkt_image image={.fi=&fmt,.levels=1};
+static const tex_t *snap(const tex_t *t) { return t; }
+static vkt_image *vkt_resolve(const tex_t *t) { return &image; }
+static uint64_t available,requested,written;
+static unsigned lookups,slices;
+static int vkm_use(uint64_t a, uint64_t size, VkBuffer *b, VkDeviceSize *o) {
+    ++lookups; requested=size; *b=VK_NULL_HANDLE; *o=0;
+    return size && size<=available;
+}
+static void vkm_gpu_wrote(uint64_t addr, uint64_t size) { written=size; }
+static void record(unsigned n, const VkBufferImageCopy *regions) {
+    for (unsigned i=0; i<n; ++i) slices+=regions[i].imageExtent.depth;
+}
+#define vkCmdCopyImageToBuffer(cb,im,l,b,n,r) record(n,r)
+#define vkCmdCopyBufferToImage(cb,b,im,l,n,r) record(n,r)
+#include "copies.inc"
+
+int main(int argc, char **argv) {
+    int readback=atoi(argv[1]);
+    tex_t tex={.d={.target=atoi(argv[2]) ? NVN_TEXTURE_TARGET_3D : 0}};
+    fmt=(vkf_info){atoi(argv[3]),atoi(argv[4]),atoi(argv[5]),0};
+    p_copy_b2t c={.tex=&tex,.r={0,0,0,atoi(argv[6]),atoi(argv[7]),atoi(argv[8])}};
+    S->copy_stride=atoll(argv[9]); S->copy_img_stride=atoll(argv[10]);
+    available=strtoull(argv[11],NULL,10);
+    if (readback) copy_t2b(&c); else copy_b2t(&c);
+    printf("%u %llu %llu %u\n",lookups,(unsigned long long)requested,
+           (unsigned long long)written,slices);
+}
+""")
+    exe = work / "span"
+    subprocess.run([cc, "-std=c11", "-O2", source, "-o", exe], check=True, timeout=60)
+
+    def run(*args):
+        output = subprocess.check_output([exe, *map(str, args)], text=True, timeout=5)
+        return tuple(map(int, output.split()))
+    return run
+
+
+@pytest.mark.parametrize("readback", [0, 1], ids=["upload", "readback"])
+@pytest.mark.parametrize("volume,bw,bh,bpb,w,h,d,row,img,span", [
+    (0, 1, 1, 4, 3, 2, 0, 32, 0, 44),         # final row without its padding
+    (0, 1, 1, 4, 3, 2, 1, 0, 0, 24),          # tightly packed
+    (0, 1, 1, 4, 3, 2, 65, 32, 128, 8236),    # crosses the 64-region batch
+    (1, 1, 1, 2, 3, 2, 3, 8, 24, 62),         # 3D image
+    (0, 4, 4, 8, 1, 1, 1, 32, 64, 8),         # compressed mip smaller than one block
+    (1, 4, 4, 16, 9, 5, 3, 64, 192, 496),     # partial compressed blocks on both axes
+])
+def test_transfer_ends_at_last_block(span_probe, readback, volume, bw, bh, bpb, w, h, d, row, img, span):
+    args = (readback, volume, bw, bh, bpb, w, h, d, row, img)
+    assert span_probe(*args, span) == (1, span, span if readback else 0, max(1, d))
+    assert span_probe(*args, span - 1) == (1, span, 0, 0)
+
+
+@pytest.mark.parametrize("w,h,d,row,img", [
+    (0, 1, 1, 0, 0), (1, -1, 1, 0, 0), (1, 1, -1, 0, 0),
+    (3, 2, 1, -4, 0), (3, 2, 1, 16, -32), (3, 2, 1, 8, 0),
+    (3, 2, 1, 13, 0), (3, 2, 2, 16, 16), (3, 2, 2, 16, 33),
+    (1, 1, 1, 2**31, 0), (1, 1, 1, 4, 2**34), (1, 1, 9, 2**30, 2**61),
+])
+def test_invalid_pitch_never_reaches_pool_lookup(span_probe, w, h, d, row, img):
+    for readback in (0, 1):
+        assert span_probe(readback, 1, 1, 1, 4, w, h, d, row, img, 4096) == (0, 0, 0, 0)
