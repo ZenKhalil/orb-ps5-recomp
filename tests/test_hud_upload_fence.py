@@ -62,7 +62,8 @@ static struct {
     struct { void *map; } hud_stage_mem;
 } g_p;
 static int waits, resets, acquires, copies, signaled[NFR], visible = 1, pixel = 1;
-static int in_flight[NFR];
+static int in_flight[NFR], history_resets;
+static void orbitals_fg_reset(void) { ++history_resets; }
 static VkResult status_error, reported_error;
 static VkResult wait_result = VK_SUCCESS, reset_result = VK_SUCCESS;
 static uint8_t mapped[4];
@@ -147,6 +148,7 @@ static void test_reuse(int secondary, int fail_reset, VkResult error) {
     for (int attempt = 1; attempt <= 2; ++attempt) {
         g_p.fi = NFR - 1;
         reuse(secondary, -1);
+        CHECK(history_resets == (secondary ? attempt : 0));
         CHECK(waits == (fail_reset ? 1 : attempt));
         CHECK(resets == (fail_reset ? attempt : 0) && acquires == 0);
         if (fail_reset) {
