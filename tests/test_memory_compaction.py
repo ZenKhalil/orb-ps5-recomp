@@ -116,6 +116,56 @@ int main(int argc,char **argv){
         assert(nblk==MEM_MAX_BLK && blk[0].size==3*PAGE && !decommits);
         assert(!mem_unmap(AS_BASE+PAGE,0) && !decommits);
         assert(!mem_unmap(AS_BASE,PAGE) && nblk==MEM_MAX_BLK && decommits==1);
+    }else if(mode==7){
+        fill(MEM_MAX_BLK,3);
+        u64 a=AS_BASE+PAGE, z=blk[nblk-1].addr+PAGE;
+        assert(!mem_set_attr(a,PAGE,32,1));
+        assert(!mem_set_attr(z,PAGE,32,33));
+        assert(!mem_set_state(a+3,1,MS_NORMAL,0xFFFFFFFFu));
+        assert(!mem_set_state(z,PAGE,0xFFFFFFFFu,PERM_RW));
+        assert(!mem_set_state(a,z-a,MS_NORMAL,PERM_RW));
+        assert(!mem_set_attr(a,z-a,1,32));
+        assert(!mem_set_attr(a,0,32,32));
+        assert(!g_mem_seq && !moved && nblk==MEM_MAX_BLK);
+        assert(query(a).size==3*PAGE && query(z).attr==32);
+    }else if(mode==8){
+        fill(MEM_MAX_BLK,1);
+        int i=nblk/2;
+        u64 a=blk[i].addr;
+        blk[i].ipc=7; blk[i].dev=3;
+        assert(!mem_set_state(a,PAGE,MS_SHARED,PERM_R));
+        assert(!mem_set_attr(a,PAGE,1,33));
+        MemBlock b=query(a);
+        assert(b.state==MS_SHARED && b.perm==PERM_R && b.attr==1);
+        assert(b.ipc==7 && b.dev==3 && b.size==PAGE);
+        assert(g_mem_seq==4 && !moved && nblk==MEM_MAX_BLK);
+        assert(query(a-PAGE).attr==32 && query(a+PAGE).attr==32);
+    }else if(mode==9){
+        fill(3,1);
+        assert(!mem_set_attr(AS_BASE+PAGE,PAGE,32,0));
+        assert(nblk==1 && query(AS_BASE).size==3*PAGE);
+        assert(!mem_set_state(AS_BASE+PAGE,PAGE,MS_SHARED,PERM_R));
+        assert(nblk==3 && query(AS_BASE+PAGE).perm==PERM_R);
+        assert(!mem_set_state(AS_BASE+PAGE,PAGE,MS_NORMAL,PERM_RW));
+        assert(nblk==1 && query(AS_BASE).size==3*PAGE);
+    }else if(mode==10){
+        fill(3,2);
+        blk[2].addr+=2*PAGE;
+        assert(!mem_set_state(AS_BASE+4*PAGE,2*PAGE,MS_SHARED,PERM_R));
+        assert(!mem_set_attr(AS_BASE+8*PAGE,PAGE,32,32));
+        assert(!g_mem_seq && !moved);
+        /* The first block matches, but the next block across a hole changes. */
+        assert(!mem_set_attr(AS_BASE+2*PAGE,5*PAGE,32,32));
+        assert(nblk==4 && query(AS_BASE+4*PAGE).state==MS_FREE);
+        assert(query(AS_BASE+6*PAGE).attr==32 && query(AS_BASE+7*PAGE).attr==0);
+    }else if(mode==11){
+        for(int side=0;side<=2;side+=2){
+            fill(3,1);
+            blk[side].dev=1;
+            assert(!mem_set_attr(AS_BASE+PAGE,PAGE,32,0));
+            assert(nblk==2 && query(AS_BASE+PAGE).size==2*PAGE);
+            assert(query(AS_BASE+side*PAGE).dev==1);
+        }
     }else{
         fill(1,1);
         assert(mem_unmap(AS_BASE,UINT64_MAX)!=0);
@@ -134,9 +184,11 @@ int main(int argc,char **argv){
     return binary
 
 
-@pytest.mark.parametrize("mode", range(7), ids=[
+@pytest.mark.parametrize("mode", range(12), ids=[
     "fragmented-merge", "metadata-and-gaps", "fragmented-unmap", "full-table-edges",
     "interior-hole", "capacity-exhaustion", "range-overflow",
+    "unchanged-full-table", "whole-block-update", "coalesce-both-neighbors",
+    "unchanged-prefix-and-gap", "coalesce-one-neighbor",
 ])
 def test_memory_compaction(memory_probe, mode):
     subprocess.run([memory_probe, str(mode)], check=True, timeout=5)

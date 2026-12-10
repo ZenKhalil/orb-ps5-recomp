@@ -1747,14 +1747,18 @@ static void sparse_detach(void* ctx){
     else i++; } }"""
     if mem_c.count(del_anchor) != 1 or mem_c.count(merge_anchor) != 1:
         raise ValueError("Expected one block deletion and merge implementation")
-    mem_c = mem_c.replace(del_anchor, "").replace(merge_anchor, """static void merge(void){
+    mem_c = mem_c.replace(del_anchor, "").replace(merge_anchor, """static int mergeable(const MemBlock* a,const MemBlock* b){
+  return a->addr+a->size==b->addr && a->state==b->state && a->perm==b->perm &&
+         a->attr==b->attr && a->ipc==b->ipc && a->dev==b->dev;
+}
+
+static void merge(void){
   if(nblk<2) return;
   int out=1;
   for(int i=1;i<nblk;i++){
     MemBlock* a=&blk[out-1];
     const MemBlock* b=&blk[i];
-    if(a->addr+a->size==b->addr && a->state==b->state && a->perm==b->perm &&
-       a->attr==b->attr && a->ipc==b->ipc && a->dev==b->dev){
+    if(mergeable(a,b)){
       a->size+=b->size;
     } else {
       if(out!=i) blk[out]=*b;
@@ -1762,6 +1766,37 @@ static void sparse_detach(void* ctx){
     }
   }
   if(out!=nblk) __atomic_store_n(&nblk,out,__ATOMIC_RELEASE);
+}
+
+/* Under g_memlock, avoid splitting and remerging unchanged ranges. A full
+   table has no room for even a temporary split. Update a whole block in
+   place only if neither neighbor can coalesce with its new metadata. */
+static int try_update_blocks(u64 a,u64 size,u32 state,u32 perm,u32 mask,u32 attr){
+  if(!size || a+size<a) return 1;
+  int first=0,last=nblk;
+  while(first<last){
+    int mid=first+(last-first)/2;
+    if(blk[mid].addr+blk[mid].size<=a) first=mid+1;
+    else last=mid;
+  }
+  for(int i=first;i<nblk && blk[i].addr<a+size;i++){
+    const MemBlock* b=&blk[i];
+    MemBlock next=*b;
+    if(state!=0xFFFFFFFFu) next.state=state;
+    if(perm!=0xFFFFFFFFu) next.perm=perm;
+    next.attr=(b->attr&~mask)|(attr&mask);
+    if(next.state==b->state && next.perm==b->perm && next.attr==b->attr) continue;
+    if(b->addr!=a || b->size!=size ||
+       (i && mergeable(&blk[i-1],&next)) ||
+       (i+1<nblk && mergeable(&next,&blk[i+1]))) return 0;
+    MEM_SEQ_BEGIN();
+    blk[i].state=next.state;
+    blk[i].perm=next.perm;
+    blk[i].attr=next.attr;
+    MEM_SEQ_END();
+    return 1;
+  }
+  return 1;
 }""")
     # Bracket all mutators of blk[]/nblk with MEM_SEQ_BEGIN() / MEM_SEQ_END() under g_memlock
     map_anchor = "  int i=0; while(i<nblk && blk[i].addr<a) i++;\n  MemBlock b={a,s,state,perm,0,0,0}; ins_at(i,b); merge();\n  pm_unlock(&g_memlock); return 0; }"
@@ -1830,7 +1865,9 @@ int mem_unmap_with(u64 a,u64 s,void (*before)(void*),void* ctx){
     assert st_anchor in mem_c, "mem.c mem_set_state anchor missing"
     mem_c = mem_c.replace(
         st_anchor,
-        "  pm_lock(&g_memlock); MEM_SEQ_BEGIN(); split_at(a); split_at(a+s);\n"
+        "  pm_lock(&g_memlock);\n"
+        "  if(try_update_blocks(a,s,state,perm,0,0)){ pm_unlock(&g_memlock); return 0; }\n"
+        "  MEM_SEQ_BEGIN(); split_at(a); split_at(a+s);\n"
         "  for(int i=0;i<nblk;i++){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s){ if(state!=0xFFFFFFFFu) b->state=state; if(perm!=0xFFFFFFFFu) b->perm=perm; } }\n"
         "  merge(); MEM_SEQ_END(); pm_unlock(&g_memlock); return 0; }",
         1,
@@ -1843,7 +1880,9 @@ int mem_unmap_with(u64 a,u64 s,void (*before)(void*),void* ctx){
     assert at_anchor in mem_c, "mem.c mem_set_attr anchor missing"
     mem_c = mem_c.replace(
         at_anchor,
-        "  pm_lock(&g_memlock); MEM_SEQ_BEGIN(); split_at(a); split_at(a+s);\n"
+        "  pm_lock(&g_memlock);\n"
+        "  if(try_update_blocks(a,s,0xFFFFFFFFu,0xFFFFFFFFu,mask,attr)){ pm_unlock(&g_memlock); return 0; }\n"
+        "  MEM_SEQ_BEGIN(); split_at(a); split_at(a+s);\n"
         "  for(int i=0;i<nblk;i++){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s) b->attr=(b->attr&~mask)|(attr&mask); }\n"
         "  merge(); MEM_SEQ_END(); pm_unlock(&g_memlock); return 0; }",
         1,
