@@ -1,0 +1,111 @@
+"""Drive actual AudioOut IPC calls with a single outstanding PCM buffer."""
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+from scripts.build_orbitals_ps5 import DEFAULT_UPSTREAM, stage_runtime_sources
+
+
+@pytest.fixture(scope="module")
+def direct_clock(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+    work = tmp_path_factory.mktemp("port_clock")
+    staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
+    source = (staged / "svc_core.c").read_text()
+    start = source.index("#define AOUT_MAX")
+    end = source.index("static void aout_tick(void){", start)
+    dispatch = source.index("static int audout_obj(", end)
+    (work / "ports.inc").write_text(source[start:end] + source[dispatch:source.index("static SvcObj* aout_new", dispatch)])
+    probe = work / "port.c"
+    probe.write_text(r"""
+#include <assert.h>
+#include <math.h>
+#include "audio.h"
+static u8 memory[32768];
+u8 *g_mem=memory;
+static u64 now, submitted, expected;
+static unsigned room=48000;
+u64 guest_ns(void){ return now; }
+void pm_lock(PMutex *m){}
+void pm_unlock(PMutex *m){}
+void logf_(int l,const char *fmt,...){}
+void kevent_signal(KEvent *e){}
+int buf_in(IpcCtx *c,int i,u64 *b,u64 *n){ *b=64; *n=32; return 1; }
+int buf_out(IpcCtx *c,int i,u64 *b,u64 *n){ *b=128; *n=8; return 1; }
+void out_copy_h(IpcCtx *c,u32 h){ abort(); }
+static u32 ev_handle(KEvent *e){ abort(); }
+static int quiet_ok(SvcObj *o,IpcCtx *c){ abort(); }
+int orbitals_audio_threaded(void){ return 1; }
+unsigned orbitals_audio_room(const void *owner,unsigned limit){ return room; }
+int swr_audio_read_pcm16(u64 address,unsigned frames,unsigned ch,float volume,float *pcm){
+    assert(ch==2 && address==2048+4*submitted);
+    submitted+=frames;
+    return 1;
+}
+void orbitals_audio_submit_source(const void *owner,const float *pcm,unsigned n,u64 end){
+    assert(n && n<=240 && end<=now);
+    expected+=n;
+}
+#include "ports.inc"
+static AudOut port={.channels=2,.volume=1};
+static SvcObj obj={.data=&port};
+static void command(unsigned cmd, u64 tag){
+    IpcCtx c={.cmd=cmd,.raw=(const u8*)&tag,.raw_size=8};
+    assert(!audout_obj(&obj,&c));
+}
+static void append(unsigned frames, u64 tag){
+    submitted=0;
+    gw64(72,2048);
+    gw64(80,frames*4);
+    gw64(88,frames*4);
+    command(3,tag);
+}
+int main(int argc,char **argv){
+    unsigned frames=atoi(argv[1]), delay=atoi(argv[2]), poll_us=atoi(argv[3]);
+    command(1,0);
+    for(unsigned i=1;i<=300;i++){
+        append(frames,i);
+        if(delay && i%25==0 && i<275) now+=delay*1000000ull;
+        while(!port.nrel){
+            now+=poll_us*1000ull;
+            aout_advance(&port,now);
+        }
+        command(5,0);
+        assert(gr64(128)==i && !port.nq && !port.nrel && submitted==frames);
+        assert(expected==port.played && expected==(u64)i*frames);
+    }
+    u64 target=expected*1000000000ull/48000;
+    printf("%llu %llu\n",(unsigned long long)now,(unsigned long long)target);
+    if(now<target || now>target+7500000ull) return 1;
+    /* An idle port and a stopped or flushed one start new playback clocks. */
+    for(unsigned i=0;i<3;i++){
+        if(i==0) now+=1000000000ull;
+        if(i==1){ command(2,0); command(1,0); }
+        if(i==2) command(11,0);
+        append(241,400+i);
+        assert(port.deadline==now+5000000ull);
+        now+=5000000;
+        room=0;
+        assert(!aout_advance(&port,now) && !submitted);
+        room=48000;
+        assert(!aout_advance(&port,now) && submitted==240);
+        now+=5000000;
+        assert(aout_advance(&port,now) && submitted==241);
+        command(5,0);
+    }
+}
+""")
+    binary = work / "port"
+    subprocess.run([cc, "-std=gnu11", "-fshort-wchar", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
+                    "-I", Path(__file__).resolve().parents[1] / "ps5", probe, "-lm", "-o", binary], check=True)
+    return binary
+
+
+@pytest.mark.parametrize("frames", [120, 239, 240, 241, 256, 480, 512, 1024, 1536])
+@pytest.mark.parametrize(("delay", "poll_us"), [(0, 2500), (15, 1000)])
+def test_immediate_requeue_preserves_the_sample_clock(direct_clock, frames, delay, poll_us):
+    subprocess.run([direct_clock, str(frames), str(delay), str(poll_us)], check=True, timeout=5)

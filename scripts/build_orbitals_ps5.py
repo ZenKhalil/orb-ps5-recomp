@@ -1367,6 +1367,30 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         "    if(orbitals_audio_threaded() && orbitals_audio_room(a,0)<SWR_AUDIO_FRAMES) break;\n"
         + port_tick,
     )
+    # A client can append the next buffer as soon as the previous one is
+    # released. Charge only submitted frames, including the tail of a tick.
+    # Preserve the fractional nanosecond and deadline across short refills.
+    direct_clock = {
+        "  u64 deadline, cursor;": "  u32 clock_fraction;\n  u64 deadline, cursor;",
+        "    a->deadline+=5000000ull;\n    if(!a->nq) a->deadline=0;": r"""    u64 elapsed=(u64)used*1000000000ull+a->clock_fraction;
+    a->deadline+=elapsed/48000;
+    a->clock_fraction=(u32)(elapsed%48000);""",
+        "if(a->started && !a->deadline){ extern u64 guest_ns(void); a->deadline=guest_ns()+5000000ull; }":
+            r"""if(a->started && a->nq==1){
+        extern u64 guest_ns(void);
+        u64 now=guest_ns();
+        if(!a->deadline || now>a->deadline+50000000ull){
+          a->clock_fraction=0;
+          a->deadline=now+5000000ull;
+        }
+      }""",
+        "a->started=0; a->deadline=0;": "a->started=0; a->deadline=0; a->clock_fraction=0;",
+        "a->deadline=0; if(any)": "a->deadline=0; a->clock_fraction=0; if(any)",
+    }
+    for old, new in direct_clock.items():
+        if svc_c.count(old) != 1:
+            raise ValueError(f"Expected one direct output clock anchor: {old}")
+        svc_c = svc_c.replace(old, new, 1)
     # The port may run out of real PCM partway through a device tick.
     svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,used,a->deadline);")
     svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")
