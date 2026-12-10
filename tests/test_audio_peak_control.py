@@ -96,6 +96,15 @@ def test_effect_does_not_click_on_the_other_channel(peak_probe, offset):
     assert all(a <= b for a, b in zip(left[onset:], left[onset + 1:]))
 
 
+def test_quiet_channel_recovers_after_an_isolated_effect(peak_probe):
+    # A steady, quieter signal on the left exposes the stereo limiter gain.
+    # Keep the slow release between rapid peaks, then recover more quickly.
+    left = capture(peak_probe, 0)[::2]
+    onset = 720 + 48
+    assert 10_900 < left[onset + 80 * 48] < 11_500
+    assert left[onset + 115 * 48] > 13_500
+
+
 @pytest.mark.parametrize("size", [1, 17, 64, 239])
 def test_rapid_peaks_are_independent_of_block_size(peak_probe, size):
     pcm = capture(peak_probe, 239, size, 1)

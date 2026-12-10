@@ -12,7 +12,7 @@ typedef struct {
     float attack[ORBITALS_LOOKAHEAD];
     double sum;
     float gain;
-    unsigned cursor, filled, lowest;
+    unsigned cursor, filled, lowest, quiet;
     int empty_window;
 } OrbitalsLimiter;
 
@@ -38,8 +38,12 @@ static inline void orbitals_limit(OrbitalsLimiter *s, const float *in, float *ou
             s->gain = 1.f;
             out[2*i] = out[2*i+1] = 0.f;
         } else {
-            /* Release toward unity over 100 ms. Both channels share one gain. */
-            float released = s->gain + (1.f - s->gain) / 4800.f;
+            /* Avoid pumping between closely spaced peaks. After 90 ms
+               below the knee, let quieter material return to unity sooner. */
+            if (s->ceiling[at] < 1.f) s->quiet = 0;
+            else if (s->quiet < 4320) ++s->quiet;
+            float release = s->quiet >= 4320 ? 1920.f : 4800.f; /* 40 or 100 ms */
+            float released = s->gain + (1.f - s->gain) / release;
             float attack = fmaxf(0.f, (float)(s->sum / ORBITALS_LOOKAHEAD));
             s->gain = fminf(s->ceiling[at], fminf(attack, released));
             out[2*i] = s->pcm[at][0] * s->gain;
