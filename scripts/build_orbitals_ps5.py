@@ -379,7 +379,7 @@ g_logf=fopen(p,"w");
             "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
             "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n"
-            "  unsigned buffer_frames,auto_reserve,steady_ticks,start_limit;\n  unsigned reserve,prime;",
+            "  unsigned buffer_frames,auto_reserve,steady_ticks,paired_ticks,start_limit;\n  unsigned reserve,prime;",
         "      q->waiting++;":
             "      if(!q->buffer_frames || !q->catchup_margin || q->count) q->waiting++;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
@@ -406,7 +406,7 @@ g_logf=fopen(p,"w");
         if(q->auto_reserve){
           /* Small writes can take longer to recover from a sustained gap.
              Wait for at most half the startup reserve in that case. */
-          unsigned refill=110*48;
+          unsigned refill=q->auto_reserve>210*48 ? 110*48 : 80*48;
           if(q->since_push>=q->reserve && q->auto_reserve/2>refill)
             refill=q->auto_reserve/2;
           /* The worker can change the startup target on the next tick.
@@ -571,7 +571,7 @@ g_logf=fopen(p,"w");
         margin + "\n  /* Time spent idle before OpenStream is not buffered audio. */\n"
         "  if(on && output_queue.buffer_frames && !output_queue.catchup_margin && !output_queue.primed)\n"
         "    output_queue.waiting=0;\n"
-        "  if(!on) output_queue.auto_reserve=output_queue.steady_ticks=0;\n"
+        "  if(!on) output_queue.auto_reserve=output_queue.steady_ticks=output_queue.paired_ticks=0;\n"
         "  output_queue.catchup_margin=on ? 480u : 0u;\n"
         "  if(on && output_queue.buffer_frames)\n"
         "    output_queue.prime=output_queue.prime_timeout=output_queue.buffer_frames;",
@@ -592,6 +592,7 @@ g_logf=fopen(p,"w");
         "int orbitals_audio_buffered(void);\n"
         "void orbitals_audio_buffer_option(const char* value);\n"
         "void orbitals_audio_size_buffer(unsigned packet_frames);\n"
+        "void orbitals_audio_note_poll(u64 now);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -665,12 +666,15 @@ static void audio_output_worker(void* unused){""",
     int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
                 output_queue.stall_frames && output_queue.recovery_frames;
     int fresh_stall=output_queue.stall_frames>ORBITALS_STALL_WINDOW-4*SWR_AUDIO_FRAMES;
-    audio_adjust_reserve(&output_queue,now-last_render);
+    audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
     int buffered=output_queue.buffer_frames && output_queue.catchup_margin;
     int priming=!output_queue.primed || !queued;
-    unsigned empty_tail=starved ? SWR_AUDIO_FRAMES : mixer_empty_tail(primary_only);""",
+    /* Auto has already counted the refill pause. Replacing it with
+       PCM here can drain the new reserve and restart the device fade. */
+    unsigned empty_tail=output_queue.auto_reserve ? 0 :
+                        starved ? SWR_AUDIO_FRAMES : mixer_empty_tail(primary_only);""",
         "swr_aq_free(&output_queue);":
             "while(audio_sources) free_source(&audio_sources); swr_aq_free(&output_queue);",
         submit + "{": submit + "{\n  orbitals_audio_submit_source(NULL,samples,frames,sample_end);\n}\n"
@@ -707,6 +711,23 @@ enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE };
 static unsigned requested_buffer=ORBITALS_DEFAULT_BUFFER;
 static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
 static int requested_dialogue=1;
+static int audio_fast_poll;
+static unsigned paired_floor;
+/* Only the system mixer clock writes these counters. A second poll
+   between ticks lets it drain another late guest packet before the
+   next 5 ms deadline. Require a full second of reliable service. */
+void orbitals_audio_note_poll(u64 now){
+  static u64 last;
+  static unsigned consecutive;
+  if(last && now>last && now-last<3750000ull){
+    if(consecutive<400 && ++consecutive==400)
+      __atomic_store_n(&audio_fast_poll,1,__ATOMIC_RELAXED);
+  }else if(consecutive){
+    if(consecutive==400) __atomic_store_n(&audio_fast_poll,0,__ATOMIC_RELAXED);
+    consecutive=0;
+  }
+  last=now;
+}
 int orbitals_audio_buffered(void){
   return __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED)!=0;
 }
@@ -733,12 +754,17 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
   unsigned frames=stable ? ORBITALS_STABLE_BUFFER : ORBITALS_DEFAULT_BUFFER;
   if(packet_frames<640) frames=290u*48u;
   else if(packet_frames<3*SWR_AUDIO_FRAMES) frames=(stable ? 210u : 205u)*48u;
-  else if(!stable && packet_frames<4*SWR_AUDIO_FRAMES) frames=165u*48u;
-  else if(!stable && packet_frames>=6*SWR_AUDIO_FRAMES) frames=155u*48u;
+  else if(!stable && packet_frames<4*SWR_AUDIO_FRAMES) frames=170u*48u;
+  else if(!stable && packet_frames>=6*SWR_AUDIO_FRAMES) frames=150u*48u;
   pm_lock(&queue_lock);
   if(output_queue.buffer_frames && output_queue.catchup_margin){
     output_queue.auto_reserve=stable ? 0 : frames;
-    output_queue.steady_ticks=0;
+    /* Concurrent sources cannot borrow one another's ready samples.
+       Smaller writes need more recovery time after a missed deadline. */
+    paired_floor=(packet_frames<3*SWR_AUDIO_FRAMES ? 165u :
+                  packet_frames<4*SWR_AUDIO_FRAMES ? 150u :
+                  packet_frames<6*SWR_AUDIO_FRAMES ? 140u : 130u)*48u;
+    output_queue.steady_ticks=output_queue.paired_ticks=0;
     __atomic_store_n(&output_queue.buffer_frames,frames,__ATOMIC_RELAXED);
     output_queue.prime=output_queue.prime_timeout=frames;
   }
@@ -748,17 +774,27 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
 /* Called under queue_lock. Release spare delay only after five seconds
    of uninterrupted supply. Move the target with the real queue depth
    so catch-up stays within the existing 0.1% clock correction. */
-static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed){
+static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
   if(!q->auto_reserve || !q->catchup_margin) return;
   unsigned target=q->buffer_frames;
+  if(primary_only) q->paired_ticks=0;
+  else if(q->paired_ticks<200) ++q->paired_ticks;
   if(!q->primed || elapsed>=15000000ull || q->since_push>=3*SWR_AUDIO_FRAMES){
     q->steady_ticks=0;
     target=q->auto_reserve;
   }else if(q->steady_ticks<1000){
     ++q->steady_ticks;
-  }else if(target>7*SWR_AUDIO_FRAMES/2 && q->count<=target+3*SWR_AUDIO_FRAMES){
-    /* Keep 17.5 ms in software in addition to the device queue. */
-    --target;
+  }else if(q->count<=target+3*SWR_AUDIO_FRAMES){
+    /* A gap in one stream while another plays through would shift their
+       relative timing. Keep more lead while both are active, without
+       pausing an already running stream when an effect joins. */
+    unsigned floor=7*SWR_AUDIO_FRAMES/2;
+    if(!primary_only)
+      floor=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) ? paired_floor : q->auto_reserve;
+    /* A one-shot should not raise the target. For sustained overlap,
+       rebuild missing lead at the same bounded clock correction. */
+    if(target<floor && q->paired_ticks>=200) target=floor;
+    else if(target>floor) --target;
   }
   if(target!=q->buffer_frames){
     __atomic_store_n(&q->buffer_frames,target,__ATOMIC_RELAXED);
@@ -1414,7 +1450,8 @@ static void smx_retry_small(void){
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
         # poll still services at most eight ticks. Rebase after a long pause.
-        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!round && g_smx_deadline && now>g_smx_deadline){
+        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!round && orbitals_audio_threaded()) orbitals_audio_note_poll(now);
+    if(!round && g_smx_deadline && now>g_smx_deadline){
       u64 delay=now-g_smx_deadline;
       if(delay>__atomic_load_n(&smx_max_late_ns,__ATOMIC_RELAXED))
         __atomic_store_n(&smx_max_late_ns,delay,__ATOMIC_RELAXED);

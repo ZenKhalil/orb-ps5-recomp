@@ -64,7 +64,7 @@ static void produce(void){
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(next_write%100000000==5000000) gap=rng()%(gap_ticks+1);
     if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
-        (tick%20>=gap && (secondary!=2 || tick%200>=19))) && sent<due &&
+        (tick%20>=gap && (secondary<2 || tick%200>=19))) && sent<due &&
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
         previous_event=events;
         unsigned w=gr32(stream.buf+4100);
@@ -79,7 +79,7 @@ static void produce(void){
     }
     if(busy_log) aout_tick();
     smx_tick();
-    if(secondary && tick>=300 && next_write%5000000==0){
+    if(secondary && secondary!=3 && tick>=300 && next_write%5000000==0){
         float right[480]={0};
         for(unsigned i=0;i<240;i++) right[2*i+1]=.25f;
         if(swr_aq_push(source_queue(&secondary),right,240)!=240) exit(20);
@@ -142,7 +142,7 @@ static void drain(void){
     if(next_drain>=3000000000ull){
         late_missed+=256-consumed;
         for(unsigned i=0;i<256;i++) if(!pcm[i*2]) late_zeros++;
-        if(secondary) for(unsigned i=0;i<256;i++)
+        if(secondary && secondary!=3) for(unsigned i=0;i<256;i++)
             if(pcm[i*2+1]<(secondary==2 ? 8191 : 1)) exit(21);
     }
     if(before>peak_depth) peak_depth=before;
@@ -187,6 +187,31 @@ void plat_sleep_ns(i64 ns){
 
 int main(int argc,char **argv){
     if(argc==1) return orbitals_audio_trace_enabled();
+    if(argc==2 && !strcmp(argv[1],"overlap")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 57;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(1024);
+        q->primed=1;
+        q->steady_ticks=1000;
+        q->count=q->buffer_frames=q->prime=q->prime_timeout=840;
+        for(int i=1;i<=401;i++) orbitals_audio_note_poll(i*2500000ull);
+        /* One short effect must not commit the next scene to high delay. */
+        for(int i=0;i<199;i++) audio_adjust_reserve(q,5000000,0);
+        if(q->buffer_frames!=840) return 58;
+        audio_adjust_reserve(q,5000000,1);
+        for(int i=0;i<200;i++) audio_adjust_reserve(q,5000000,0);
+        if(q->buffer_frames!=140*48) return 59;
+        /* Lose the intermediate poll, then let the second input finish. */
+        orbitals_audio_note_poll(403*2500000ull);
+        audio_adjust_reserve(q,5000000,0);
+        if(q->buffer_frames!=q->auto_reserve) return 60;
+        for(int i=0;i<10000;i++) audio_adjust_reserve(q,5000000,1);
+        if(q->buffer_frames!=840 || !q->primed) return 61;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==5 && !strcmp(argv[1],"effect")){
         unsigned depth=atoi(argv[2]), first=atoi(argv[3]), continuous=atoi(argv[4]);
         float primary[480]={0}, effect[480]={0}, block[480];
@@ -202,7 +227,7 @@ int main(int argc,char **argv){
         for(unsigned i=0;i<depth;i++) swr_aq_push(q,primary,240);
         /* The worker wakes late. Its target grows, but the sound that's
            actually queued is still only a few blocks ahead. */
-        audio_adjust_reserve(q,20000000);
+        audio_adjust_reserve(q,20000000,1);
         for(unsigned i=0;i<240;i++) primary[2*i]=effect[2*i+1]=.25f;
         int left=-1, right=-1;
         for(unsigned tick=0;tick<(continuous ? 80 : 480);tick++){
@@ -248,7 +273,7 @@ int main(int argc,char **argv){
             q->buffer_frames=q->prime=q->prime_timeout=840;
             q->consumed=q->accepted=2000;
             for(int i=0;i<5;i++){
-                audio_adjust_reserve(q,5000000);
+                audio_adjust_reserve(q,5000000,!secondary_active());
                 render_sources(block,0);
             }
             if(q->primed || q->prime_timeout!=q->auto_reserve) return 53;
@@ -256,7 +281,7 @@ int main(int argc,char **argv){
         unsigned elapsed=0;
         while(!q->primed && elapsed<350){
             if(swr_aq_push(q,pcm,240)!=240) return 54;
-            audio_adjust_reserve(q,5000000);
+            audio_adjust_reserve(q,5000000,!secondary_active());
             render_sources(block,0);
             elapsed+=5;
         }
@@ -434,6 +459,10 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
 
 
+def test_reserve_follows_overlap_and_service_cadence(device_clock):
+    subprocess.run([device_clock, "overlap"], check=True, timeout=5)
+
+
 def test_active_secondary_does_not_shorten_primary_startup(device_clock):
     raw = subprocess.check_output([device_clock, "reserve", "join"], text=True, timeout=5)
     elapsed, target = map(int, raw.split())
@@ -477,7 +506,7 @@ def test_effect_starts_with_its_primary_packet(device_clock, depth, first, conti
 @pytest.mark.parametrize("poll_us,option", [(2500, "default"), (5000, "auto"), (5000, "300")])
 def test_buffered_voice_timing(device_clock, worker, ppm, packet, gap, seed, marker,
                                poll_us, option):
-    buffer_ms = {512: 290, 768: 165, 960: 160, 1024: 160, 1536: 155}[packet]
+    buffer_ms = {512: 290, 768: 170, 960: 160, 1024: 160, 1536: 150}[packet]
     if option == "300":
         buffer_ms = 300
     args = [worker, ppm, packet, gap // 5, seed, 0, 60, marker, 0, 3, option, poll_us]
@@ -548,13 +577,26 @@ def test_clean_stream_tracks_device_drift(device_clock, packet, ppm):
 
 
 @pytest.mark.parametrize("packet", [512, 1024, 1536])
-def test_auto_recovers_from_late_stalls_without_repeated_dropouts(device_clock, packet):
-    # After six clean minutes the small reserve cannot cover an unexpected
-    # 95 ms interruption. Check both channels for the rest of the scene.
-    args = [33, 222, packet, 14, 413416815, 0, 420, 0, 2, 3, "auto", 2500, 0, 0, packet, 380]
+@pytest.mark.parametrize("poll_us", [2500, 5000])
+def test_overlapping_streams_survive_late_stalls(device_clock, packet, poll_us):
+    # Six clean minutes must not let a subsequent primary stall move the
+    # first stream out of sync with the continuously playing second one.
+    args = [33, 222, packet, 14, 413416815, 0, 420, 0, 2, 3, "auto", poll_us, 0, 0, packet, 380]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
     _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert missed == short == onset == zeros == fades == 0
+
+
+@pytest.mark.parametrize("packet", [512, 960, 1024, 1280, 1536])
+@pytest.mark.parametrize("poll_us", [2500, 5000])
+def test_single_source_refill_does_not_replay_the_fade(device_clock, packet, poll_us):
+    # Mode 3 injects the same 95 ms pauses without the independent right
+    # source. This also exercises the worker's handling of empty padding.
+    args = [21, -79, packet, 14, 733489070, 0, 188, 0, 3, 3, "auto", poll_us, 0, 0, packet, 150, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert missed == short == onset == 0
+    assert breaks <= 1 and step <= 35
     assert zeros <= fades <= 200 * 48
 
 
@@ -576,8 +618,7 @@ def test_stall_during_buffer_reduction_does_not_pulse(
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
     breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert onset == missed == short == 0
-    assert breaks <= 1 and step <= 35
-    assert zeros <= fades <= 230 * 48
+    assert breaks == step == zeros == fades == 0
 
 
 def test_recover_all_frames_after_overlapping_short_writes(device_clock):
@@ -587,14 +628,14 @@ def test_recover_all_frames_after_overlapping_short_writes(device_clock):
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
     breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert onset == missed == short == 0
-    assert breaks <= 2 and step <= 35
-    assert zeros <= fades <= 370 * 48
+    assert breaks <= 1 and step <= 35
+    assert zeros <= fades <= 150 * 48
 
 
 @pytest.mark.parametrize("worker,ppm,packet,seed,depth_ms", [
     (35, -218, 512, 101297, 290), (35, 0, 512, 101297, 290),
     (35, 190, 512, 101297, 290), (33, 0, 1024, 49711, 160),
-    (33, 222, 1536, 413416815, 155),
+    (33, 222, 1536, 413416815, 150),
     (17, 134, 1024, 401392898, 160),
     (29, 203, 640, 538090878, 205),
 ])
@@ -664,7 +705,7 @@ def test_clock_change_during_repeated_pauses(device_clock, packet, option, depth
 
 @pytest.mark.parametrize("packet,capacity,poll_us,skip,depth_ms", [
     (512, 1536, 5000, 0, 290), (512, 1536, 2500, 100, 290),
-    (512, 1536, 2500, 0, 290), (768, 1536, 2500, 0, 165),
+    (512, 1536, 2500, 0, 290), (768, 1536, 2500, 0, 170),
     (1024, 1536, 5000, 0, 160), (1024, 1280, 5000, 0, 160),
 ])
 def test_packet_size_can_be_smaller_than_ring(device_clock, packet, capacity, poll_us, skip, depth_ms):
@@ -680,8 +721,8 @@ def test_packet_size_can_be_smaller_than_ring(device_clock, packet, capacity, po
 
 
 @pytest.mark.parametrize("option,expected", [
-    ("0", 0), ("40", 40), ("95", 95), ("300", 300), ("-1", 155), ("stable", 170),
-    ("301", 155), ("40ms", 155), ("", 155), ("999999999999999999999", 155),
+    ("0", 0), ("40", 40), ("95", 95), ("300", 300), ("-1", 150), ("stable", 170),
+    ("301", 150), ("40ms", 150), ("", 150), ("999999999999999999999", 150),
 ])
 def test_buffer_setting(device_clock, option, expected):
     args = [0, 0, 1536, 0, 7, 0, 5, 0, 0, 3, option, 2500]
@@ -720,7 +761,7 @@ def test_small_ring_survives_intermittent_missed_polls(device_clock, worker, ppm
 
 @pytest.mark.parametrize("packet,option,slow,recovered", [
     (512, "auto", 290, 290), (1024, "auto", 160, 160),
-    (1536, "auto", 155, 155), (512, "125", 125, 125),
+    (1536, "auto", 150, 150), (512, "125", 125, 125),
 ])
 def test_live_target_recovers_without_restarting_audio(device_clock, packet, option, slow, recovered):
     # Drop the intermediate poll for two minutes, then return to full cadence.

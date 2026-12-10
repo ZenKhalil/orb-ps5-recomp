@@ -24,11 +24,13 @@ The defaults also apply to existing installs. To change them, edit `/data/orbita
 
 | Setting | What it does |
 | --- | --- |
-| `audio_buffer_ms=auto` | Starts with 155–290 ms in the mixer, depending on how much audio the game supplies per write. After five seconds of steady playback the mixer gradually reduces the reserve toward 17.5 ms. The output device adds about 40 ms. Late writes or a delayed worker restore the higher target. |
+| `audio_buffer_ms=auto` | Starts with 150–290 ms in the mixer, depending on how much audio the game supplies per write. After five seconds of steady playback with one stream, the mixer gradually reduces the reserve toward 17.5 ms. The output device adds about 40 ms. Late writes or a delayed worker restore the higher target. |
 | `audio_buffer_ms=stable` | Use this instead of `auto` if sound repeatedly cuts out during heavy action. The mixer reserves 170 ms for large writes, 210 ms for medium writes and 290 ms for small writes. Speech and effects can arrive later than the picture. |
 | `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
 
-Automatic mode limits playback speed adjustments to 0.1%. It can take several minutes to reduce the initial delay, so voices can lag behind the picture at first. If a sudden stall exhausts the reduced reserve, playback may pause briefly while the queue refills. Use `stable` to keep the larger reserve.
+When two streams play together, automatic mode keeps more audio ready so a late write on one stream is less likely to put it out of sync with the other. The mixer targets 130–165 ms during sustained overlap and can keep the full startup reserve if it runs less often. Short effects can join without making the first stream wait.
+
+Automatic mode limits playback speed adjustments to 0.1%. It can take several minutes to change the reserve, so voices can lag behind the picture. If a sudden stall exhausts the available audio, playback may pause briefly while the queue refills. Use `stable` to keep the larger reserve.
 
 For a shorter delay from startup, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
