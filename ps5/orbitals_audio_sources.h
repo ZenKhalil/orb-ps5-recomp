@@ -129,6 +129,7 @@ static unsigned render_sources(float *pcm, int smooth) {
         q->prime = output_queue.prime;
         q->prime_timeout = output_queue.prime_timeout;
         q->buffer_frames = output_queue.buffer_frames;
+        q->auto_reserve = output_queue.auto_reserve;
         q->reserve = output_queue.reserve;
         q->catchup_margin = output_queue.catchup_margin;
         float block[SWR_AUDIO_FRAMES * 2];

@@ -1,5 +1,6 @@
 """Run the staged 5 ms worker against a separately paced PS5 device ring."""
 
+import itertools
 import os
 import shutil
 import subprocess
@@ -41,7 +42,9 @@ static unsigned busy_log, log_calls;
 static unsigned peak_depth, stall_ms, duration, recovery;
 static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
-static unsigned marker, begin, end, secondary;
+static unsigned marker, begin, end, secondary, warmup;
+static unsigned count_breaks, breaks, in_fade, max_step;
+static int last_level=8192;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
 static unsigned skip_percent, skip_until, mid_buffer, jitter=8213;
@@ -60,7 +63,7 @@ static void produce(void){
     static unsigned gap;
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(next_write%100000000==5000000) gap=rng()%(gap_ticks+1);
-    if((tick<400 || tick>=(duration-recovery)*200 ||
+    if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
         (tick%20>=gap && (secondary!=2 || tick%200>=19))) && sent<due &&
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
         previous_event=events;
@@ -108,7 +111,8 @@ static void drain(void){
     int16_t pcm[256*2];
     if(skip_until && next_drain>=5000000000ull && next_drain<6000000000ull)
         mid_buffer=output_queue.buffer_frames;
-    if(skip_percent && (output_queue.rate<.99899 || output_queue.rate>1.00101)) exit(46);
+    if((skip_percent || output_queue.auto_reserve) &&
+       (output_queue.rate<.99899 || output_queue.rate>1.00101)) exit(46);
     unsigned before=ring_avail();
     ring_drain(pcm,256);
     if(marker) for(unsigned i=0;i<256;i++){
@@ -120,7 +124,19 @@ static void drain(void){
     if(next_drain>=100000000ull) missed+=256-consumed;
     /* A short fade can attenuate a word without ever reaching zero. */
     if(next_drain>=2000000000ull)
-        for(unsigned i=0;i<256;i++) if(pcm[i*2]<8191) ++faded;
+        for(unsigned i=0;i<256;i++){
+            if(count_breaks){
+                unsigned step=abs(last_level-pcm[i*2]);
+                if(step>max_step) max_step=step;
+                last_level=pcm[i*2];
+                if(pcm[i*2]<8191 && !in_fade) ++breaks;
+                in_fade=pcm[i*2]<8191;
+            }
+            if(pcm[i*2]>=8191) continue;
+            if(warmup && (next_drain<warmup*1000000000ull ||
+                          (!count_breaks && next_drain>warmup*1000000000ull+300000000ull))) exit(50);
+            ++faded;
+        }
     if(next_drain>=2000000000ull && next_drain<3000000000ull)
         for(unsigned i=0;i<256;i++) if(!pcm[i*2]) ++onset_zeros;
     if(next_drain>=3000000000ull){
@@ -297,6 +313,11 @@ int main(int argc,char **argv){
         if(argc>=6) seed=atoi(argv[5]);
         stream.cap=(argc>=16 ? (unsigned)atoi(argv[15]) : packet)+1;
         if(stream.cap<=packet || stream.data+8ull*stream.cap>sizeof memory) return 49;
+        if(argc>=17){
+            warmup=atoi(argv[16]);
+            next_stall=warmup*1000000000ull;
+            count_breaks=argc>=18 && atoi(argv[17]);
+        }
         g_smx=&stream;
     }
     AudOut port={0};
@@ -309,6 +330,7 @@ int main(int argc,char **argv){
         if(!begin || end<=begin) return 18;
         printf("%u ",end-begin);
     }
+    if(count_breaks) printf("%u %u ",breaks,max_step);
     if(skip_until) printf("%u ",mid_buffer);
     if(argc>=12) printf("%u %u %u %u ",begin, onset_zeros, output_queue.buffer_frames, faded);
     if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
@@ -348,15 +370,16 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
 @pytest.mark.parametrize("poll_us,option", [(2500, "default"), (5000, "auto"), (5000, "300")])
 def test_buffered_voice_timing(device_clock, worker, ppm, packet, gap, seed, marker,
                                poll_us, option):
-    buffer_ms = 195 if packet < 640 else 120 if packet < 720 else 105 if packet < 960 else 85
+    buffer_ms = {512: 290, 768: 165, 960: 160, 1024: 160, 1536: 155}[packet]
     if option == "300":
         buffer_ms = 300
-    elif poll_us == 5000 and packet < 640:
-        buffer_ms = 290
     args = [worker, ppm, packet, gap // 5, seed, 0, 60, marker, 0, 3, option, poll_us]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     interval, start, onset, depth, fades, _, _, missed, short, zeros, peak, queued = map(int, raw.split())
-    assert depth == buffer_ms * 48
+    if gap or option == "300":
+        assert depth == buffer_ms * 48
+    else:
+        assert 0 < depth < buffer_ms * 48
     assert 0 < start - marker <= (buffer_ms + 65) * 48
     assert abs(interval - 12000) <= 24
     assert onset == zeros == short == missed == fades == 0
@@ -377,9 +400,11 @@ def test_last_thirty_frames_arrive_before_device_needs_them(device_clock):
 
 @pytest.mark.parametrize("packet,limit_ms", [(512, 245), (640, 170), (768, 160),
                                               (960, 135), (1024, 135), (1536, 135)])
-def test_idle_output_latency_at_the_device(device_clock, packet, limit_ms):
+def test_fixed_output_latency_at_the_device(device_clock, packet, limit_ms):
     # Measure the emitted marker, including the mixer, limiter and device.
-    args = [0, 0, packet, 0, 101297, 0, 10, 96000, 0, 3, "auto", 2500]
+    # Preserve the previous startup budgets when explicitly selected.
+    fixed_ms = 195 if packet < 640 else 120 if packet < 720 else 105 if packet < 960 else 85
+    args = [0, 0, packet, 0, 101297, 0, 10, 96000, 0, 3, fixed_ms, 2500]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     interval, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert 0 < start - 96000 <= limit_ms * 48
@@ -387,12 +412,84 @@ def test_idle_output_latency_at_the_device(device_clock, packet, limit_ms):
     assert onset == fades == missed == short == zeros == 0
 
 
+@pytest.mark.parametrize("packet,limit_ms", [
+    (512, 340), (640, 255), (768, 215), (960, 210), (1024, 210), (1536, 205),
+])
+@pytest.mark.parametrize("seconds", [2, 360])
+def test_auto_latency_at_startup_and_after_clean_playback(device_clock, packet, limit_ms, seconds):
+    marker = seconds * 48000
+    args = [0, 0, packet, 0, 101297, 0, seconds + 4, marker, 0, 3, "auto", 2500]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert 0 < start - marker <= (limit_ms if seconds == 2 else 65) * 48
+    if seconds == 360:
+        assert depth == 840
+    assert abs(interval - 12000) <= 24
+    assert onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,ppm", [(512, -250), (640, 250), (1024, 700), (1536, -500)])
+def test_clean_stream_tracks_device_drift(device_clock, packet, ppm):
+    marker = 480 * 48000
+    args = [0, ppm, packet, 0, 7, 0, 484, marker, 0, 3, "auto", 2500]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    interval, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    rate = 1 + ppm / 1_000_000
+    assert 0 < start / rate - marker <= 75 * 48
+    assert abs(interval / rate - 12000) <= 24
+    assert onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+def test_auto_recovers_from_late_stalls_without_repeated_dropouts(device_clock, packet):
+    # After six clean minutes the small reserve cannot cover an unexpected
+    # 95 ms interruption. Check both channels for the rest of the scene.
+    args = [33, 222, packet, 14, 413416815, 0, 420, 0, 2, 3, "auto", 2500, 0, 0, packet, 380]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert missed == short == onset == 0
+    assert zeros <= fades <= 200 * 48
+
+
+@pytest.mark.parametrize("packet,poll_us,worker,ppm,seed,warmup", [
+    (512, 5000, 33, 222, 413416815, 150),
+    (512, 5000, 33, 222, 413416815, 220),
+    (512, 5000, 35, 0, 101297, 220),
+    (640, 2500, 33, 222, 413416815, 90),
+    (640, 2500, 21, -79, 733489070, 90),
+    (640, 5000, 33, 222, 413416815, 90),
+    (960, 5000, 35, 0, 101297, 30),
+    (1024, 5000, 33, 222, 413416815, 30),
+    (1024, 5000, 35, 0, 101297, 30),
+])
+def test_stall_during_buffer_reduction_does_not_pulse(
+        device_clock, packet, poll_us, worker, ppm, seed, warmup):
+    args = [worker, ppm, packet, 14, seed, 0, warmup + 38, 0, 2, 3,
+            "auto", poll_us, 0, 0, packet, warmup, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= fades <= 230 * 48
+
+
+def test_recover_all_frames_after_overlapping_short_writes(device_clock):
+    # The primary producer falls over 430 ms behind in two bursts. Check
+    # frame accounting at the end as well as the uninterrupted second input.
+    args = [21, -79, 512, 14, 733489070, 0, 258, 0, 2, 3, "auto", 5000, 0, 0, 512, 220, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 2 and step <= 35
+    assert zeros <= fades <= 370 * 48
+
+
 @pytest.mark.parametrize("worker,ppm,packet,seed,depth_ms", [
-    (35, -218, 512, 101297, 195), (35, 0, 512, 101297, 195),
-    (35, 190, 512, 101297, 195), (33, 0, 1024, 49711, 85),
-    (33, 222, 1536, 413416815, 85),
-    (17, 134, 1024, 401392898, 85),
-    (29, 203, 640, 538090878, 120),
+    (35, -218, 512, 101297, 290), (35, 0, 512, 101297, 290),
+    (35, 190, 512, 101297, 290), (33, 0, 1024, 49711, 160),
+    (33, 222, 1536, 413416815, 155),
+    (17, 134, 1024, 401392898, 160),
+    (29, 203, 640, 538090878, 205),
 ])
 @pytest.mark.parametrize("poll_us", [2500, 5000])
 def test_secondary_playback_continues_during_producer_stalls(
@@ -403,21 +500,34 @@ def test_secondary_playback_continues_during_producer_stalls(
             0, 1, 3, "default", poll_us]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     _, _, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
-    assert depth == (290 if packet == 512 and poll_us == 5000 else depth_ms) * 48
+    assert depth == depth_ms * 48
     assert fades == missed == short == zeros == 0
 
 
-@pytest.mark.parametrize("worker,ppm,packet,seed,poll_us", [
-    (33, 222, 1536, 413416815, 5000), (27, 100, 1024, 101297, 2500),
-])
-def test_primary_pause_does_not_fade_a_continuous_source(
-        device_clock, worker, ppm, packet, seed, poll_us):
+def repeated_pause_cases():
+    # Eight previously observed timing combinations plus a sweep of
+    # worker delays, clock drift, packet sizes and random stall schedules.
+    yield from [
+        (33, 222, 1536, 70, 413416815), (33, 0, 1024, 70, 49711),
+        (23, -42, 512, 70, 1045519048), (35, 0, 512, 65, 101297),
+        (34, 55, 960, 70, 636582175), (33, 219, 768, 25, 108699885),
+        (30, 242, 1536, 55, 94056975), (23, 100, 1024, 70, 49711),
+    ]
+    yield from itertools.product(
+        (18, 27, 33, 35), (-100, 100), (512, 1024, 1536), (70,), (49711, 101297, 854193),
+    )
+
+
+@pytest.mark.parametrize("poll_us", [2500, 5000])
+@pytest.mark.parametrize("worker,ppm,packet,gap_ms,seed", list(repeated_pause_cases()))
+def test_auto_keeps_both_sources_continuous_during_repeated_pauses(
+        device_clock, worker, ppm, packet, gap_ms, seed, poll_us):
     # Withhold the left input for 95 ms every second. The right source
     # stays available throughout. The probe checks every right sample.
-    args = [worker, ppm, packet, 14, seed, 0, 60, 0, 2, 3, "auto", poll_us]
+    args = [worker, ppm, packet, gap_ms // 5, seed, 0, 60, 0, 2, 3, "auto", poll_us]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
-    _, _, _, _, _, _, missed, short, _, _, _ = map(int, raw.split())
-    assert missed == short == 0
+    _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("packet,poll_us,depth_ms", [
@@ -432,10 +542,13 @@ def test_stable_buffer_covers_repeated_primary_pauses(device_clock, packet, poll
     assert onset == fades == missed == short == zeros == 0
 
 
-@pytest.mark.parametrize("packet,depth_ms", [(512, 290), (640, 210), (1024, 170)])
-def test_stable_buffer_survives_a_clock_change_during_repeated_pauses(device_clock, packet, depth_ms):
+@pytest.mark.parametrize("packet,option,depth_ms", [
+    (512, "stable", 290), (640, "stable", 210), (1024, "stable", 170),
+    (512, "auto", 290), (640, "auto", 205), (1024, "auto", 160),
+])
+def test_clock_change_during_repeated_pauses(device_clock, packet, option, depth_ms):
     # Poll every 2.5 ms for the first two seconds and every 5 ms thereafter.
-    args = [21, -79, packet, 14, 733489070, 0, 60, 0, 2, 3, "stable", 2500, 100]
+    args = [21, -79, packet, 14, 733489070, 0, 60, 0, 2, 3, option, 2500, 100]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     _, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert depth == depth_ms * 48
@@ -444,8 +557,8 @@ def test_stable_buffer_survives_a_clock_change_during_repeated_pauses(device_clo
 
 @pytest.mark.parametrize("packet,capacity,poll_us,skip,depth_ms", [
     (512, 1536, 5000, 0, 290), (512, 1536, 2500, 100, 290),
-    (512, 1536, 2500, 0, 195), (768, 1536, 2500, 0, 105),
-    (1024, 1536, 5000, 0, 85), (1024, 1280, 5000, 0, 85),
+    (512, 1536, 2500, 0, 290), (768, 1536, 2500, 0, 165),
+    (1024, 1536, 5000, 0, 160), (1024, 1280, 5000, 0, 160),
 ])
 def test_packet_size_can_be_smaller_than_ring(device_clock, packet, capacity, poll_us, skip, depth_ms):
     # Unread frames are not new writes. A partially filled ring may
@@ -460,8 +573,8 @@ def test_packet_size_can_be_smaller_than_ring(device_clock, packet, capacity, po
 
 
 @pytest.mark.parametrize("option,expected", [
-    ("0", 0), ("40", 40), ("95", 95), ("300", 300), ("-1", 85), ("stable", 170),
-    ("301", 85), ("40ms", 85), ("", 85), ("999999999999999999999", 85),
+    ("0", 0), ("40", 40), ("95", 95), ("300", 300), ("-1", 155), ("stable", 170),
+    ("301", 155), ("40ms", 155), ("", 155), ("999999999999999999999", 155),
 ])
 def test_buffer_setting(device_clock, option, expected):
     args = [0, 0, 1536, 0, 7, 0, 5, 0, 0, 3, option, 2500]
@@ -492,15 +605,15 @@ def test_small_ring_survives_intermittent_missed_polls(device_clock, worker, ppm
     args = [worker, ppm, 512, 14, seed, 0, seconds, 96000, 0, 3, "auto", 2500, skip]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15)
     interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
-    assert depth == (290 if skip == 100 else 195) * 48
-    assert 0 < start - 96000 <= 245 * 48
+    assert depth == 290 * 48
+    assert 0 < start - 96000 <= 340 * 48
     assert abs(interval - 12000) <= 24
     assert onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("packet,option,slow,recovered", [
-    (512, "auto", 290, 195), (1024, "auto", 85, 85),
-    (1536, "auto", 85, 85), (512, "125", 125, 125),
+    (512, "auto", 290, 290), (1024, "auto", 160, 160),
+    (1536, "auto", 155, 155), (512, "125", 125, 125),
 ])
 def test_live_target_recovers_without_restarting_audio(device_clock, packet, option, slow, recovered):
     # Drop the intermediate poll for two minutes, then return to full cadence.

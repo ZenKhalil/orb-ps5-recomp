@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
         worker(NULL);
         return 0;
     }
-    if (!orbitals_audio_dialogue_enabled() || output_queue.buffer_frames != 85*48u) return 9;
+    if (!orbitals_audio_dialogue_enabled() || output_queue.buffer_frames != 160*48u) return 9;
     if (worker) {
         worker(NULL);
     } else {

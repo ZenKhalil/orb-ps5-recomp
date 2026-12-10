@@ -52,7 +52,7 @@ void orbitals_hud_note_audio_underruns(uint64_t count) {}
 /* Synchronous fallback mixes multiple streams before releasing the lock. */
 int orbitals_audio_threaded(void) { return 0; }
 int orbitals_audio_buffered(void) { abort(); }
-void orbitals_audio_size_buffer(unsigned frames,int coarse) { abort(); }
+void orbitals_audio_size_buffer(unsigned frames) { abort(); }
 unsigned orbitals_audio_room(const void *o, unsigned n) { abort(); }
 void orbitals_audio_submit_source(const void *o, const float *p, unsigned n, u64 end) { abort(); }
 
