@@ -391,9 +391,11 @@ g_logf=fopen(p,"w");
     if all(audio_c.count(old) == 1 for old in port_recovery):
         for old, new in port_recovery.items():
             audio_c = audio_c.replace(old, new, 1)
+    # Allow catch-up writes to rebuild the device queue after late wakes.
+    # This is a high-water mark, not the device's startup threshold.
     audio_c = audio_c.replace(
         "while(sdl.queued(device)>48000*4/20 && !audio_stopping()) plat_sleep_ns(1000000);",
-        "while(orbitals_audio_ps5_queued_bytes()>48000*4/50 && !audio_stopping()) plat_sleep_ns(1000000);",
+        "while(orbitals_audio_ps5_queued_bytes()>48000*4/25 && !audio_stopping()) plat_sleep_ns(1000000);",
         1,
     )
     audio_c = audio_c.replace(
@@ -448,6 +450,13 @@ g_logf=fopen(p,"w");
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
+        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* If a late wake drained the device, move one extra buffered packet
+       to it. The first write refills the ring, so this cannot repeat on
+       the same wake. Never hold back the normal startup or an empty mixer. */
+    int refill=now-next>=5000000ull && host_ready && queued>=2*SWR_AUDIO_FRAMES
+               && !orbitals_audio_ps5_queued_bytes();
+    host_write(pcm,SWR_AUDIO_FRAMES);""",
+        "    next+=5000000ull;": "    if(!refill) next+=5000000ull;",
         "static float host_gain=1.f;":
             '#include "orbitals_audio_limiter.h"\nstatic OrbitalsLimiter live_limiter;\nstatic float host_gain=1.f;',
         "  host_gain=swr_audio_gain(samples,frames,host_gain);": """  float limited[SWR_AUDIO_FRAMES*2];
