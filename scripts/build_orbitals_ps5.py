@@ -512,6 +512,12 @@ g_logf=fopen(p,"w");
         "1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample (F1)",
         "1 = smooth the small playback speed adjustments used to manage the PS5 audio queue",
     )
+    # Keep periodic stack walks and file writes off the input loop unless requested.
+    # The independent no-progress watchdog still reports genuine stalls.
+    dump = "if(tick%900==0){ extern __thread FILE* g_log_redirect;"
+    if main_c.count(dump) != 1:
+        raise ValueError("Expected one periodic thread dump in main.c")
+    main_c = main_c.replace(dump, dump.replace("if(tick", "if(g_opt_diag && tick"))
     main_c = main_c.replace("GuestFn swr_interp_entry;", "extern GuestFn swr_interp_entry;", 1)
     main_c = main_c.replace(
         "int code_dynamic_call(u64 pc){\n"
