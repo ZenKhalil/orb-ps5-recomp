@@ -100,7 +100,30 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     if rt_h_patched.count(thread_flag) != 1:
         raise ValueError("Expected one main-thread flag")
     rt_h_patched = rt_h_patched.replace(thread_flag, "  int is_main, ps5_smx_boosted;")
+    rt_h_patched = rt_h_patched.replace(
+        "#include <string.h>\n", """#include <string.h>
+static inline int orbitals_audio_trace_enabled(void){
+  const char* value=getenv("SWR_AUDIO_IPC_TRACE");
+  return value && value[0]=='1' && !value[1];
+}
+""", 1
+    )
     write_if_changed(staged_dir / "rt.h", rt_h_patched)
+
+    # Skip the generic first-twelve-commands logger for audio too. It uses
+    # the same synchronous file logger as the detailed service trace.
+    ipc_c = (rt / "ipc.c").read_text(encoding="utf-8")
+    ipc_edits = {
+        '&& getenv("SWR_AUDIO_IPC_TRACE"))': '&& orbitals_audio_trace_enabled())',
+        'if((g_title_id>>56)==0x04 && !getenv("SWR_TRACE_OFF"))':
+            'if((g_title_id>>56)==0x04 && !getenv("SWR_TRACE_OFF") &&\n'
+            '     ((strncmp(obj->name,"aud",3) && strncmp(obj->name,"IAudio",6)) || orbitals_audio_trace_enabled()))',
+    }
+    for old, new in ipc_edits.items():
+        if ipc_c.count(old) != 1:
+            raise ValueError(f"Expected one IPC trace anchor: {old}")
+        ipc_c = ipc_c.replace(old, new)
+    write_if_changed(staged_dir / "ipc.c", ipc_c)
 
     # 1b) mem.c: place alias/stack/kern in W3 [144, 256) GiB and mark OS/RADV/heap holes MS_INACCESSIBLE
     mem_c = (rt / "mem.c").read_text(encoding="utf-8")
@@ -500,6 +523,25 @@ g_logf=fopen(p,"w");
         if audio_c.count(old) != 1:
             raise ValueError(f"Expected one audio output anchor: {old}")
         audio_c = audio_c.replace(old, new, 1)
+    # logf_ takes the same mutex as graphics and can flush synchronously.
+    # Leave the raw dump independent and skip peak scans during gameplay.
+    worker_trace = {
+        "static void audio_output_worker(void* unused){":
+            "static int audio_trace;\nstatic void audio_output_worker(void* unused){",
+        "void swr_audio_init(void){":
+            'void swr_audio_init(void){\n  audio_trace=orbitals_audio_trace_enabled();',
+        "if(ticks%1000==0){ LOG(": "if(ticks%1000==0){ if(audio_trace) LOG(",
+        "if(!e->aux_logged){ LOG(": "if(audio_trace && !e->aux_logged){ LOG(",
+        "if(!v->was_logged && starts<128)": "if(audio_trace && !v->was_logged && starts<128)",
+        "int track=!v->signal_logged": "int track=audio_trace && !v->signal_logged",
+        "int diagnostic=active &&": "int diagnostic=audio_trace && active &&",
+        "if(active && !a->effect_log)": "if(audio_trace && active && !a->effect_log)",
+        "if(active && !a->logged)": "if(audio_trace && active && !a->logged)",
+    }
+    for old, new in worker_trace.items():
+        if audio_c.count(old) != 1:
+            raise ValueError(f"Expected one playback trace anchor: {old}")
+        audio_c = audio_c.replace(old, new)
     write_if_changed(staged_dir / "audio.c", audio_c)
 
     # A stick click takes effect immediately. If its partner completes a HUD chord,
@@ -1419,6 +1461,37 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
     # The port may run out of real PCM partway through a device tick.
     svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,used,a->deadline);")
     svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")
+    # The same timer services direct output and the system stream. A log
+    # under either lock can prevent the next guest write on both paths.
+    service_trace = {
+        "static SmxStream* g_smx;": "static int smx_trace;\nstatic SmxStream* g_smx;",
+        "static AudOut* g_aouts;": "static int aout_trace;\nstatic AudOut* g_aouts;",
+        "  swr_audio_init();":
+            '  smx_trace=aout_trace=ns2a_verbose=orbitals_audio_trace_enabled();\n  swr_audio_init();',
+        "if(!s->stat_time || now-s->stat_time>=5000000000ull)":
+            "if(smx_trace && (!s->stat_time || now-s->stat_time>=5000000000ull))",
+        "if(!a->status_time || now-a->status_time>=5000000000ull)":
+            "if(aout_trace && (!a->status_time || now-a->status_time>=5000000000ull))",
+        "static void ns2a_trace(": "static int ns2a_verbose;\nstatic void ns2a_trace(",
+        'static int verbose=-1; static u32 count;\n  if(verbose<0) verbose=getenv("SWR_AUDIO_IPC_TRACE")!=NULL;':
+            "static u32 count;",
+        'LOG("ns2 audio: stream %u open,': 'if(smx_trace) LOG("ns2 audio: stream %u open,',
+        'if(rate && rate<=192000u && rate!=48000u) LOG(':
+            'if(rate && rate<=192000u && rate!=48000u){ if(smx_trace) LOG(',
+        'resampling %u Hz to 48000 Hz\\n",s->id,rate);':
+            'resampling %u Hz to 48000 Hz\\n",s->id,rate); }',
+        'LOG("ns2 audio: CreateStream': 'if(smx_trace) LOG("ns2 audio: CreateStream',
+        "if(__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=(verbose? 4000u : 160u))":
+            "if(!ns2a_verbose || __atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=4000u)",
+        'LOG("audout: command': 'if(aout_trace) LOG("audout: command',
+        'LOG("audout: START': 'if(aout_trace) LOG("audout: START',
+        'LOG("audout: STOP': 'if(aout_trace) LOG("audout: STOP',
+        'LOG("audout: playing': 'if(aout_trace) LOG("audout: playing',
+    }
+    for old, new in service_trace.items():
+        if svc_c.count(old) != 1:
+            raise ValueError(f"Expected one audio service trace anchor: {old}")
+        svc_c = svc_c.replace(old, new)
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).

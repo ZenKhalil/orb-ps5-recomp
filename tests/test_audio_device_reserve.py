@@ -1,5 +1,6 @@
 """Run the staged 5 ms worker against a separately paced PS5 device ring."""
 
+import os
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,9 @@ def device_clock(tmp_path_factory):
     start = service.index("typedef struct SmxStream {")
     end = service.index("static void smx_stream_destroy", start)
     (work / "stream.inc").write_text(service[start:end])
+    start = service.index("#define AOUT_MAX")
+    end = service.index("/* PCM output can't depend", start)
+    (work / "ports.inc").write_text(service[start:end])
     source = work / "clock.c"
     source.write_text(r"""
 #include "audio.c"
@@ -28,10 +32,12 @@ def device_clock(tmp_path_factory):
 #include "orbitals_hud_ps5.h"
 #include "orbitals_smx_downmix.h"
 #include "stream.inc"
+#include "ports.inc"
 
 volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
+static unsigned busy_log, log_calls;
 static unsigned peak_depth, stall_ms;
 static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
@@ -60,12 +66,21 @@ static void produce(void){
         sent+=packet;
         gw32(stream.buf+4100,w);
     }
+    if(busy_log) aout_tick();
     smx_tick();
 }
 
 void pm_lock(PMutex *m){}
 void pm_unlock(PMutex *m){}
-void logf_(int level,const char *fmt,...){}
+void mem_query(u64 a,MemBlock *b){ *b=(MemBlock){.size=sizeof memory,.perm=PERM_R}; }
+void logf_(int level,const char *fmt,...){
+    if(!busy_log) return;
+    log_calls++;
+    /* The worker can safely advance this clock. The mixer is already inside
+       the event loop, so flag any blocking log there without reentering. */
+    if(!strncmp(fmt,"audio: output queue",19) && now<59000000000ull)
+        plat_sleep_ns((u64)busy_log*1000000);
+}
 void plat_thread_high_priority(void){}
 u64 plat_ns(void){ return now; }
 int32_t sceAudioOutInit(void){ return 0; }
@@ -123,6 +138,7 @@ void plat_sleep_ns(i64 ns){
 }
 
 int main(int argc,char **argv){
+    if(argc==1) return orbitals_audio_trace_enabled();
     stall_ms=atoi(argv[1]);
     ppm=atoi(argv[2]);
     worker_running=host_ready=1;
@@ -135,7 +151,10 @@ int main(int argc,char **argv){
         stream.cap=packet+1;
         g_smx=&stream;
     }
+    AudOut port={0};
+    if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
     audio_output_worker(NULL);
+    if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
     if(packet && (stream.consumed!=60*48000 || output_queue.skipped ||
                   output_queue.accepted!=stream.consumed)) return 3;
     printf("%u %u %u %u %u %u %u\n",stalls,first_prime,missed,late_missed,
@@ -234,3 +253,22 @@ def test_repeated_long_gaps_recover_without_extra_startup_delay(device_clock, pa
     assert late_zeros <= (350 if packet == 512 else 150) * 48
     assert peak <= 1920 + 240
     assert queued <= 1920
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+@pytest.mark.parametrize("log_ms", [25, 60, 100])
+def test_busy_logger_does_not_interrupt_ready_audio(device_clock, packet, log_ms):
+    # The producer and the output worker have no artificial scheduling stalls.
+    result = subprocess.check_output(
+        [device_clock, "0", "0", str(packet), "0", "49711", str(log_ms)], text=True, timeout=10
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls == missed == late_missed == late_zeros == 0
+    assert first_prime == 3 and peak <= 960 and queued <= 1920
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "yes", "10", "1"])
+def test_audio_trace_requires_explicit_opt_in(device_clock, value):
+    env = dict(os.environ, SWR_AUDIO_IPC_TRACE=value)
+    result = subprocess.run([device_clock], env=env, timeout=5)
+    assert result.returncode == int(value == "1")
