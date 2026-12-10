@@ -627,6 +627,7 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_buffer_option(const char* value);\n"
         "void orbitals_audio_size_buffer(unsigned packet_frames);\n"
         "void orbitals_audio_note_poll(u64 now);\n"
+        "void orbitals_audio_note_retry(void);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -640,7 +641,7 @@ g_logf=fopen(p,"w");
   host_write_packet(samples,frames,0);
 }
 static void audio_output_worker(void* unused){""",
-        "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n  unsigned refills=0;",
+        "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n  unsigned refills=0, restart_mark=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
@@ -703,9 +704,19 @@ static void audio_output_worker(void* unused){""",
     audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
     int playing=output_queue.primed;
+    /* A fast timer alone does not guarantee the writer is catching up.
+       After a dropout, require two successful extra writes and 120 ms
+       of fresh PCM before ending the restart wait early. Keep the
+       original startup and overlapping-source clocks intact. */
+    if(!playing && primary_only && output_queue.auto_reserve && output_queue.start_limit &&
+       output_queue.count>=24*SWR_AUDIO_FRAMES && __atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) &&
+       __atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED)-restart_mark>=2u)
+      output_queue.start_limit=1;
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
-    if(playing && !output_queue.primed)
+    if(playing && !output_queue.primed){
+      restart_mark=__atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED);
       __atomic_fetch_add(&audio_rebuffers,1,__ATOMIC_RELAXED);
+    }
     int buffered=output_queue.buffer_frames && output_queue.catchup_margin;
     int priming=!output_queue.primed || !queued;
     /* Auto has already counted the refill pause. Replacing it with
@@ -751,6 +762,10 @@ static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
 static int requested_dialogue=1;
 static int audio_fast_poll;
 static unsigned paired_floor;
+static unsigned audio_extra_writes;
+void orbitals_audio_note_retry(void){
+  __atomic_fetch_add(&audio_extra_writes,1,__ATOMIC_RELAXED);
+}
 /* Only the system mixer clock writes these counters. A second poll
    between ticks lets it drain another late guest packet before the
    next 5 ms deadline. Require a full second of reliable service. */
@@ -1578,6 +1593,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     s->refill_until=(now>end ? now : end)+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
+    if(small_only && !owner) orbitals_audio_note_retry();
     s->empty_run=0;
     if(!owner) __atomic_fetch_add(&smx_retry_frames,got,__ATOMIC_RELAXED);
     delivered=1;

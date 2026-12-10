@@ -52,7 +52,7 @@ static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
 static unsigned skip_percent, skip_until, mid_buffer, jitter=8213;
 static u8 memory[131072];
-static int prefill;
+static int prefill, allow_retries;
 static unsigned next_packet;
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
@@ -194,7 +194,7 @@ void plat_sleep_ns(i64 ns){
             }
             /* Exercise the optional read slots with the mixer and device
                running together. Keep the original missed-poll tests intact. */
-            if(blocked_ticks){
+            if(blocked_ticks || allow_retries){
                 if(!retry_phase){
                     retry_slots=smx_retry==7 && next_write>=fast_until ? 3 : smx_retry;
                     retry_step=2500000/(retry_slots+1);
@@ -515,6 +515,7 @@ int main(int argc,char **argv){
             count_breaks=argc>=18 && atoi(argv[17]);
             if(argc>=19) blocked_ticks=atoi(argv[18]);
             prefill=argc==20 && !strcmp(argv[19],"prefill");
+            allow_retries=argc==20 && !strcmp(argv[19],"retries");
             if(argc==21 && !strcmp(argv[19],"switch")){
                 next_packet=atoi(argv[20]);
                 if(!next_packet || next_packet>=stream.cap) return 74;
@@ -615,6 +616,34 @@ def test_retry_size_tracks_writes_after_startup(device_clock, packet, capacity, 
     assert start >= 30*48000
     assert abs(length - 12000) <= 24
     assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,warmup,limit_ms", [(512, 220, 140), (640, 150, 85), (1024, 90, 60)])
+def test_recovered_bursts_do_not_wait_out_the_full_restart_timer(
+        device_clock, packet, warmup, limit_ms):
+    # A 95 ms pause every second, with shorter variable pauses in between.
+    # The first source interruption is unavoidable after a long quiet run.
+    # Bound the entire gap and guard against repeated fade/restart pulses.
+    args = [21, -79, packet, 14, 733489070, 0, warmup + 38, 0, 3, 3, "auto",
+            2500, 0, 0, packet, warmup, 1, 0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= fades <= limit_ms * 48
+
+
+def test_regular_polls_without_extra_writes_do_not_shorten_restart(device_clock):
+    # A fast clock can still be unable to get a second packet between
+    # deadlines. Restarting on the clock alone caused a second dropout.
+    args = [32, 215, 512, 14, 1734261333, 0, 250, 0, 3, 3, "auto",
+            2500, 0, 0, 512, 190, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= 175 * 48
+    assert 0 <= fades - zeros <= 2 * 240  # One 5 ms ramp on each side.
 
 
 def test_reserve_follows_overlap_and_service_cadence(device_clock):
