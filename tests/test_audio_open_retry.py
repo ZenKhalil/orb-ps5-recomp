@@ -68,7 +68,29 @@ void plat_sleep_ns(i64 ns) {
 int main(int argc, char **argv) {
     sync_only = atoi(argv[1]);
     end = atoi(argv[2]) ? 1000000000ULL : 2200000000ULL;
+    if (argc == 5) {
+        orbitals_audio_buffer_option(argv[3]);
+        orbitals_audio_dialogue_option(argv[4]);
+    }
     swr_audio_init();
+    if (argc == 5) {
+        /* The device can run for a while before the first OpenStream. */
+        float block[SWR_AUDIO_FRAMES * 2] = {0};
+        for (int i = 0; i < 100; ++i) render_sources(block, 0);
+        swr_audio_set_low_latency(1);
+        swr_aq_push(&output_queue, block, SWR_AUDIO_FRAMES);
+        render_sources(block, 0);
+        /* Neither a second stream nor a live reload should restart priming. */
+        orbitals_audio_buffer_option("40");
+        orbitals_audio_dialogue_option("0");
+        swr_audio_set_low_latency(1);
+        printf("%u %u %d %d\n", output_queue.prime, output_queue.waiting,
+               output_queue.primed, orbitals_audio_dialogue_enabled());
+        g_quit = 1;
+        worker(NULL);
+        return 0;
+    }
+    if (!orbitals_audio_dialogue_enabled() || output_queue.buffer_frames != 90*48u) return 9;
     if (worker) {
         worker(NULL);
     } else {
@@ -99,6 +121,13 @@ def test_playback_recovers_after_port_open_fails(audio_runner, synchronous, stop
     env = {k: v for k, v in os.environ.items() if not k.startswith("SWR_AUDIO_")}
     subprocess.run([audio_runner, str(int(synchronous)), str(int(stop_before_retry))], cwd=audio_runner.parent,
                    env=env, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("delay,focus", [(90, 1), (40, 0), (300, 1)])
+def test_first_stream_after_idle_gets_its_full_reserve(audio_runner, delay, focus):
+    raw = subprocess.check_output([audio_runner, "0", "0", str(delay), str(focus)],
+                                  text=True, timeout=5)
+    assert list(map(int, raw.split())) == [delay * 48, 240, 0, focus]
 
 
 def test_alternate_mixer_keeps_its_open_policy(tmp_path):

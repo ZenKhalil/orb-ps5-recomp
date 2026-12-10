@@ -42,12 +42,15 @@ static unsigned peak_depth, stall_ms, duration, recovery;
 static int ppm;
 static unsigned packet, gap_ticks, sent, seed=101297;
 static unsigned marker, begin, end, secondary;
+static KEvent data_ready;
+static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
+static unsigned skip_percent, jitter=8213;
 static u8 memory[32768];
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
                           .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1};
 u64 guest_ns(void){ return next_write; }
-void kevent_signal(KEvent *e){}
+void kevent_signal(KEvent *e){ if(e==&data_ready) ++events; }
 void orbitals_hud_note_audio_underruns(uint64_t count){}
 static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
 
@@ -56,8 +59,10 @@ static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
 static void produce(void){
     static unsigned gap;
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
-    if(tick%20==0) gap=rng()%(gap_ticks+1);
-    if((tick<400 || tick>=(duration-recovery)*200 || tick%20>=gap) && sent<due && sent==stream.consumed){
+    if(next_write%100000000==5000000) gap=rng()%(gap_ticks+1);
+    if((tick<400 || tick>=(duration-recovery)*200 || tick%20>=gap) && sent<due &&
+       sent==stream.consumed && (!stream.data_ev || !sent || events!=previous_event)){
+        previous_event=events;
         unsigned w=gr32(stream.buf+4100);
         for(unsigned i=0;i<packet;i++){
             float pair[]={.25f,secondary ? 0.f : -.25f};
@@ -70,7 +75,7 @@ static void produce(void){
     }
     if(busy_log) aout_tick();
     smx_tick();
-    if(secondary && tick>=300){
+    if(secondary && tick>=300 && next_write%5000000==0){
         float right[480]={0};
         for(unsigned i=0;i<240;i++) right[2*i+1]=.25f;
         if(swr_aq_push(source_queue(&secondary),right,240)!=240) exit(20);
@@ -109,6 +114,11 @@ static void drain(void){
     unsigned consumed=before-ring_avail();
     if(!first_prime && consumed) first_prime=grains+1;
     if(next_drain>=100000000ull) missed+=256-consumed;
+    /* A short fade can attenuate a word without ever reaching zero. */
+    if(next_drain>=2000000000ull && !secondary)
+        for(unsigned i=0;i<256;i++) if(pcm[i*2]<8191) ++faded;
+    if(next_drain>=2000000000ull && next_drain<3000000000ull)
+        for(unsigned i=0;i<256;i++) if(!pcm[i*2]) ++onset_zeros;
     if(next_drain>=3000000000ull){
         late_missed+=256-consumed;
         for(unsigned i=0;i<256;i++) if(!pcm[i*2]) late_zeros++;
@@ -142,7 +152,11 @@ void plat_sleep_ns(i64 ns){
                 for(unsigned i=0;i<480;i++) pcm[i]=.25f;
                 if(swr_aq_push(&output_queue,pcm,240)!=240) exit(2);
             }
-            next_write+=5000000;
+            next_write+=poll_us*1000ull;
+            /* Lose intermediate polls only after playback has started. */
+            jitter=1664525u*jitter+1013904223u;
+            if(next_write>=2000000000ull && next_write%5000000 && (jitter>>8)%100<skip_percent)
+                next_write+=2500000;
         }else drain();
     }
     now=wake;
@@ -258,6 +272,16 @@ int main(int argc,char **argv){
     worker_running=host_ready=1;
     g_opt_audio_slowdown=0;
     if(!swr_aq_init(&output_queue,48000)) return 1;
+    /* The original schedules exercise the low-latency path. Replay the
+       same producer throttling with the runtime buffer and event clock. */
+    if(argc>=12){
+        if(strcmp(argv[11],"default")) orbitals_audio_buffer_option(argv[11]);
+        output_queue.buffer_frames=requested_buffer;
+        buffer_auto=requested_auto;
+        if(argc>=13) poll_us=atoi(argv[12]);
+        if(argc>=14) skip_percent=atoi(argv[13]);
+        stream.data_ev=&data_ready;
+    }
     swr_audio_set_low_latency(1);
     if(argc>=5){
         packet=atoi(argv[3]); gap_ticks=atoi(argv[4]);
@@ -275,6 +299,7 @@ int main(int argc,char **argv){
         if(!begin || end<=begin) return 18;
         printf("%u ",end-begin);
     }
+    if(argc>=12) printf("%u %u %u %u ",begin, onset_zeros, output_queue.buffer_frames, faded);
     if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
                   output_queue.consumed+output_queue.count!=output_queue.accepted ||
                   output_queue.accepted!=stream.consumed)) return 3;
@@ -295,6 +320,81 @@ int main(int argc,char **argv){
 
 def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("worker,ppm,packet,gap,seed,marker", [
+    (0, 0, 512, 0, 101297, 96000),
+    (35, 0, 512, 65, 101297, 96000),
+    (18, 0, 512, 70, 49711, 153600),
+    (27, 0, 512, 70, 49711, 153600),
+    (33, 0, 1024, 70, 49711, 96000),
+    (23, -42, 512, 70, 1045519048, 96000),
+    (34, 55, 960, 70, 636582175, 96000),
+    (33, 219, 768, 25, 108699885, 96000),
+    (30, 242, 1536, 55, 94056975, 96000),
+    (33, 222, 1536, 70, 413416815, 422400),
+])
+@pytest.mark.parametrize("poll_us,option", [(2500, "default"), (5000, "auto"), (5000, "300")])
+def test_buffered_voice_timing(device_clock, worker, ppm, packet, gap, seed, marker,
+                               poll_us, option):
+    buffer_ms = 120 if packet <= 720 else 90
+    if option == "300" or (poll_us == 5000 and packet <= 720):
+        buffer_ms = 300
+    elif poll_us == 5000 and packet <= 1200:
+        buffer_ms = 150
+    args = [worker, ppm, packet, gap // 5, seed, 0, 60, marker, 0, 3, option, poll_us]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    interval, start, onset, depth, fades, _, _, missed, short, zeros, peak, queued = map(int, raw.split())
+    assert depth == buffer_ms * 48
+    assert 0 < start - marker <= (buffer_ms + 65) * 48
+    assert abs(interval - 12000) <= 24
+    assert onset == zeros == short == missed == fades == 0
+    assert peak <= 2160 and queued <= depth + 1920
+
+
+@pytest.mark.parametrize("ppm", [-218, 0, 190])
+def test_secondary_playback_continues_during_producer_stalls(device_clock, ppm):
+    # The probe rejects any silent right-channel frame after the secondary
+    # stream starts. The primary channel has independent 65 ms producer gaps.
+    args = [35, ppm, 512, 13, 101297, 0, 60, 0, 1, 3, "default", 2500]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    _, _, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert depth == 120 * 48
+    assert fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("option,expected", [
+    ("0", 0), ("40", 40), ("85", 85), ("300", 300), ("-1", 90),
+    ("301", 90), ("40ms", 90), ("", 90), ("999999999999999999999", 90),
+])
+def test_buffer_setting(device_clock, option, expected):
+    args = [0, 0, 1024, 0, 7, 0, 5, 0, 0, 3, option, 2500]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    assert int(raw.split()[2]) == expected * 48
+
+
+@pytest.mark.parametrize("option,expected", [
+    ("auto", 300), ("default", 300), ("0", 0), ("40", 40), ("90", 90), ("125", 125),
+])
+def test_coarse_mixer_respects_an_explicit_buffer(device_clock, option, expected):
+    args = [0, 0, 512, 0, 7, 0, 5, 0, 0, 3, option, 5000]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    assert int(raw.split()[2]) == expected * 48
+
+
+@pytest.mark.parametrize("worker,ppm,seed,seconds,skip", [
+    (18, -100, 99354, 60, 25),
+    (19, -100, 998911, 60, 50),
+    (34, 90, 664396052, 300, 50),
+    (14, -93, 608275658, 300, 50),
+])
+def test_small_ring_survives_intermittent_missed_polls(device_clock, worker, ppm, seed, seconds, skip):
+    args = [worker, ppm, 512, 14, seed, 0, seconds, 96000, 0, 3, "auto", 2500, skip]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15)
+    interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert depth == 120 * 48 and start - 96000 <= 185 * 48
+    assert abs(interval - 12000) <= 24
+    assert onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("worker,gap,seed,limit_ms", [

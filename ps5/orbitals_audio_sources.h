@@ -25,7 +25,8 @@ static SwrAudioQueue *source_queue(const void *owner) {
     }
     /* A short effect joining a running or idle device should not wait through
        a second startup timeout. Keep the shared startup delay on a cold open. */
-    s->queue.waiting = output_queue.primed ? output_queue.prime_timeout : output_queue.waiting;
+    if (!output_queue.buffer_frames || !output_queue.catchup_margin)
+        s->queue.waiting = output_queue.primed ? output_queue.prime_timeout : output_queue.waiting;
     s->owner = owner;
     s->next = audio_sources;
     audio_sources = s;
@@ -45,7 +46,10 @@ unsigned orbitals_audio_room(const void *owner, unsigned limit) {
     unsigned capacity = q ? q->capacity : 0;
     /* During a long stall, allow one reserve beyond the catch-up
        threshold so a whole guest packet can clear the producer ring. */
-    if (limit && q && q->stall_frames) limit += q->reserve;
+    if (limit && output_queue.buffer_frames && output_queue.catchup_margin)
+        /* Leave room for up to 300 ms of overdue system mixer writes. */
+        limit = output_queue.buffer_frames + 3 * limit;
+    else if (limit && q && q->stall_frames) limit += q->reserve;
     if (limit && limit < capacity) capacity = limit;
     unsigned room = q && q->count < capacity ? capacity - q->count : 0;
     pm_unlock(&queue_lock);
@@ -124,6 +128,7 @@ static unsigned render_sources(float *pcm, int smooth) {
         }
         q->prime = output_queue.prime;
         q->prime_timeout = output_queue.prime_timeout;
+        q->buffer_frames = output_queue.buffer_frames;
         q->reserve = output_queue.reserve;
         q->catchup_margin = output_queue.catchup_margin;
         float block[SWR_AUDIO_FRAMES * 2];

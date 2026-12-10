@@ -352,6 +352,12 @@ g_logf=fopen(p,"w");
         "  else if(!smooth && q->recovery_frames && q->recovery_frames<48000-4800)\n"
         "    low=high-q->catchup_margin/2;\n"
         "  double target=(q->count > high) ? 1.015 : (q->count < low ? 0.992 : 1.0);\n"
+        "  /* Buffered playback leaves speech at its recorded rate inside\n"
+        "     the target band. Only correct clock drift outside that band. */\n"
+        "  if(q->buffer_frames && q->catchup_margin)\n"
+        "    target=q->count>q->buffer_frames+3840 ? 1.015 :\n"
+        "           q->count>q->buffer_frames+480 ? 1.001 :\n"
+        "           q->count+240<q->buffer_frames ? .999 : 1.;\n"
         "  if(!smooth) q->rate=target;",
         1,
     )
@@ -365,7 +371,10 @@ g_logf=fopen(p,"w");
         "#define SWR_AUDIO_QUEUE_H":
             "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
-            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n  unsigned reserve,prime;",
+            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n"
+            "  unsigned buffer_frames;\n  unsigned reserve,prime;",
+        "      q->waiting++;":
+            "      if(!q->buffer_frames || !q->catchup_margin || q->count) q->waiting++;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
@@ -529,7 +538,12 @@ g_logf=fopen(p,"w");
     assert audio_c.count(margin) == 1
     audio_c = audio_c.replace(
         margin,
-        margin + "\n  output_queue.catchup_margin=on ? 480u : 0u;",
+        margin + "\n  /* Time spent idle before OpenStream is not buffered audio. */\n"
+        "  if(on && output_queue.buffer_frames && !output_queue.catchup_margin && !output_queue.primed)\n"
+        "    output_queue.waiting=0;\n"
+        "  output_queue.catchup_margin=on ? 480u : 0u;\n"
+        "  if(on && output_queue.buffer_frames)\n"
+        "    output_queue.prime=output_queue.prime_timeout=output_queue.buffer_frames;",
         1,
     )
     # Direct output ports and renderers run in parallel with the system mixer.
@@ -544,6 +558,8 @@ g_logf=fopen(p,"w");
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
         "void orbitals_audio_flush_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
+        "void orbitals_audio_buffer_option(const char* value);\n"
+        "void orbitals_audio_size_buffer(unsigned ring_frames,int coarse);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -557,12 +573,19 @@ g_logf=fopen(p,"w");
   host_write_packet(samples,frames,0);
 }
 static void audio_output_worker(void* unused){""",
-        "  u64 next=plat_ns();": "  u64 next=plat_ns(),late_until=0,empty_until=0;",
+        "  u64 next=plat_ns();": "  u64 next=plat_ns(),late_until=0,empty_until=0;\n  unsigned refills=0;",
+        "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
+            "    buffer_auto=__atomic_load_n(&requested_auto,__ATOMIC_RELAXED);\n"
+            "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
+            "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);",
         "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* During the first 20 ms of a stall, set aside overdue worker ticks
        before borrowing from the mixer's 50 ms safety margin. */
     u64 owed=fresh_stall ? (now-next)/5000000ull : 0;
     unsigned target=reserve && queued>=(10+owed)*SWR_AUDIO_FRAMES ? 6*SWR_AUDIO_FRAMES : SWR_AUDIO_FRAMES;
-    int refill=host_ready && queued>=2*SWR_AUDIO_FRAMES
+    /* In buffered mode keep one 40 ms hardware queue ahead of a late
+       worker, including during initial priming. Bound work per tick. */
+    if(buffered) target=8*SWR_AUDIO_FRAMES;
+    int refill=host_ready && (queued>=2*SWR_AUDIO_FRAMES || (buffered && priming))
                && orbitals_audio_ps5_queued_bytes()<target*4u;
     host_write_packet(pcm,SWR_AUDIO_FRAMES,empty_tail);
     /* When a delayed producer catches up, replace a packet of unplayed
@@ -570,7 +593,8 @@ static void audio_output_worker(void* unused){""",
        Allow four frames at 1.015x plus the interpolation neighbour. */
     if(!refill && host_ready && !starved && primary_only && queued>=SWR_AUDIO_FRAMES+5 &&
        orbitals_audio_ps5_reclaim(SWR_AUDIO_FRAMES)) refill=1;""",
-        "    next+=5000000ull;": "    if(!refill) next+=5000000ull;",
+        "    next+=5000000ull;": """    if(buffered && refill && ++refills>=8) refill=0;
+    if(!refill){ next+=5000000ull; refills=0; }""",
         "    now=plat_ns(); if(!queued && now>next+100000000ull) next=now;":
             """    now=plat_ns();
     /* A slower device can hold the worker at its 40 ms high-water mark.
@@ -599,6 +623,8 @@ static void audio_output_worker(void* unused){""",
                 output_queue.stall_frames && output_queue.recovery_frames;
     int fresh_stall=output_queue.stall_frames>ORBITALS_STALL_WINDOW-4*SWR_AUDIO_FRAMES;
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
+    int buffered=output_queue.buffer_frames && output_queue.catchup_margin;
+    int priming=!output_queue.primed || !queued;
     unsigned empty_tail=starved ? SWR_AUDIO_FRAMES : mixer_empty_tail(primary_only);""",
         "swr_aq_free(&output_queue);":
             "while(audio_sources) free_source(&audio_sources); swr_aq_free(&output_queue);",
@@ -621,18 +647,54 @@ static void audio_output_worker(void* unused){""",
         "static void audio_output_worker(void* unused){":
             """static int audio_trace;
 /* Apply at startup. A live INI reload must not change existing timelines. */
+enum { ORBITALS_DEFAULT_BUFFER = 90*48 };
+static unsigned requested_buffer=ORBITALS_DEFAULT_BUFFER;
+static int requested_auto=1,buffer_auto=1;
 static int requested_dialogue=1;
 void orbitals_audio_dialogue_option(const char* value){
   __atomic_store_n(&requested_dialogue,strcmp(value,"0")!=0,__ATOMIC_RELAXED);
 }
 int orbitals_audio_dialogue_enabled(void){ return dialogue_focus; }
+void orbitals_audio_buffer_option(const char* value){
+  char* end;
+  long ms=strtol(value,&end,10);
+  int fixed=!*end && ms>=40 && ms<=300;
+  unsigned frames=fixed ? (unsigned)ms*48u : !strcmp(value,"0") ? 0 : ORBITALS_DEFAULT_BUFFER;
+  __atomic_store_n(&requested_auto,!fixed && frames!=0,__ATOMIC_RELAXED);
+  __atomic_store_n(&requested_buffer,frames,__ATOMIC_RELAXED);
+}
+/* A coarse mixer clock loses the intermediate refill between deadlines.
+   A small ring can then take several deadlines to recover a missed burst.
+   Choose the reserve once, before any stream has started playback. */
+void orbitals_audio_size_buffer(unsigned ring_frames,int coarse){
+  if(!buffer_auto || !ring_frames || ring_frames>5*SWR_AUDIO_FRAMES) return;
+  /* A ring holding at most three ticks cannot replace a 70 ms gap in
+     the next 30 ms without intermediate polls. Allow for missed polls
+     even when the clock starts on time. */
+  int small=ring_frames<=3*SWR_AUDIO_FRAMES;
+  if(!coarse && !small) return;
+  pm_lock(&queue_lock);
+  if(output_queue.buffer_frames && output_queue.catchup_margin &&
+     !output_queue.consumed && !secondary_active()){
+    unsigned frames=(coarse ? (small ? 300u : 150u) : 120u)*48u;
+    __atomic_store_n(&output_queue.buffer_frames,frames,__ATOMIC_RELAXED);
+    output_queue.prime=output_queue.prime_timeout=frames;
+  }
+  pm_unlock(&queue_lock);
+}
 static u64 audio_worker_late_ns;
 u64 orbitals_take_worker_lateness(void){
   return __atomic_exchange_n(&audio_worker_late_ns,0,__ATOMIC_RELAXED);
 }
 static void audio_output_worker(void* unused){""",
         "    float pcm[SWR_AUDIO_FRAMES*2];\n    pm_lock(&queue_lock);":
-            """    if(now-next>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
+            """    /* A full device ring can wait. Rendering before a free slot
+       exists can fade a packet whose last samples arrive during the wait. */
+    if(host_ready && __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED) &&
+       orbitals_audio_ps5_queued_bytes()>1920*4u){
+      plat_sleep_ns(1000000); continue;
+    }
+    if(now-next>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
       __atomic_store_n(&audio_worker_late_ns,now-next,__ATOMIC_RELAXED);
     if(now-next>=20000000ull) late_until=now+1000000000ull;
     float pcm[SWR_AUDIO_FRAMES*2];
@@ -681,11 +743,13 @@ static void audio_output_worker(void* unused){""",
     if main_c.count(option) != 1:
         raise ValueError("Expected one audio option parser")
     main_c = main_c.replace(
-        option, '    else if(!strcmp(k,"audio_dialogue_focus")) orbitals_audio_dialogue_option(v);\n' + option,
+        option, '    else if(!strcmp(k,"audio_buffer_ms")) orbitals_audio_buffer_option(v);\n'
+        '    else if(!strcmp(k,"audio_dialogue_focus")) orbitals_audio_dialogue_option(v);\n' + option,
     )
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
-        '{"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
+        '{"audio_buffer_ms","auto","auto = adapt at startup, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
+        '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )
     main_c = main_c.replace(
@@ -1258,7 +1322,22 @@ static void smx_retry_small(void){
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
         # poll still services at most eight ticks. Rebase after a long pause.
-        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!round && g_smx_deadline && now>g_smx_deadline){
+        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    /* Sample actual poll intervals, excluding catch-up rounds. One
+       late wake during startup should not add latency for the whole game. */
+    static u64 last_poll;
+    static unsigned polls, coarse;
+    if(!round && polls<12 && orbitals_audio_threaded()){
+      if(last_poll && now>last_poll){
+        if(now-last_poll>=4000000ull) coarse++;
+        if(++polls==12){
+          for(SmxStream* s=g_smx;s;s=s->next)
+            if(s->opened && !s->separate && s->rate==48000 && s->cap>1)
+              orbitals_audio_size_buffer(s->cap-1,coarse>=10);
+        }
+      }
+      last_poll=now;
+    }
+    if(!round && g_smx_deadline && now>g_smx_deadline){
       u64 delay=now-g_smx_deadline;
       if(delay>__atomic_load_n(&smx_max_late_ns,__ATOMIC_RELAXED))
         __atomic_store_n(&smx_max_late_ns,delay,__ATOMIC_RELAXED);

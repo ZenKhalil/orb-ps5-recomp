@@ -14,15 +14,26 @@
 
 - **Native 1080p & 1440p · Locked `30.00 FPS` (`60.0 FG2X` with 2× optical-flow Frame Generation)** in 1P, cutscenes, and 2P split-screen — verified over a **16-minute continuous 1440p 2-zone session** (`29.83 FPS` native / `59.7 FG2X` avg, GPU `8.60 ms/frame` avg, audio **`100.0%` real-time avg / `96.6%` min**, `3.6 GiB` DMEM free, `0` crashes).
 - **Automatic Local AOT Discovery (`PACIASP`/`BTI`/Gaps) + Address-Range PGO (`-O3 -mavx2` + Inline Hardware FMA3/SIMD):** automatically discovers ~36k uncovered AArch64 functions (`~398k` total, `4.30M` entry points) from your local executable, eliminates ~93.6% of interpreter calls, and auto-vectorizes the top >82% hot UE5 + Wwise DSP ranges (`vaddps`/`vsubps`/`vmulps`/`vfmadd`).
-- **PS5 audio** starts with 512 frames buffered. After a late wake, the output worker can refill the device queue up to a 40 ms threshold before it waits. If the mixer nearly runs dry, it can keep up to 20 ms of extra audio for one second after the last low-buffer event. The device thread runs at priority 600, and Wwise workers at guest priority 45 map to 695.
+- **PS5 audio** buffers short interruptions in the game mixer and preserves the center channel when converting surround audio to stereo. [Audio settings](#audio-settings) let you adjust the tradeoff between stability and delay.
 - **Lock-free seqlock `mem_query()`:** eliminates `libkernel` mutex contention in 2P split-screen.
 - **Zero-Copy UMA + GPU Writeback Diff + `btex_view` (Upstream `#31` Deep Matter Caves laser fix) + `23,134` Pre-Translated Offline Shaders + `1,656`-Pipeline Background Pre-Warming Seed (`ps5/pipeline_seed.tsv`):** pre-warms pipelines in `40.9 ms` from disk cache for near-zero shader/pipeline stutter.
+
+### Audio settings
+
+The defaults also apply to existing installs. To change them, edit `/data/orbitals-ps5/Orbitals.ini` and restart the game.
+
+| Setting | What it does |
+| --- | --- |
+| `audio_buffer_ms=auto` | Starts with 90 ms in the mixer, or 120 ms for small input buffers. If the mixer consistently wakes late at startup, it can reserve 150 or 300 ms. The output device adds about 40 ms. More buffering can put sound behind the picture. |
+| `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
+
+If you notice lip-sync delay, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
 ### Why Locked `30 FPS` + 2× Frame Generation (`60 FG2X`) Is Enforced
 
 - *Orbitals* is an Unreal Engine 5 title designed around a 30 FPS simulation rate on Switch 2.
 - Unlocking the UE5 simulation to `ue_fps=60` without Frame Generation pushes PS5's Zen 2 CPU past its single-thread budget during heavy gameplay and 2P split-screen, starving Wwise audio and dropping frames.
-- Keeping the simulation locked at **`ue_fps=30`** (`TARGET FPS (LOCKED)` in Control Deck) with native Vulkan **2× Optical-Flow Frame Generation (`ps5_framegen=1`)** delivers a smooth **`60.0 FG2X` HDMI output** with clean audio in both **1080p** and **1440p** (and experimental **`4K / 2160p`** at ~42–52 FG2X in heavy scenes).
+- Keeping the simulation locked at **`ue_fps=30`** (`TARGET FPS (LOCKED)` in Control Deck) with native Vulkan **2× Optical-Flow Frame Generation (`ps5_framegen=1`)** targets **`60.0 FG2X` HDMI output** in both **1080p** and **1440p** (and experimental **`4K / 2160p`** at ~42–52 FG2X in heavy scenes).
 - Resolution changes auto-save to `/data/orbitals-ps5/Orbitals.ini`; `540P–1080P` apply live, while **`1440P EXP (RESTART)`** / **`4K EXP (RESTART)`** take effect on restart (reflected immediately in both the **MINI** and **COMPACT** HUDs, with `*` while a restart is pending).
 
 ---
