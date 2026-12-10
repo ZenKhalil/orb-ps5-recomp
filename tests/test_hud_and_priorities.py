@@ -61,7 +61,7 @@ def test_smx_audio_no_zero_hole_and_nvn_o3_hot_cool(tmp_path) -> None:
     watchdog = (ROOT / "ps5" / "orbitals_watchdog_ps5.c").read_text(encoding="utf-8")
 
     # smx_tick only submits real pulled frames (never zero-filled silence holes)
-    assert "if(pulled) swr_audio_submit_at(mix,pulled,end);" in build_rt
+    assert "smx_submit(NULL,mix,pulled,end);" in build_rt
     # audio_output_worker runs at high priority on PS5 + default audio_slowdown=0 + re-prime after fade
     assert 'plat_thread_high_priority();' in build_rt
     assert 'int g_opt_audio_slowdown=0;' in build_rt

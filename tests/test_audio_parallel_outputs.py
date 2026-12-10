@@ -86,6 +86,8 @@ static int parallel_streams(int delayed, unsigned partial) {
     float out[480];
     for(unsigned tick=1;tick<=600;tick++){
         unsigned frames=tick%30==10 ? partial : tick%30==11 ? 480-partial : 240;
+        /* Two missed ticks require the full three-packet refill. */
+        if(partial==240) frames=tick%30==10 || tick%30==11 ? 0 : tick%30==12 ? 720 : 240;
         fill_stream(&a,delayed ? 240 : frames,.125f,0.f);
         fill_stream(b,delayed ? frames : 240,0.f,.375f);
         now=tick*5000000ull;
@@ -223,7 +225,7 @@ def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, parti
 
 
 @pytest.mark.parametrize("delayed", [0, 1], ids=["primary", "secondary"])
-@pytest.mark.parametrize("partial", [0, 1, 120, 239])
+@pytest.mark.parametrize("partial", [0, 1, 120, 239, pytest.param(240, id="two-missed-ticks")])
 def test_late_stream_recovers_without_cutting_into_the_mix(outputs, delayed, partial):
     subprocess.run([outputs, "1", str(delayed), "3", str(partial)], check=True, timeout=10)
 

@@ -77,7 +77,7 @@ static void tick(unsigned frames) {
     unsigned before=received;
     smx_tick();
     smx_tick(); /* polling twice at the same deadline must do nothing */
-    assert(received-before<=480 && signals==++ticks);
+    assert(received-before<=720 && signals==++ticks);
     assert(stream.consumed==received);
     now+=5000000;
 }

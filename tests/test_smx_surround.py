@@ -16,7 +16,7 @@ def smx_runner(tmp_path_factory):
     staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
     service = (staged / "svc_core.c").read_text()
     start = service.index("typedef struct SmxStream {")
-    end = service.index("static void smx_tick(void)", start)
+    end = service.index("static void smx_submit(", start)
     (work / "smx.inc").write_text(service[start:end])
     source = work / "mix.c"
     source.write_text(r"""
@@ -242,7 +242,7 @@ static int check_late_write(unsigned rate) {
             sent++;
         }
         gw32(s.buf+4100,w);
-        float mix[960]={0};
+        float mix[SMX_BURST_TICKS*240*2]={0};
         unsigned got=smx_refill(&s,mix,240,tick*5000000ull,1);
         if(got>480) return 25;
         for(unsigned i=0;i<got;i++,received++){

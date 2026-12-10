@@ -862,9 +862,12 @@ KObj* h_get_type_ref(u32 h,int type){
         "  if(take<frames){ s->underruns++; orbitals_hud_note_audio_underruns(s->underruns); }",
         1,
     )
-    # A late producer may supply several packets together. Recover only the
-    # frames withheld on recent ticks, using at most one extra packet per tick.
+    # The guest may require room for a complete 512-frame write. Two device
+    # packets leave a 32-frame tail blocking that write on a one-packet ring.
+    # Bound recovery to the same 50 ms window used by the mixer clock.
     refill = r"""
+enum { SMX_BURST_TICKS=3, SMX_HISTORY_TICKS=10 };
+
 static u64 smx_available_output(const SmxStream* s, u32 filled){
   if(!filled || !s->rate || s->rate==48000 || s->rate>192000) return filled;
   /* The last interpolated position must have both neighbours. The read
@@ -890,7 +893,7 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
       if(available>frames){
         u64 extra=available-frames;
         if(extra>s->late_frames) extra=s->late_frames;
-        if(extra>frames) extra=frames;
+        if(extra>(SMX_BURST_TICKS-1)*frames) extra=(SMX_BURST_TICKS-1)*frames;
         requested+=(u32)extra;
       }
     }
@@ -901,39 +904,47 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
     /* A partial packet starts playback, but empty ticks before it do not. */
     if(got<frames && (got || s->refill_until)){
       s->late_frames+=frames-got;
-      if(s->late_frames>4*frames) s->late_frames=4*frames;
+      if(s->late_frames>SMX_HISTORY_TICKS*frames) s->late_frames=SMX_HISTORY_TICKS*frames;
     }
     /* Expire unused credit after a pause or sustained lack of surplus. */
     if(got && (!s->late_frames || got!=frames))
-      s->refill_until=deadline+25000000ull;
+      s->refill_until=deadline+SMX_HISTORY_TICKS*5000000ull;
   }
   return got;
 }
 
+/* Split a refill into whole 5 ms packets with a possible shorter first
+   packet. The device rejects any single submission larger than 240 frames. */
+static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
+  while(frames){
+    u32 take=(frames-1)%SWR_AUDIO_FRAMES+1;
+    frames-=take;
+    u64 timestamp=end-(frames/SWR_AUDIO_FRAMES)*5000000ull;
+    if(owner) orbitals_audio_submit_source(owner,pcm,take,timestamp);
+    else swr_audio_submit_at(pcm,take,timestamp);
+    pcm+=2*take;
+  }
+}
+
 """
     tick_edits = {
-        "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SWR_AUDIO_FRAMES*4];",
+        "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2];",
         "if(s->opened) active=1;": "if(s->opened) active++;",
         "    memset(mix,0,sizeof mix);":
             "    memset(mix,0,sizeof mix);\n    u32 pulled=0;\n    int threaded=orbitals_audio_threaded();",
         "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      if(s->separate && threaded){
         /* One stream running short must not insert zeros into another's packet. */
-        if(orbitals_audio_has_room(s,2*SWR_AUDIO_FRAMES)){
-          float packet[SWR_AUDIO_FRAMES*4]={0};
+        if(orbitals_audio_has_room(s,SMX_BURST_TICKS*SWR_AUDIO_FRAMES)){
+          float packet[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2]={0};
           u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,1);
-          u32 extra=n>SWR_AUDIO_FRAMES ? n-SWR_AUDIO_FRAMES : 0;
-          if(extra) orbitals_audio_submit_source(s,packet,extra,g_smx_deadline);
-          if(n) orbitals_audio_submit_source(s,packet+extra*2,n-extra,g_smx_deadline+5000000ull);
+          smx_submit(s,packet,n,g_smx_deadline+5000000ull);
         }
       }else{
         u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,threaded || active==1);
         if(got>pulled) pulled=got;
       }""",
-        "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);": r"""    if(pulled>SWR_AUDIO_FRAMES){
-      u32 late=pulled-SWR_AUDIO_FRAMES;
-      swr_audio_submit_at(mix,late,end-5000000ull);
-      swr_audio_submit_at(mix+late*2,SWR_AUDIO_FRAMES,end);
-    } else if(pulled) swr_audio_submit_at(mix,pulled,end);""",
+        "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);":
+            "    smx_submit(NULL,mix,pulled,end);",
     }
     tick_start = svc_c.index("static void smx_tick(void)")
     tick_end = svc_c.index("static void smx_stream_destroy", tick_start)
