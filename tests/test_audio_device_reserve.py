@@ -219,7 +219,7 @@ int main(int argc,char **argv){
         audio_adjust_reserve(q,5000000,0);
         if(q->buffer_frames!=q->auto_reserve) return 60;
         for(int i=0;i<10000;i++) audio_adjust_reserve(q,5000000,1);
-        if(q->buffer_frames!=840 || !q->primed) return 61;
+        if(q->buffer_frames!=720 || !q->primed) return 61;
         swr_aq_free(q);
         return 0;
     }
@@ -485,6 +485,8 @@ int main(int argc,char **argv){
     audio_output_worker(NULL);
     u64 worker_late=orbitals_take_worker_lateness();
     if((stall_ms>=10 && !worker_late) || orbitals_take_worker_lateness()) return 17;
+    if(packet && !gap_ticks && !secondary && !skip_percent && output_queue.auto_reserve &&
+       worker_late>(stall_ms+8)*1000000ull) return 67;
     if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
     if(marker){
         if(!begin || end<=begin) return 18;
@@ -647,11 +649,21 @@ def test_auto_latency_at_startup_and_after_clean_playback(device_clock, packet, 
     args = [0, 0, packet, 0, 101297, 0, seconds + 4, marker, 0, 3, "auto", 2500]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
     interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
-    assert 0 < start - marker <= (limit_ms if seconds == 2 else 65) * 48
+    assert 0 < start - marker <= (limit_ms if seconds == 2 else 62) * 48
     if seconds == 360:
-        assert depth == 840
+        assert depth == 720
     assert abs(interval - 12000) <= 24
     assert onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("poll_us", [2500, 5000])
+@pytest.mark.parametrize("packet,ppm", [(512, -250), (640, 250), (1024, 700), (1536, -500)])
+def test_worker_stalls_after_the_reserve_has_drained(device_clock, packet, ppm, poll_us):
+    args = [35, ppm, packet, 0, 733489070, 0, 418, 0, 0, 3, "auto",
+            poll_us, 0, 0, packet, 380, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("packet,ppm", [(512, -250), (640, 250), (1024, 700), (1536, -500)])

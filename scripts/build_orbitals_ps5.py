@@ -363,7 +363,8 @@ g_logf=fopen(p,"w");
         "     full packet is due. Limit the correction to one part per thousand. */\n"
         "  if(q->auto_reserve && q->primed && q->buffer_frames<q->auto_reserve){\n"
         "    double error=(double)q->count-q->buffer_frames;\n"
-        "    target=1.0+(error < -240 ? -.001 : error > 240 ? .001 : error/240000.0);\n"
+        "    double band=q->buffer_frames<=4*SWR_AUDIO_FRAMES ? 120.0 : 240.0;\n"
+        "    target=1.0+(error < -band ? -.001 : error > band ? .001 : error/(1000.0*band));\n"
         "  }\n"
         "  if(!smooth) q->rate=target;",
         1,
@@ -790,7 +791,9 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
     /* A gap in one stream while another plays through would shift their
        relative timing. Keep more lead while both are active, without
        pausing an already running stream when an effect joins. */
-    unsigned floor=7*SWR_AUDIO_FRAMES/2;
+    /* Three packets leave room to track drift without waiting on
+       the next producer wake or borrowing from the device margin. */
+    unsigned floor=3*SWR_AUDIO_FRAMES;
     if(!primary_only)
       floor=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) ? paired_floor : q->auto_reserve;
     /* A one-shot should not raise the target. For sustained overlap,
@@ -815,9 +818,17 @@ static void audio_output_worker(void* unused){""",
        orbitals_audio_ps5_queued_bytes()>1920*4u){
       plat_sleep_ns(1000000); continue;
     }
-    if(now-next>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
-      __atomic_store_n(&audio_worker_late_ns,now-next,__ATOMIC_RELAXED);
-    if(now-next>=20000000ull) late_until=now+1000000000ull;
+    /* Immediate refills reuse a deadline. Time already spent rendering
+       earlier blocks is not a scheduling delay for this block. */
+    u64 delay=now-next;
+    if(orbitals_audio_buffered()){
+      u64 elapsed=now-last_render;
+      u64 late=elapsed>5000000ull ? elapsed-5000000ull : 0;
+      if(delay>late) delay=late;
+    }
+    if(delay>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
+      __atomic_store_n(&audio_worker_late_ns,delay,__ATOMIC_RELAXED);
+    if(delay>=20000000ull) late_until=now+1000000000ull;
     float pcm[SWR_AUDIO_FRAMES*2];
     pm_lock(&queue_lock);""",
         "void swr_audio_init(void){":
