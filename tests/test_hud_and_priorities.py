@@ -65,7 +65,7 @@ def test_smx_audio_no_zero_hole_and_nvn_o3_hot_cool(tmp_path) -> None:
     # audio_output_worker runs at high priority on PS5 + default audio_slowdown=0 + re-prime after fade
     assert 'plat_thread_high_priority();' in build_rt
     assert 'int g_opt_audio_slowdown=0;' in build_rt
-    assert 'q->primed=0; q->waiting=0;' in build_rt
+    assert 'q->primed=0; q->waiting=q->stall_frames ? q->prime_timeout : 0;' in build_rt
     assert 'q->waiting>=q->prime_timeout' in build_rt
     assert '0.992' in build_rt
     assert "target=.78" not in build_rt

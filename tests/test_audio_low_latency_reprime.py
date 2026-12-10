@@ -27,13 +27,14 @@ static SwrAudioQueue output_queue;
 #include "mode.inc"
 int main(int argc, char **argv) {
     SwrAudioQueue *q = &output_queue;
-    float input[4800] = {0}, out[2];
+    float input[7680] = {0}, out[2];
     unsigned prime = atoi(argv[1]), burst = atoi(argv[2]);
     int smooth = atoi(argv[3]);
     if (!swr_aq_init(q, 48000)) return 1;
     swr_audio_set_low_latency(1);
     if (prime != 960) swr_audio_set_low_latency(0);
-    swr_aq_push(q, input, prime);
+    unsigned initial = argc > 4 ? atoi(argv[4]) : prime;
+    if (initial > 3840 || swr_aq_push(q, input, initial) != initial) return 4;
     do { swr_aq_render(q, out, 1, smooth); } while (q->primed || q->count);
     for (unsigned i = 0; i < burst; i++) {
         input[2*i] = 0.5f;
@@ -65,3 +66,14 @@ int main(int argc, char **argv) {
 def test_first_audible_frame_after_starvation(burst_probe, prime, burst, expected, smooth):
     result = subprocess.check_output([burst_probe, str(prime), str(burst), str(smooth)], text=True, timeout=5)
     assert int(result) == expected
+
+
+@pytest.mark.parametrize("smooth", [0, 1])
+@pytest.mark.parametrize("initial", [2880, 3120, 3840])
+def test_established_stream_resumes_on_first_short_packet(burst_probe, smooth, initial):
+    # After 60–80 ms of queued speech and a complete fade, adding another
+    # 20 ms startup wait to a short refill would interrupt the next word.
+    result = subprocess.check_output(
+        [burst_probe, "960", "240", str(smooth), str(initial)], text=True, timeout=5
+    )
+    assert int(result) == 1
