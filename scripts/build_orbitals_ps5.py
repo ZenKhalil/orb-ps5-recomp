@@ -496,7 +496,8 @@ g_logf=fopen(p,"w");
     routing_edits = {
         surround_fallback: corrected_fallback,
         "else if(dest>=0){ routing[ch]":
-            "else if(dest>=0 && nbuf[dest]==2 && channels>2) orbitals_voice_gains(channels,ch,routing[ch]);\n"
+            "else if(dest>=0 && channels>2 && nbuf[dest]>=2 && nbuf[dest]<=6 && nbuf[dest]!=channels)\n"
+            "            orbitals_voice_route(channels,ch,nbuf[dest],routing[ch]);\n"
             "          else if(dest>=0){ routing[ch]",
         "    if(channels==6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; r+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }":
             "    if(channels>2) orbitals_smx_add_surround(ch,channels,&l,&r);",

@@ -49,4 +49,27 @@ static inline void orbitals_voice_gains(unsigned channels, unsigned index, float
     orbitals_smx_add_surround(unit, channels, &gains[0], &gains[1]);
 }
 
+/* A 3–6 channel voice can feed a differently sized bus without an explicit
+   routing matrix. Keep each speaker discrete when the bus has that output.
+   Fold only missing speakers into the front pair, once. */
+static inline void orbitals_voice_route(unsigned channels, unsigned index,
+                                        unsigned buffers, float *gains) {
+    enum { FL, FR, FC, LFE, BL, BR };
+    static const unsigned char layout[][6] = {
+        {FL, FR},
+        {FL, FR, LFE},
+        {FL, FR, BL, BR},
+        {FL, FR, LFE, BL, BR},
+        {FL, FR, FC, LFE, BL, BR}
+    };
+    unsigned speaker = layout[channels - 2][index];
+    for (unsigned k = 0; k < buffers; ++k) {
+        if (layout[buffers - 2][k] == speaker) {
+            gains[k] = 1.f;
+            return;
+        }
+    }
+    orbitals_voice_gains(channels, index, gains);
+}
+
 #endif

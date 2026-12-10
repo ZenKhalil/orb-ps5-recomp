@@ -170,7 +170,8 @@ int main(int argc,char **argv){
     float out[NF*2];
     v[8]=v[9]=1; v[11]=2; put(v+12,48000); put(v+24,n); set_gain(v+32,1);
     put(v+0x60,64); put(v+0x68,NF*n*2); put(v+0x74,NF);
-    set_gain(mix,1); put(mix+8,mode==2 || mode==4 ? 2 : n); mix[12]=1;
+    unsigned buffers=argc>3 ? atoi(argv[3]) : (mode==2 || mode==4 ? 2 : n);
+    set_gain(mix,1); put(mix+8,buffers); mix[12]=1;
     /* Every channel has an explicit right-only route in this mode. */
     route[0x64]=1; set_gain(route+8,.25f);
     if(mode==5){
@@ -191,7 +192,11 @@ int main(int argc,char **argv){
             float gain=expected[n-3][j][k];
             if(mode==4) gain=k?.25f:0;
             if(mode==5 && gain) gain=.25f;
-            assert(fabsf(out[2*f+k]-gain*((f&1)?.25f:-.25f))<1e-6f);
+            if(!(fabsf(out[2*f+k]-gain*((f&1)?.25f:-.25f))<1e-6f)){
+                fprintf(stderr,"channel %u, output %u, frame %u: got %g, expected %g\n",
+                        j,k,f,out[2*f+k],gain*((f&1)?.25f:-.25f));
+                return 1;
+            }
         }
     }
     swr_audio_destroy(&o);
@@ -214,3 +219,17 @@ def test_every_speaker_reaches_the_correct_output(routing_probe, channels, mode)
 
 def test_explicit_sink_downmix_overrides_default_gains(routing_probe):
     subprocess.run([routing_probe, "6", "5"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("channels", [3, 4, 5, 6])
+@pytest.mark.parametrize("buffers", [3, 4, 5, 6])
+@pytest.mark.parametrize("mode", [1, 4], ids=["fallback", "explicit-route"])
+def test_surround_voice_to_multichannel_bus(routing_probe, channels, buffers, mode):
+    subprocess.run([routing_probe, str(channels), str(mode), str(buffers)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("channels", [3, 4, 5])
+def test_smaller_voice_keeps_discrete_speakers_for_custom_sink(routing_probe, channels):
+    # The sink assigns 0.25 to each speaker. Prematurely folding the rear
+    # pair or LFE into the fronts would apply the default gain as well.
+    subprocess.run([routing_probe, str(channels), "5", "6"], check=True, timeout=5)
