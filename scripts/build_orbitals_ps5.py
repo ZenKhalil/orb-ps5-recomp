@@ -1194,6 +1194,38 @@ static void audio_output_worker(void* unused){""",
   }""",
         1,
     )
+    # Repair logging can flush the file and stderr while audio is waiting
+    # for g_klock. Capture the sampled details and log from the frontend.
+    repair = r'''static void heal_note(const char* what, u64 addr, u32 v){
+  if(g_heal_n++<20 || !(g_heal_n&1023)) WARN("kernel: mutex %llx repaired (%s, value %x) [%d times]\n",(unsigned long long)addr,what,v,g_heal_n); }'''
+    sweep_end = """    if(!changed) break;
+  }
+  pm_unlock(&g_klock); }"""
+    if kern_c.count(repair) != 1 or kern_c.count(sweep_end) != 1:
+        raise ValueError("Expected one mutex repair logger and sweep")
+    kern_c = kern_c.replace(repair, r"""/* Under g_klock, retain the first 20 notices and the latest
+   periodic sample between frontend sweeps. Reasons are string literals. */
+typedef struct { const char* what; u64 addr; u32 value; int count; } HealNotice;
+static HealNotice heal_pending[21];
+static unsigned heal_used;
+static void heal_note(const char* what, u64 addr, u32 v){
+  if(++g_heal_n>20 && (g_heal_n&1023)) return;
+  unsigned i=heal_used<21 ? heal_used++ : 20;
+  heal_pending[i]=(HealNotice){what,addr,v,g_heal_n};
+}""")
+    kern_c = kern_c.replace(sweep_end, r"""    if(!changed) break;
+  }
+  HealNotice notes[21];
+  unsigned n=heal_used;
+  if(n) memcpy(notes,heal_pending,n*sizeof *notes);
+  heal_used=0;
+  pm_unlock(&g_klock);
+  for(unsigned i=0;i<n;i++){
+    const HealNotice* p=&notes[i];
+    WARN("kernel: mutex %llx repaired (%s, value %x) [%d times]\n",
+         (unsigned long long)p->addr,p->what,p->value,p->count);
+  }
+}""")
     # An overloaded producer may always find its event ready. Only promote a
     # multi-object waiter when the actual selected event is the audio event.
     ready = "if(objs[i]->is_signaled(objs[i])){ *out_idx=i;"
