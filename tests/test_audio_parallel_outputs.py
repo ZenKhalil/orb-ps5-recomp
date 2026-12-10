@@ -104,6 +104,31 @@ static int clock_delay(unsigned late_ms, int established) {
     return 0;
 }
 
+static int full_ring(unsigned packet, unsigned room, int secondary) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=packet+1,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1,.separate=secondary};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    SwrAudioQueue *q=source_queue(secondary ? &s : NULL);
+    fill_stream(&s,240,.125f,0);
+    now=5000000;
+    smx_tick();
+    for(int i=0;i<8;i++){ now+=5000000; smx_tick(); }
+    q->count=4800-room;
+    fill_stream(&s,packet,.25f,0);
+    now+=5000000;
+    smx_tick();
+    unsigned expected=packet<room ? packet : room;
+    if(expected>1536) expected=1536;
+    if(s.consumed!=240+expected || q->count!=4800-room+expected) return 22;
+    if(s.late_frames!=9*240-expected) return 23;
+    for(unsigned i=4800-room;i<q->count;i++)
+        if(q->pcm[2*i]!=.25f || q->pcm[2*i+1]!=0) return 24;
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 static int backpressure(int primary, unsigned room) {
     AudOut p={.started=1,.channels=2,.volume=1,.nq=1,.deadline=5000000,
               .address={64},.tag={123},.frames={240}};
@@ -219,6 +244,7 @@ int main(int argc,char **argv) {
     if(warmup==4) return backpressure(reverse,atoi(argv[4]));
     if(warmup==5) return restart(reverse,atoi(argv[4]));
     if(warmup==6) return clock_delay(atoi(argv[4]),reverse);
+    if(warmup==7) return full_ring(atoi(argv[4]),atoi(argv[5]),reverse);
     AudOut left={0}, right={0};
     float smx[480], out[480];
     for(unsigned i=0;i<240;i++){
@@ -346,3 +372,10 @@ def test_short_port_starts_with_mixer(outputs, low_latency, close_immediately, w
 @pytest.mark.parametrize("established", [0, 1, 2], ids=["idle", "playing", "paused"])
 def test_mixer_clock_preserves_bounded_backlog(outputs, late_ms, established):
     subprocess.run([outputs, "1", str(established), "6", str(late_ms)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("packet", [512, 1024, 1536, 2048])
+@pytest.mark.parametrize("room", [720, 961, 2400])
+def test_full_ring_refill_respects_space_and_buffer_size(outputs, secondary, packet, room):
+    subprocess.run([outputs, "1", str(secondary), "7", str(packet), str(room)], check=True, timeout=5)

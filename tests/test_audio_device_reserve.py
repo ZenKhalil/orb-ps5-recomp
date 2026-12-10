@@ -218,3 +218,19 @@ def test_overlapping_gaps_do_not_discard_the_last_partial_packet(device_clock, p
     assert late_zeros <= 500 * 48
     assert peak <= 1920 + 240
     assert queued <= 1920
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+@pytest.mark.parametrize("worker_ms", [18, 27, 33])
+def test_repeated_long_gaps_recover_without_extra_startup_delay(device_clock, packet, worker_ms):
+    # Every 100 ms the producer can stop for up to 70 ms. The 512-frame
+    # ring needs more than twice as many writes to restore the same reserve.
+    result = subprocess.check_output(
+        [device_clock, str(worker_ms), "0", str(packet), "14", "49711"], text=True, timeout=10
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls > 250 and first_prime == 3
+    assert missed <= worker_ms * 48 and late_missed == 0
+    assert late_zeros <= (350 if packet == 512 else 150) * 48
+    assert peak <= 1920 + 240
+    assert queued <= 1920

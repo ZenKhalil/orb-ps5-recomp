@@ -43,6 +43,9 @@ unsigned orbitals_audio_room(const void *owner, unsigned limit) {
     pm_lock(&queue_lock);
     SwrAudioQueue *q = source_queue(owner);
     unsigned capacity = q ? q->capacity : 0;
+    /* During a long stall, allow one reserve beyond the catch-up
+       threshold so a whole guest packet can clear the producer ring. */
+    if (limit && q && q->stall_frames) limit += q->reserve;
     if (limit && limit < capacity) capacity = limit;
     unsigned room = q && q->count < capacity ? capacity - q->count : 0;
     pm_unlock(&queue_lock);

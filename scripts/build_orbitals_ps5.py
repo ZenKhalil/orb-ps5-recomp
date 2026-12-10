@@ -292,17 +292,22 @@ g_logf=fopen(p,"w");
     )
     aq_h = aq_h.replace(
         aq_anchor,
-        "  /* After a near-underrun, keep up to 20 ms of the next burst for a second.\n"
-        "     Only raise the catch-up threshold. Do not slow healthy playback. */\n"
-        "  /* Renew protection when a second gap exceeds the normal reserve,\n"
-        "     even if some of the last refill is still available. */\n"
-        "  int repeat=q->recovery_frames && q->since_push>q->reserve;\n"
-        "  if(q->primed && q->since_push<=q->reserve) q->since_push+=frames;\n"
-        "  if(!q->catchup_margin) q->recovery_frames=0;\n"
-        "  else if(q->primed && q->count<(repeat ? q->reserve : q->catchup_margin)) q->recovery_frames=48000;\n"
-        "  else q->recovery_frames=q->recovery_frames>frames ? q->recovery_frames-frames : 0;\n"
+        "  /* Preserve recovered audio during repeated gaps without changing\n"
+        "     the normal startup buffer or slowing playback further. */\n"
+        "  unsigned before=q->since_push;\n"
+        "  if((q->primed || q->recovery_frames) && before<2*q->reserve) q->since_push+=frames;\n"
+        "  if(!q->catchup_margin){ q->recovery_frames=0; q->stall_frames=0; }\n"
+        "  else {\n"
+        "    if(before<2*q->reserve && q->since_push>=2*q->reserve) q->stall_frames=19200;\n"
+        "    else q->stall_frames=q->stall_frames>frames ? q->stall_frames-frames : 0;\n"
+        "    if(q->primed && (before>q->reserve || q->count<q->catchup_margin)) q->recovery_frames=48000;\n"
+        "    else q->recovery_frames=q->recovery_frames>frames ? q->recovery_frames-frames : 0;\n"
+        "  }\n"
         "  unsigned high=q->reserve+(q->catchup_margin ? q->catchup_margin : q->reserve);\n"
-        "  if(q->recovery_frames) high+=2*q->catchup_margin;\n"
+        "  /* A 60 ms interruption protects up to 80 ms for 400 ms. Once\n"
+        "     supply is steady, drain excess at the same bounded rate. */\n"
+        "  if(q->stall_frames) high+=4*q->catchup_margin;\n"
+        "  else if(q->recovery_frames) high+=2*q->catchup_margin;\n"
         "  double target=(q->count > high) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0);\n"
         "  if(!smooth) q->rate=target;",
         1,
@@ -315,7 +320,7 @@ g_logf=fopen(p,"w");
     # resume a partial burst within their configured priming interval.
     policy = {
         "  unsigned reserve,prime;":
-            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push;\n  unsigned reserve,prime;",
+            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames;\n  unsigned reserve,prime;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
@@ -324,11 +329,13 @@ g_logf=fopen(p,"w");
         if aq_h.count(old) != 1:
             raise ValueError(f"Expected one audio queue priming anchor: {old}")
         aq_h = aq_h.replace(old, new)
+    # After a long gap the device clock is already running. Resume on the
+    # first real packet instead of adding another startup wait to every gap.
     aq_reprime_anchor = "      q->envelope-=1.f/240.f; if(q->envelope<0) q->envelope=0; continue;"
     assert aq_reprime_anchor in aq_h, "audio_queue.h re-prime anchor missing"
     aq_h = aq_h.replace(
         aq_reprime_anchor,
-        "      q->envelope-=1.f/240.f; if(q->envelope<=0.f){ q->envelope=0.f; q->primed=0; q->waiting=0; } continue;",
+        "      q->envelope-=1.f/240.f; if(q->envelope<=0.f){ q->envelope=0.f; q->primed=0; q->waiting=q->stall_frames ? q->prime_timeout : 0; } continue;",
         1,
     )
     # Crossfade to the real samples as soon as the producer refills the queue.
@@ -879,7 +886,7 @@ KObj* h_get_type_ref(u32 h,int type){
     # The output worker can drain late writes independently. Synchronous
     # playback still needs its shorter window to avoid blocking the timer.
     refill = r"""
-enum { SMX_BURST_TICKS=3, SMX_SYNC_TICKS=11, SMX_QUEUE_TICKS=20 };
+enum { SMX_BURST_TICKS=3, SMX_SYNC_TICKS=11, SMX_QUEUE_TICKS=20, SMX_PACKET_MAX=1536 };
 enum SmxMode { SMX_SHARED, SMX_SYNC, SMX_BUFFERED };
 
 static u64 smx_available_output(const SmxStream* s, u32 filled){
@@ -914,7 +921,12 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
         u64 extra=available-frames;
         if(extra>s->late_frames) extra=s->late_frames;
         if(extra>room-frames) extra=room-frames;
-        if(extra>(SMX_BURST_TICKS-1)*frames) extra=(SMX_BURST_TICKS-1)*frames;
+        /* A full one-packet ring blocks the next write until the last
+           frame is read. Use the larger buffer only for overdue playback. */
+        u32 maximum=SMX_BURST_TICKS*frames;
+        if(mode==SMX_BUFFERED && filled==s->cap-1 && s->late_frames>=SMX_PACKET_MAX+frames)
+          maximum=SMX_PACKET_MAX;
+        if(extra>maximum-frames) extra=maximum-frames;
         requested+=(u32)extra;
       }
     }
@@ -951,7 +963,7 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
 
 """
     tick_edits = {
-        "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2];",
+        "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SMX_PACKET_MAX*2];",
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
         # poll still services at most eight ticks. Rebase after a long pause.
@@ -965,14 +977,15 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
         "    memset(mix,0,sizeof mix);":
             "    memset(mix,0,sizeof mix);\n    u32 pulled=0;\n    int threaded=orbitals_audio_threaded();",
         "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      /* A stalled consumer leaves the samples on the guest ring. Limit the
-         mixer's backlog to 100 ms even after several consecutive gaps. */
+         normal mixer backlog to 100 ms, with extra room for late writes. */
       enum SmxMode mode=threaded ? SMX_BUFFERED : active==1 ? SMX_SYNC : SMX_SHARED;
       SmxStream* owner=s->separate && threaded ? s : NULL;
       u32 room=threaded ? orbitals_audio_room(owner,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES)
                         : SMX_BURST_TICKS*SWR_AUDIO_FRAMES;
+      if(room>SMX_PACKET_MAX) room=SMX_PACKET_MAX;
       if(owner){
         /* One stream running short must not insert zeros into another's packet. */
-        float packet[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2]={0};
+        float packet[SMX_PACKET_MAX*2]={0};
         u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
         smx_submit(s,packet,n,g_smx_deadline+5000000ull);
       }else{
