@@ -1535,6 +1535,29 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         1,
     )
 
+    # Use the same scheduling policy for both audio timers. Limit the shared
+    # timer's PCM catch-up to 40 ms per port. The next poll continues from
+    # the original deadline. Release queries and the slower frontend fallback
+    # need the full budget even when the game renders below 25 FPS.
+    timer_edits = {
+        "static void audio_clock(void* arg){ (void)arg;":
+            "static void audio_clock(void* arg){ (void)arg; plat_thread_high_priority();",
+        "static int aout_advance(AudOut* a, u64 now){":
+            "static int aout_advance_limit(AudOut* a, u64 now, unsigned limit){",
+        "tick<200 && a->nq": "tick<limit && a->nq",
+        "static void aout_tick(void){":
+            "static int aout_advance(AudOut* a, u64 now){ return aout_advance_limit(a,now,200); }\n"
+            "static void aout_poll(unsigned limit);\n"
+            "static void aout_tick(void){ aout_poll(8); }\n"
+            "static void aout_poll(unsigned limit){",
+        "if(aout_advance(a,now)) kevent_signal(a->ev);":
+            "if(aout_advance_limit(a,now,limit)) kevent_signal(a->ev);",
+    }
+    for old, new in timer_edits.items():
+        if svc_c.count(old) != 1:
+            raise ValueError(f"Expected one audio timer anchor: {old}")
+        svc_c = svc_c.replace(old, new, 1)
+
     # Keep upstream smx_tick() signaling s->data_ev every 5 ms tick (do NOT apply closed/unmerged PR #44
     # notify_mode==2 / 1536-frame gate, which starved Wwise down to 512 frames = 10.6 ms in heavy 3D gameplay).
     aout_anchor = "static void aout_clock(void* arg){ (void)arg; for(;;){ aout_tick(); smx_tick(); plat_sleep_ns(2500000); } }"
@@ -1547,9 +1570,9 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
   const u64 interval=2500000ull;
   u64 next=plat_ns();
   for(;;){
-    aout_tick();
     smx_retry=0;
     smx_tick();
+    aout_tick();
     /* Include mixing and wake-up jitter in the poll period. Skip missed
        slots after a long stall instead of spinning on a backlog of polls. */
     next+=interval;
@@ -1576,7 +1599,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     svc_c = svc_c.replace(
         pump,
         "static int aout_frontend_clock;\n"
-        "void swr_audout_tick(void){ aout_tick(); if(aout_frontend_clock) smx_tick(); }",
+        "void swr_audout_tick(void){ if(aout_frontend_clock){ smx_tick(); aout_poll(200); } else aout_tick(); }",
     ).replace(
         clock_start,
         "aout_frontend_clock=plat_thread(aout_clock,NULL,256*1024)!=0;\n  if(aout_frontend_clock)",

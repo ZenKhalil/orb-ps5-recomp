@@ -17,7 +17,7 @@ def direct_clock(tmp_path_factory):
     staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
     source = (staged / "svc_core.c").read_text()
     start = source.index("#define AOUT_MAX")
-    end = source.index("static void aout_tick(void){", start)
+    end = source.index("/* PCM output can't depend", start)
     dispatch = source.index("static int audout_obj(", end)
     (work / "ports.inc").write_text(source[start:end] + source[dispatch:source.index("static SvcObj* aout_new", dispatch)])
     probe = work / "port.c"
@@ -108,6 +108,31 @@ static void flush_test(unsigned released,unsigned queued,int partial){
     assert(command(5,0)==1 && gr64(128)==next);
 }
 int main(int argc,char **argv){
+    if(argc==2){
+        /* One second of overdue audio must not monopolize the shared
+           timer. Keep every sample and release its tag only once. */
+        g_aouts=&port;
+        command(1,0);
+        append(48000,42);
+        now=1000000000ull;
+        for(unsigned round=1;round<=25;round++){
+            aout_tick();
+            if(port.played!=round*8*240 || submitted!=port.played) return 2;
+            if(signals!=(round==25)) return 3;
+        }
+        assert(command(5,0)==1 && gr64(128)==42 && command(5,0)==0);
+        /* The synchronous release query still accounts for all due
+           samples at the time of the IPC. */
+        append(48000,43);
+        now+=1000000000ull;
+        assert(command(5,0)==1 && gr64(128)==43 && submitted==48000);
+        /* The fallback clock might only run once per video frame. */
+        append(4800,44);
+        now+=100000000ull;
+        aout_poll(200);
+        assert(submitted==4800 && port.nrel==1 && port.rel[0]==44);
+        return 0;
+    }
     unsigned frames=atoi(argv[1]), delay=atoi(argv[2]), poll_us=atoi(argv[3]);
     if(argc==5){ flush_test(frames,delay,poll_us); return 0; }
     command(1,0);
@@ -147,6 +172,10 @@ int main(int argc,char **argv){
     subprocess.run([cc, "-std=gnu11", "-fshort-wchar", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
                     "-I", Path(__file__).resolve().parents[1] / "ps5", probe, "-lm", "-o", binary], check=True)
     return binary
+
+
+def test_pcm_backlog_yields_between_timer_polls(direct_clock):
+    subprocess.run([direct_clock, "backlog"], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("frames", [120, 239, 240, 241, 256, 480, 512, 1024, 1536])

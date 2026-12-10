@@ -27,7 +27,11 @@ def clock_startup(tmp_path_factory):
     probe.write_text(r"""
 #include <stdlib.h>
 static int error, starts, direct_ticks, mix_ticks, warnings;
-static void aout_tick(void) { ++direct_ticks; }
+static void aout_tick(void) { if(error) abort(); ++direct_ticks; }
+static void aout_poll(unsigned limit) {
+    if(!error || limit!=200 || mix_ticks!=direct_ticks+1) abort();
+    ++direct_ticks;
+}
 static void smx_tick(void) { ++mix_ticks; }
 static void aout_clock(void *arg) { abort(); }
 static int plat_thread(void (*entry)(void *), void *arg, unsigned stack) {
@@ -82,16 +86,19 @@ static int smx_retry;
 static void smx_retry_small(void){ abort(); }
 static void plat_thread_high_priority(void){ boosted++; }
 static u64 plat_ns(void){ return now; }
-static void aout_tick(void){ ports++; }
+static void aout_tick(void){
+    if(++ports!=polls) exit(6);
+    /* PCM catch-up can be expensive. It must follow this poll's mixer
+       wakeup, and its work still counts against the next deadline. */
+    if(work<2500000 || polls==10) now+=work;
+}
 static void smx_tick(void){
-    if(ports!=++polls || boosted!=1 || smx_retry) exit(1);
-    if(polls==4001) exit(0);
+    if(ports!=polls || boosted!=1 || smx_retry) exit(1);
+    if(++polls==4001) exit(0);
     /* Give the first retry a late wake, or let mixing itself take its slot.
        Neither case may run the retry or move the next regular deadline. */
     if(polls==(work>=2500000 ? 10 : 1) && (jitter>=1250000 || work>=1250000))
         smx_retry=1;
-    /* Inject the long pause only once. The normal cadence should resume. */
-    if(work<2500000 || polls==10) now+=work;
 }
 static void plat_sleep_ns(i64 ns){
     if(ns<=0 || ns>2500000) exit(2);
@@ -117,3 +124,38 @@ int main(int argc,char **argv){
     binary = tmp_path / "cadence"
     subprocess.run([cc, "-std=c11", probe, "-o", binary], check=True)
     subprocess.run([binary, str(work_us), str(oversleep_us)], check=True, timeout=5)
+
+
+def test_renderer_clock_sets_priority_once_and_keeps_five_ms_deadlines(tmp_path):
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+    staged = stage_runtime_sources(DEFAULT_UPSTREAM, tmp_path / "staged")
+    service = (staged / "svc_core.c").read_text()
+    start = service.index("static void audio_clock(void* arg)")
+    end = service.index("static int audren_obj(", start)
+    (tmp_path / "timer.inc").write_text(service[start:end])
+    probe = tmp_path / "renderer.c"
+    probe.write_text(r"""
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint64_t u64;
+typedef int64_t i64;
+static u64 now;
+static int g_aud_ev, g_aud_catchup, boosts, signals;
+static void plat_thread_high_priority(void){ boosts++; }
+u64 guest_ns(void){ return now; }
+static void plat_sleep_ns(i64 ns){
+    if(ns<=0 || ns>1000000 || boosts!=1) exit(1);
+    now+=ns;
+}
+static void kevent_signal(int event){
+    if(now!=++signals*5000000ull || boosts!=1) exit(2);
+    if(signals==2000) exit(0);
+}
+#include "timer.inc"
+int main(void){ audio_clock(NULL); return 3; }
+""")
+    binary = tmp_path / "renderer"
+    subprocess.run([cc, "-std=c11", probe, "-o", binary], check=True)
+    subprocess.run([binary], check=True, timeout=5)
