@@ -363,7 +363,7 @@ g_logf=fopen(p,"w");
         "     full packet is due. Limit the correction to one part per thousand. */\n"
         "  if(q->auto_reserve && q->primed && q->buffer_frames<q->auto_reserve){\n"
         "    double error=(double)q->count-q->buffer_frames;\n"
-        "    double band=q->buffer_frames<=4*SWR_AUDIO_FRAMES ? 120.0 : 240.0;\n"
+        "    double band=q->buffer_frames<=20*48 ? 120.0 : 240.0;\n"
         "    target=1.0+(error < -band ? -.001 : error > band ? .001 : error/(1000.0*band));\n"
         "  }\n"
         "  if(!smooth) q->rate=target;",
