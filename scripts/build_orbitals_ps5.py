@@ -250,7 +250,7 @@ g_logf=fopen(p,"w");
     write_if_changed(staged_dir / "plat.c", plat_c)
 
     # 3) audio.c + audio_queue.h: PS5 libSceAudioOut 240<->256 ring, high-priority output worker,
-    #    default audio_slowdown=0 (1.0000x Bink2 lip-sync), gentle >2*reserve catchup, and re-prime
+    #    bounded playback correction in both timing modes, gentle catchup, and re-prime
     #    after empty fade-out so queue=0 never buzzes at 100 Hz.
     aq_h = (rt / "audio_queue.h").read_text(encoding="utf-8")
     # Traverse the playback ring without division in the per-frame hot path.
@@ -277,11 +277,16 @@ g_logf=fopen(p,"w");
         "  if(!smooth) q->rate=1;"
     )
     assert aq_anchor in aq_h, "audio_queue.h target/floor anchor missing"
+    # Older installations can keep audio_slowdown=1 in their writable INI.
+    # Smooth the transition in that mode, never scale speech to the fill level.
+    aq_h = aq_h.replace(
+        "  /* 100ms is the adaptive reserve. a producer giving half real time ends up around half speed, playback never\n"
+        "     speeds up to throw away backlog */",
+        "  /* Both modes use the same small speed corrections. Smooth mode ramps between them. */",
+    )
     aq_h = aq_h.replace(
         aq_anchor,
-        "  double target=smooth ? ((q->count*4 >= q->reserve) ? 1.0 : (double)q->count/(double)q->reserve)\n"
-        "                       : ((q->count > q->reserve*2) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0));\n"
-        "  if(target>1.015) target=1.015; if(target<.78) target=.78;\n"
+        "  double target=(q->count > q->reserve*2) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0);\n"
         "  if(!smooth) q->rate=target;",
         1,
     )
@@ -348,6 +353,8 @@ g_logf=fopen(p,"w");
     audio_c = '#include "orbitals_plat_ps5.h"\n' + audio_c
     assert "int g_opt_audio_slowdown=1;" in audio_c, "audio.c g_opt_audio_slowdown anchor missing"
     audio_c = audio_c.replace("int g_opt_audio_slowdown=1;", "int g_opt_audio_slowdown=0;", 1)
+    audio_c = audio_c.replace("lossless output queue, adaptive smooth slowdown enabled (F1)",
+                              "48 kHz output queue, bounded playback rate")
     prime_mode = "output_queue.prime= on? 960 : 2400;"
     if audio_c.count(prime_mode) != 1:
         raise ValueError("Expected one low-latency audio configuration")
@@ -485,6 +492,10 @@ g_logf=fopen(p,"w");
     main_c = (rt / "main.c").read_text(encoding="utf-8")
     assert '{"audio_slowdown","1",' in main_c, "main.c audio_slowdown INI default anchor missing"
     main_c = main_c.replace('{"audio_slowdown","1",', '{"audio_slowdown","0",', 1)
+    main_c = main_c.replace(
+        "1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample (F1)",
+        "1 = smooth the small playback speed adjustments used to manage the PS5 audio queue",
+    )
     main_c = main_c.replace("GuestFn swr_interp_entry;", "extern GuestFn swr_interp_entry;", 1)
     main_c = main_c.replace(
         "int code_dynamic_call(u64 pc){\n"

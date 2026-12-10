@@ -68,7 +68,7 @@ def test_smx_audio_no_zero_hole_and_nvn_o3_hot_cool(tmp_path) -> None:
     assert 'q->primed=0; q->waiting=0;' in build_rt
     assert 'q->waiting>=q->prime_timeout' in build_rt
     assert '0.992' in build_rt
-    assert "if(target>1.015) target=1.015; if(target<.78) target=.78;" in build_rt
+    assert "target=.78" not in build_rt
     # Starvation-free PS5 5-tier priority hierarchy (Wwise 635/640, Render/prio42 680, Main/prio43 690, workers 700, bg 735)
     assert "ps5_nx_prio_(int p)" in build_rt
     assert "ps5_wwise_entry_" in build_rt

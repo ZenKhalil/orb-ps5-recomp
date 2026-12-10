@@ -75,6 +75,6 @@ int main(int argc, char **argv) {
 def test_refill_advances_audio_without_replaying_the_previous_sample(recovery_probe, gap, smooth, bursts):
     result = subprocess.run([recovery_probe, str(gap), str(smooth), str(bursts)], check=True, capture_output=True, text=True)
     consumed, jump, final = map(float, result.stdout.split())
-    assert consumed >= 180  # Includes the slowest supported playback rate (0.78x).
+    assert consumed >= 238  # At least 240 * 0.992, rounded down.
     assert jump < 0.02
     assert final == pytest.approx(-0.5, abs=1e-5)
