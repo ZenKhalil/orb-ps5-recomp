@@ -44,6 +44,7 @@ char g_datadir[1024];
 static uint32_t buttons[2];
 static int missing_p1, missing_p2, offline[2], moving[2];
 static uint8_t connection_count[2];
+static uint64_t report_us[2];
 u64 plat_ns(void) { return tick; }
 int plat_mkdir(const char *p) { return 0; }
 void ini_set(const char *k, const char *v) {}
@@ -71,6 +72,8 @@ int32_t scePadReadState(int32_t h, void *data) {
     OrbPs5PadData *d = data;
     d->connected_count = connection_count[h-1];
     d->connected = !offline[h-1]; d->buttons = buttons[h-1];
+    d->timestamp_us = report_us[h-1];
+    if (offline[h-1]) memset((uint8_t *)data + 0x4d, 0xa5, 3);  /* ABI padding */
     d->lx = d->ly = d->rx = d->ry = 128;
     if (moving[h-1]) {
         d->lx = 202; d->ly = 45; d->rx = 29; d->ry = 203;
@@ -395,7 +398,53 @@ static void check_missed_read(int slot, const char *mode) {
     CHECK(*connected && !pad->buttons && !pad->lx && !pad->ly && !pad->rx && !pad->ry);
 }
 
+static void check_report_time(int slot, const char *mode, const char *delivery) {
+    orbitals_input_ini("gyro", "always");
+    orbitals_input_ini("gyro_delivery", delivery);
+    if (!strcmp(mode, "fallback")) {
+        report_us[slot] = UINT64_MAX;
+        poll(0, 0);
+        poll(0, 0);
+        CHECK(P[slot].last_t == tick && pending(slot) > 0);
+        return;
+    }
+    report_us[slot] = 1000000;
+    poll(0, 0);
+    report_us[slot] += 10000;
+    poll(0, 0);
+    CHECK(pending(slot) > 0);
+    u64 last = P[slot].last_t, published = Acc[slot].rate_ns;
+    if (!strcmp(mode, "duplicate")) {
+        for (int i = 0; i < 8; ++i) {
+            poll(0, 0);
+            CHECK(Acc[slot].pitch == 0 && Acc[slot].rate_ns == published);
+            CHECK(P[slot].last_t == last && pending(1-slot) > 0);
+        }
+        poll(PS5_BTN_TOUCHPAD, PS5_BTN_TOUCHPAD);
+        CHECK(!pending(slot) && P[slot].button_was);  /* buttons remain live */
+    } else if (!strcmp(mode, "reconnect")) {
+        ++connection_count[slot];
+        poll(0, 0);  /* A new pad may reuse the old timestamp. */
+        CHECK(!pending(slot));
+    } else {
+        if (!strcmp(mode, "reset")) report_us[slot] = 5000;
+        else report_us[slot] += 60000;  /* long sensor gap despite a fast poll */
+        poll(0, 0);
+        CHECK(!Acc[slot].pitch && Acc[slot].rate_ns == published);
+    }
+    report_us[slot] += 16000;
+    tick += 26000000;  /* The host polls after 36 ms, but only 16 ms of motion elapsed. */
+    poll(0, 0);
+    CHECK(pending(slot) > 0);
+    if (G.latest) CHECK(Acc[slot].rate_ns == tick);
+    else CHECK(fabs(Acc[slot].pitch - RAD2DEG * .016 * 1.5) < .00001);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "report-time")) {
+        check_report_time(atoi(argv[2]), argv[3], argv[4]);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "missed-read")) {
         check_missed_read(atoi(argv[2]), argv[3]);
         return 0;
@@ -532,3 +581,11 @@ def test_overlapping_circle_obeys_menu_debounce(poll_gyro, tmp_path):
 @pytest.mark.parametrize("mode", ["startup", "recovery", "disconnect", "timeout"])
 def test_transient_read_error_preserves_movement(poll_gyro, tmp_path, slot, mode):
     subprocess.run([poll_gyro, "missed-read", str(slot), mode], cwd=tmp_path, check=True, timeout=5)
+
+
+@pytest.mark.parametrize("slot", [0, 1], ids=["p1", "p2"])
+@pytest.mark.parametrize("mode", ["duplicate", "reconnect", "reset", "gap", "fallback"])
+@pytest.mark.parametrize("delivery", ["samples", "latest"])
+def test_gyro_uses_fresh_controller_reports(poll_gyro, tmp_path, slot, mode, delivery):
+    subprocess.run([poll_gyro, "report-time", str(slot), mode, delivery],
+                   cwd=tmp_path, check=True, timeout=5)

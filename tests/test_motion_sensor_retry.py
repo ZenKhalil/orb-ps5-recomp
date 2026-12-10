@@ -65,9 +65,13 @@ int main(void) {
     CHECK(calls[1] == 1 && calls[2] == 1 && samples[1] == 0);
     poll_ms(1499);
     CHECK(calls[2] == 1);
+    read_result = -1;
+    poll_ms(1500);  /* Retain held controls, but defer enabling sensors until a good read. */
+    CHECK(g_pad2_connected && calls[2] == 1 && samples[1] == 0);
+    read_result = 0;
     physical = 0;
     g_inj[1].keepalive_ns = 6000000000ULL;
-    poll_ms(1500);
+    poll_ms(1501);
     CHECK(g_pad2_connected && calls[2] == 1);
     physical = 1;
     read_result = -1;

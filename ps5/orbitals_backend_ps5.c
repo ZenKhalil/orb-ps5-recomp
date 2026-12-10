@@ -34,7 +34,8 @@ typedef struct OrbPs5PadData {
     OrbPs5Vec3 acceleration;
     OrbPs5Vec3 angular_velocity;
     uint8_t touch_data[24];
-    int32_t connected;
+    uint8_t connected;
+    uint8_t pad1[3];
     uint64_t timestamp_us;
     uint8_t extension[16];
     uint8_t connected_count;
@@ -45,6 +46,7 @@ _Static_assert(offsetof(OrbPs5PadData, orientation) == 0x0C, "orientation");
 _Static_assert(offsetof(OrbPs5PadData, acceleration) == 0x1C, "acceleration");
 _Static_assert(offsetof(OrbPs5PadData, angular_velocity) == 0x28, "angular_velocity");
 _Static_assert(offsetof(OrbPs5PadData, connected) == 0x4C, "connected");
+_Static_assert(offsetof(OrbPs5PadData, timestamp_us) == 0x50, "timestamp_us");
 _Static_assert(offsetof(OrbPs5PadData, connected_count) == 0x68, "connected_count");
 _Static_assert(sizeof(OrbPs5PadData) == 120, "ScePadData == 120");
 
@@ -449,11 +451,13 @@ void video_poll(void) {
     uint32_t injected_pressed[2] = { 0, 0 };
     uint32_t injected_buttons[2] = { 0, 0 };
     PadMotion samples[2];
+    bool gyro_report[2] = {false, false};
     bool have_sample[2] = {false, false};
 
     for (int s = 0; s < 2; ++s) {
         uint32_t previous_buttons = g_slots[s].state.buttons;
         uint8_t previous_connection = g_slots[s].state.connected_count;
+        uint64_t previous_us = g_slots[s].state.connected ? g_slots[s].state.timestamp_us : 0;
         PadState ps;
         memset(&ps, 0, sizeof ps);
         int connected = 0;
@@ -466,7 +470,7 @@ void video_poll(void) {
                 connected = 1;
                 raw_btns[s] |= d.buttons;
                 ps.buttons = map_ps5_to_switch_buttons(d.buttons, d.l2, d.r2);
-                pad_enable_motion(&g_slots[s], now);
+                if (read_state == PAD_FRESH) pad_enable_motion(&g_slots[s], now);
                 ps.lx = axis_u8_to_s16(d.lx, 0);
                 ps.ly = axis_u8_to_s16(d.ly, 1); /* Switch +Y is UP */
                 ps.rx = axis_u8_to_s16(d.rx, 0);
@@ -476,7 +480,11 @@ void video_poll(void) {
 
                 if (read_state == PAD_FRESH && orbitals_gyro_wanted() && g_slots[s].motion_on) {
                     PadMotion m;
-                    m.t_ns = now;
+                    /* Integrate sensor time, independent of frontend scheduling.
+                       A repeated report still carries button state, but no new motion. */
+                    gyro_report[s] = true;
+                    uint64_t report_ns = d.timestamp_us <= UINT64_MAX / 1000 ? d.timestamp_us * 1000 : 0;
+                    m.t_ns = report_ns ? report_ns : now;
                     m.gyro[0] = d.angular_velocity.x;
                     m.gyro[1] = d.angular_velocity.y;
                     m.gyro[2] = d.angular_velocity.z;
@@ -484,7 +492,8 @@ void video_poll(void) {
                     m.accel[1] = d.acceleration.y * 9.80665f;
                     m.accel[2] = d.acceleration.z * 9.80665f;
                     samples[s] = m;
-                    have_sample[s] = true;
+                    have_sample[s] = !report_ns || d.timestamp_us != previous_us ||
+                                     d.connected_count != previous_connection;
                 }
             }
         }
@@ -551,7 +560,7 @@ void video_poll(void) {
         if (allowed && injected)
             staged[s].buttons |= map_ps5_to_switch_buttons(injected & ~inj->menu_buttons, 0, 0);
         /* On a missed menu read, keep the last button state and clear pending aim with zero samples. */
-        if (have_sample[s] || (!allowed && d->connected && g_slots[s].motion_on && orbitals_gyro_wanted())) {
+        if (gyro_report[s] || (!allowed && d->connected && g_slots[s].motion_on && orbitals_gyro_wanted())) {
             u16 zl = (u16)((uint32_t)d->l2 * 128u);
             /* The gyro controls use SDL gamepad button indices. */
             uint32_t gameplay = d->buttons & ~g_slots[s].menu_buttons;
