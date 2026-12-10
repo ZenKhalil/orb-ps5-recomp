@@ -1167,13 +1167,18 @@ static int pw_state_byte(const char *text, unsigned *value) {
             smemo_anchor,
             "static tex_memo_e g_tmemo[8192]; static struct { uint32_t key; uint32_t sub; LONG gen; VkSampler s; VkSampler nocmp_s; uint8_t cmp; } g_smemo[2048]; static uint32_t g_memo_sub = 1;\n"
             "static int memo_on(void) { static int v = -1; if (v < 0) v = vkc_int(\"tex_memo\", 1); return v; }\n"
+            "/* The submit thread also reuses the last complete descriptor set. Count transient\n"
+            "   views so a later stable binding cannot mask one earlier in the same set. */\n"
+            "static uint64_t g_transient_views;\n"
             "static VkImageView tex_view_m(int tid, const vks_bind *b, VkImageLayout *layout, vkt_image **out_im) {\n"
-            "    if (!memo_on() || tid <= 0) return tex_view(tid, b, layout, out_im);\n"
+            "    if (tid <= 0) return tex_view(tid, b, layout, out_im);\n"
+            "    int use_m = memo_on();\n"
             "    uint64_t key = (uint64_t)(uint32_t)tid | (uint64_t)(b->vtype & 0xff) << 32 | (uint64_t)(b->ms & 1) << 40 | (uint64_t)(b->depth & 1) << 41 | (uint64_t)(b->ct & 0xff) << 42;\n"
             "    LONG gen = g_vkt_reg_gen; uint64_t h = key * 0x9E3779B97F4A7C15ull; tex_memo_e *e = &g_tmemo[h >> 51];\n"
-            "    if (e->key == key && e->sub == g_memo_sub && e->gen == gen) { *layout = e->layout; *out_im = e->im; return e->view; }\n"
+            "    if (use_m && e->key == key && e->sub == g_memo_sub && e->gen == gen) { *layout = e->layout; *out_im = e->im; return e->view; }\n"
             "    VkImageView v = tex_view(tid, b, layout, out_im);\n"
-            "    if (g_vkt_reg_gen == gen) { e->key = key; e->sub = g_memo_sub; e->gen = gen; e->view = v; e->layout = *layout; e->im = *out_im; }\n"
+            "    if (!v || !*out_im) ++g_transient_views;\n"
+            "    else if (use_m && g_vkt_reg_gen == gen) { e->key = key; e->sub = g_memo_sub; e->gen = gen; e->view = v; e->layout = *layout; e->im = *out_im; }\n"
             "    return v;\n"
             "}\n"
             "static VkSampler samp_get_m_info(int sid, int *out_cmp, VkSampler *out_nocmp) {\n"
@@ -1334,8 +1339,10 @@ static int pw_state_byte(const char *text, unsigned *value) {
             "        if (g_lset[st].ds && g_lset[st].sh == sh && g_lset[st].rs == S && g_lset[st].ver == g_bver[st] && g_lset[st].seq == seq && g_lset[st].regen == regen && g_lset[st].pgen == pgen && g_lset[st].binst == binst) {\n"
             "            if (meta->ndyn) memcpy(dyn_offs, g_lset[st].dyn_offs, meta->ndyn * sizeof(uint32_t));\n"
             "            g_n_set_reused++; PH1(PH_WSET); return g_lset[st].ds; }\n"
+            "        uint64_t transient_before = g_transient_views;\n"
             "        VkDescriptorSet r = (meta->eligible && dc_on() && !g_pd && !g_td_on && !ubstat_on()) ? write_set_dc(sh, meta, st, dyn_offs) : write_set_(sh, meta, st, swrites, dyn_offs);\n"
-            "        g_lset[st].sh = sh; g_lset[st].rs = S; g_lset[st].ver = g_bver[st]; g_lset[st].seq = seq; g_lset[st].regen = regen; g_lset[st].pgen = pgen; g_lset[st].binst = binst; g_lset[st].ds = r;\n"
+            "        g_lset[st].sh = sh; g_lset[st].rs = S; g_lset[st].ver = g_bver[st]; g_lset[st].seq = seq; g_lset[st].regen = regen; g_lset[st].pgen = pgen; g_lset[st].binst = binst;\n"
+            "        g_lset[st].ds = g_transient_views == transient_before ? r : VK_NULL_HANDLE;\n"
             "        g_lset[st].ndyn = meta->ndyn; if (meta->ndyn) memcpy(g_lset[st].dyn_offs, dyn_offs, meta->ndyn * sizeof(uint32_t));\n"
             "        PH1(PH_WSET); return r;\n"
             "    }\n"
@@ -1373,6 +1380,7 @@ static int pw_state_byte(const char *text, unsigned *value) {
             "            VkDescriptorImageInfo *o = &ii[t]; *o = (VkDescriptorImageInfo){R0.samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};\n"
             "            if (b->kind == VKB_TEX || b->kind == VKB_TEX_UBO) {\n"
             "                vkt_image *im = NULL; o->imageView = tex_view_m(tid, b, &o->imageLayout, &im);\n"
+            "                if (tid > 0 && (!im || !o->imageView)) in_dc = 0;\n"
             "                int cmp_ = 0; VkSampler nocmp_s_ = VK_NULL_HANDLE; o->sampler = samp_get_m_info(sid, &cmp_, &nocmp_s_);\n"
             "                if (!o->imageView) o->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
             "                if (tid > 0 && o->imageView) { uint32_t sl = (uint32_t)tid & 4095u; g_dc_tex_sub[sl].tid = tid; g_dc_tex_sub[sl].sub = g_memo_sub; g_dc_tex_sub[sl].regen = regen; }\n"
@@ -1730,76 +1738,124 @@ static int pw_state_byte(const char *text, unsigned *value) {
             "static VkImageView tex_view(int tid, const vks_bind *b, VkImageLayout *layout, vkt_image **out_im) {"
         )
         assert btex_decl_anchor in text, "vk_replay.c btex_decl_anchor missing"
-        btex_helper = (
-            "const vks_shader *g_cur_sh_pub;   // the shader whose set is being written (tex_view's log)\n"
-            "static const vkf_info *tbuf_fi(const vkt_reg *r, int ct);\n"
-            "static VkFormatFeatureFlags fmt_features(VkFormat f, int buffer);\n"
-            "typedef struct { uint64_t mem, hash; uint32_t n; VkFormat f; VkImageViewType vt; VkImage img; vk_alloc a; VkImageView view; } btex_img;\n"
-            "static btex_img g_btex[256]; static int g_nbtex;\n"
-            "static VkImageView btex_view(const vkt_reg *r, const vks_bind *b, VkImageLayout *layout) {\n"
-            "    if (!b || !r->t.mem) return VK_NULL_HANDLE;\n"
-            "    VkImageViewType vt = b->vtype;\n"
-            "    int one_d = vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY;\n"
-            "    if (!one_d && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return VK_NULL_HANDLE;\n"
-            "    const vkf_info *fi = tbuf_fi(r, b->ct);\n"
-            "    if (!fi || !fi->vk || fi->conv != VKF_COPY || !fi->bpb || !(fmt_features(fi->vk, 0) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return VK_NULL_HANDLE;\n"
-            "    uint32_t n = r->t.d.width; if (!n || n > 4096) return VK_NULL_HANDLE;\n"
-            "    size_t bytes = (size_t)n * fi->bpb;\n"
-            "    if (IsBadReadPtr(r->t.mem, bytes)) return VK_NULL_HANDLE;\n"
-            "    uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < bytes; i++) h = (h ^ ((const uint8_t *)r->t.mem)[i]) * 1099511628211ull;\n"
-            "    uint64_t mem = (uint64_t)(uintptr_t)r->t.mem;\n"
-            "    for (int i = 0; i < g_nbtex; i++)\n"
-            "        if (g_btex[i].hash == h && g_btex[i].n == n && g_btex[i].f == fi->vk && g_btex[i].vt == vt) { *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; return g_btex[i].view; }\n"
-            '    if (g_nbtex == 256) { RED_ONCE(35, "buffer textures read as images: 256 distinct contents already, the next ones read 0"); return VK_NULL_HANDLE; }\n'
-            "    btex_img *e = &g_btex[g_nbtex];\n"
-            "    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, one_d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, fi->vk, {n, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,\n"
-            "                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};\n"
-            "    if (vkCreateImage(g_vk.dev, &ci, NULL, &e->img) != VK_SUCCESS) return VK_NULL_HANDLE;\n"
-            "    VkMemoryRequirements mr; vkGetImageMemoryRequirements(g_vk.dev, e->img, &mr);\n"
-            "    if (vk_alloc_mem(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->a)) { vkDestroyImage(g_vk.dev, e->img, NULL); return VK_NULL_HANDLE; }\n"
-            "    vkBindImageMemory(g_vk.dev, e->img, e->a.mem, e->a.off);\n"
-            "    VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, e->img, vt, fi->vk, fi->swz, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};\n"
-            "    if (vkCreateImageView(g_vk.dev, &vci, NULL, &e->view) != VK_SUCCESS) { vkDestroyImage(g_vk.dev, e->img, NULL); return VK_NULL_HANDLE; }\n"
-            "    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};\n"
-            "    VkBuffer sb; vk_alloc sm; int ok = 0;\n"
-            "    if (vkCreateBuffer(g_vk.dev, &bi, NULL, &sb) == VK_SUCCESS) {\n"
-            "        VkMemoryRequirements bmr; vkGetBufferMemoryRequirements(g_vk.dev, sb, &bmr);\n"
-            "        if (!vk_alloc_mem(&bmr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, &sm)) {\n"
-            "            vkBindBufferMemory(g_vk.dev, sb, sm.mem, sm.off);\n"
-            "            if (sm.map) {\n"
-            "                memcpy(sm.map, r->t.mem, bytes);\n"
-            "                VkCommandBuffer cb = vk_once_begin();\n"
-            "                vk_image_barrier(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);\n"
-            "                VkBufferImageCopy rg = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {n, 1, 1}};\n"
-            "                vkCmdCopyBufferToImage(cb, sb, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);\n"
-            "                vk_image_barrier(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,\n"
-            "                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);\n"
-            "                ok = !vk_once_end(cb);\n"
-            "            }\n"
-            "            vk_free_mem(&sm);\n"
-            "        }\n"
-            "        vkDestroyBuffer(g_vk.dev, sb, NULL);\n"
-            "    }\n"
-            "    if (!ok) { vkDestroyImageView(g_vk.dev, e->view, NULL); vkDestroyImage(g_vk.dev, e->img, NULL); return VK_NULL_HANDLE; }\n"
-            "    e->mem = mem; e->hash = h; e->n = n; e->f = fi->vk; e->vt = vt; g_nbtex++;\n"
-            '    VKLOG("buffer texture %#llx (%u texels, %s) read as a %s image: its texels copied, the slot no longer reads 0", (unsigned long long)mem, n, fi->name, one_d ? "1D" : "2D");\n'
-            "    *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
-            "    return e->view;\n"
-            "}\n"
-            "static VkImageView tex_view(int tid, const vks_bind *b, VkImageLayout *layout, vkt_image **out_im) {"
-        )
+        # Buffer textures can change without being registered again. A view
+        # describes one snapshot. Only real images may persist in the
+        # registration-based caches, including across a submission split.
+        btex_helper = r"""const vks_shader *g_cur_sh_pub;
+static const vkf_info *tbuf_fi(const vkt_reg *r, int ct);
+static VkFormatFeatureFlags fmt_features(VkFormat f, int buffer);
+typedef struct {
+    uint64_t hash, used;
+    uint32_t n;
+    VkFormat f;
+    VkImageViewType vt;
+    VkComponentMapping swz;
+    VkImage img;
+    vk_alloc a;
+    VkImageView view;
+} btex_img;
+enum { BTEX_SLOTS = 256 };
+static btex_img *g_btex[BTEX_SLOTS];
+static uint64_t g_btex_clock;
+
+static void btex_free(void *arg) {
+    btex_img *e = arg;
+    if (e->view) vkDestroyImageView(g_vk.dev, e->view, NULL);
+    vkDestroyImage(g_vk.dev, e->img, NULL);
+    vk_free_mem(&e->a);
+    free(e);
+}
+static void btex_shutdown(void) {
+    for (unsigned i = 0; i < BTEX_SLOTS; ++i) {
+        if (g_btex[i]) btex_free(g_btex[i]);
+        g_btex[i] = NULL;
+    }
+}
+static uint64_t btex_hash(const uint8_t *src, size_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ src[i]) * 1099511628211ull;
+    return h;
+}
+static VkImageView btex_view(const vkt_reg *r, const vks_bind *b, VkImageLayout *layout) {
+    if (!b || !r->t.mem) return VK_NULL_HANDLE;
+    VkImageViewType vt = b->vtype;
+    int one_d = vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    if (!one_d && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return VK_NULL_HANDLE;
+    const vkf_info *fi = tbuf_fi(r, b->ct);
+    if (!fi || !fi->vk || fi->conv != VKF_COPY || !fi->bpb ||
+        !(fmt_features(fi->vk, 0) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return VK_NULL_HANDLE;
+    uint32_t n = r->t.d.width;
+    if (!n || n > 4096) return VK_NULL_HANDLE;
+    size_t bytes = (size_t)n * fi->bpb;
+    if (IsBadReadPtr(r->t.mem, bytes)) return VK_NULL_HANDLE;
+    uint64_t h = btex_hash(r->t.mem, bytes);
+    unsigned slot = 0;
+    for (unsigned i = 0; i < BTEX_SLOTS; ++i) {
+        btex_img *hit = g_btex[i];
+        if (!hit) { slot = i; break; }
+        if (hit->hash == h && hit->n == n && hit->f == fi->vk && hit->vt == vt &&
+            !memcmp(&hit->swz, &fi->swz, sizeof fi->swz)) {
+            hit->used = ++g_btex_clock;
+            *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            return hit->view;
+        }
+        if (hit->used < g_btex[slot]->used) slot = i;
+    }
+
+    /* The upload command buffer runs before this submission's draws. Its
+       staging bytes stay live until completion, without a CPU fence wait. */
+    VkCommandBuffer cb = vks_upload_cb();
+    if (!cb) return VK_NULL_HANDLE;
+    btex_img *e = calloc(1, sizeof *e);
+    if (!e) return VK_NULL_HANDLE;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, one_d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
+        fi->vk, {n, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (vkCreateImage(g_vk.dev, &ci, NULL, &e->img) != VK_SUCCESS) { free(e); return VK_NULL_HANDLE; }
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(g_vk.dev, e->img, &mr);
+    if (vk_alloc_mem(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->a)) {
+        vkDestroyImage(g_vk.dev, e->img, NULL);
+        free(e);
+        return VK_NULL_HANDLE;
+    }
+    if (vkBindImageMemory(g_vk.dev, e->img, e->a.mem, e->a.off) != VK_SUCCESS) goto fail;
+    VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, e->img, vt, fi->vk, fi->swz,
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageView view;
+    if (vkCreateImageView(g_vk.dev, &vci, NULL, &view) != VK_SUCCESS) goto fail;
+    e->view = view;
+    VkBuffer sb;
+    VkDeviceSize offset;
+    uint8_t *stage = arena(bytes, 4u * fi->bpb, &sb, &offset);
+    if (!stage) goto fail;
+    memcpy(stage, r->t.mem, bytes);
+    /* Hash the actual snapshot in case the guest wrote during allocation. */
+    e->hash = btex_hash(stage, bytes);
+    e->n = n; e->f = fi->vk; e->vt = vt; e->swz = fi->swz;
+    vk_image_barrier(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy rg = {offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {n, 1, 1}};
+    vkCmdCopyBufferToImage(cb, sb, e->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+    vk_image_barrier(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+    e->used = ++g_btex_clock;
+    if (g_btex[slot]) vk_retire(btex_free, g_btex[slot]);
+    g_btex[slot] = e;
+    *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return e->view;
+fail:
+    btex_free(e);
+    return VK_NULL_HANDLE;
+}
+static VkImageView tex_view(int tid, const vks_bind *b, VkImageLayout *layout, vkt_image **out_im) {"""
         text = text.replace(btex_decl_anchor, btex_helper, 1)
-        btex_call_anchor = (
-            '        if (fresh && nseen < 64) { seen[nseen++] = k; VKLOG("buffer texture sampled as an image: shader %s binding %u (dim %u) texture %d, %u texels, format %#x, present %llu", cs ? cs->key : "?", b ? b->binding : 999u, b ? (unsigned)b->dim : 0u, tid, (unsigned)r.t.d.width, (unsigned)r.t.d.format, (unsigned long long)atomic_load(&g_vk.presents)); }\n'
-            "        return VK_NULL_HANDLE; }"
-        )
-        assert btex_call_anchor in text, "vk_replay.c btex_call_anchor missing"
-        text = text.replace(
-            btex_call_anchor,
-            '        if (fresh && nseen < 64) { seen[nseen++] = k; VKLOG("buffer texture sampled as an image: shader %s binding %u (dim %u) texture %d, %u texels, format %#x, present %llu", cs ? cs->key : "?", b ? b->binding : 999u, b ? (unsigned)b->dim : 0u, tid, (unsigned)r.t.d.width, (unsigned)r.t.d.format, (unsigned long long)atomic_load(&g_vk.presents)); }\n'
-            "        return btex_view(&r, b, layout); }",
-            1,
-        )
+        start = text.index("    if (r.t.d.target == NVN_TEXTURE_TARGET_BUFFER) {", text.index(btex_helper))
+        end = text.index("    vkt_image *im = vkt_resolve(&r.t);", start)
+        text = text[:start] + "    if (r.t.d.target == NVN_TEXTURE_TARGET_BUFFER) return btex_view(&r, b, layout);\n" + text[end:]
+        shutdown = "    g_ndct = 0; vk_hm_free(&g_dct_of);"
+        assert text.count(shutdown) == 1
+        text = text.replace(shutdown, shutdown + "\n    btex_shutdown();", 1)
     elif name == "vk_present.c":
         # Wire custom Orbitals retro-anime L3+R3 HUD & Control Deck + native Vulkan 2x Optical-Flow FrameGen
         text = text.replace(
