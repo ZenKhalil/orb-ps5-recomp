@@ -1348,7 +1348,7 @@ static void smx_release_tail(SmxStream* s){
   s->consumed+=left;
 }
 
-static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
+static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 now,
                       enum SmxMode mode, u32 room){
   /* Consecutive short interruptions can accumulate more missed samples
      than one gap. Count those separately from playback queue space. */
@@ -1393,9 +1393,12 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
       s->late_frames+=frames-got;
       if(s->late_frames>max_late) s->late_frames=max_late;
     }
-    /* Expire unused credit after a pause or sustained lack of surplus. */
-    if(got && (!s->late_frames || got!=frames))
-      s->refill_until=deadline+history*5000000ull;
+    /* A late poll can cover several old deadlines. Start the next
+       refill window when the writer actually handed us this packet. */
+    if(got && (!s->late_frames || got!=frames)){
+      u64 received=mode==SMX_BUFFERED && now>deadline ? now : deadline;
+      s->refill_until=received+history*5000000ull;
+    }
   }
   return got;
 }
@@ -1446,7 +1449,7 @@ static void smx_request_retry(const SmxStream* s){
 
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
-static int smx_drain_late(u64 end,int small_only){
+static int smx_drain_late(u64 end,u64 now,int small_only){
   int notify=0, delivered=0;
   for(SmxStream* s=g_smx;s;s=s->next){
     s->late_notify=0;
@@ -1465,7 +1468,7 @@ static int smx_drain_late(u64 end,int small_only){
     u32 got=smx_pull(s,pcm,n);
     if(!got) continue;
     s->late_frames-=got;
-    s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
+    s->refill_until=(now>end ? now : end)+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
     delivered=1;
@@ -1479,8 +1482,11 @@ static int smx_drain_late(u64 end,int small_only){
 }
 
 static int smx_retry_small(void){
+  extern u64 guest_ns(void);
   pm_lock(&g_smx_lk);
-  int delivered=orbitals_audio_threaded() && smx_drain_late(g_smx_deadline,1);
+  u64 now=guest_ns();
+  int delivered=orbitals_audio_threaded() && now<=g_smx_deadline+100000000ull &&
+                smx_drain_late(g_smx_deadline,now,1);
   pm_unlock(&g_smx_lk);
   return delivered;
 }
@@ -1489,7 +1495,7 @@ static int smx_retry_small(void){
     tick_edits = {
         "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
       if(!round && g_smx_deadline-now<5000000ull && orbitals_audio_threaded())
-        smx_drain_late(g_smx_deadline,0);
+        smx_drain_late(g_smx_deadline,now,0);
       pm_unlock(&g_smx_lk);
       return;
     }""",
@@ -1523,10 +1529,10 @@ static int smx_retry_small(void){
       if(owner){
         /* One stream running short must not insert zeros into another's packet. */
         float packet[SMX_PACKET_MAX*2]={0};
-        got=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
+        got=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,now,mode,room);
         smx_submit(s,packet,got,g_smx_deadline+5000000ull);
       }else{
-        got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,mode,room);
+        got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,now,mode,room);
         if(threaded && s->rate==48000 && s->packet_frames!=s->sized_frames){
           orbitals_audio_size_buffer(s->packet_frames);
           s->sized_frames=s->packet_frames;
@@ -1772,6 +1778,22 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     next+=interval;
     u64 now=plat_ns();
     if(now>=next){
+      /* Direct output used the retry slots. Drain a waiting packet
+         before yielding. After three lost polls on a small ring, allow
+         one more handoff only if the first one delivered audio. */
+      if(smx_retry>=3){
+        u64 done=now;
+        int got=smx_retry_small();
+        now=plat_ns();
+        if(got && smx_retry==7 && done-start>=3*interval && now-done<250000ull){
+          plat_sleep_ns((i64)(250000ull-(now-done)));
+          now=plat_ns();
+          if(now-done<interval){
+            smx_retry_small();
+            now=plat_ns();
+          }
+        }
+      }
       /* A busy poll can use its entire slot. Yield without spending a
          second slot asleep while the writer waits for another event. */
       u64 remaining=interval-(now-next)%interval;

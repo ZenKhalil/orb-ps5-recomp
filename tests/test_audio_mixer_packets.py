@@ -63,10 +63,51 @@ int orbitals_audio_ps5_pad(uint32_t frames){ abort(); }
 static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
 
 static unsigned ports, sent_frames, played, wakes, retries, stall_ms, blackout_ms;
+static unsigned port_us, jitter_us, seed=23;
 void plat_thread_high_priority(void){}
-static void aout_tick(void){ ports++; }
+static void advance_busy(u64 ns);
+static void aout_tick(void){
+    ports++;
+    if(port_us && now>=2000000000ull && now<57000000000ull){
+        seed=1664525u*seed+1013904223u;
+        advance_busy(port_us*1000ull+(jitter_us ? (seed>>8)%(jitter_us*1000) : 0));
+    }
+}
 static void renderer_fallback_tick(void){}
 #include "timer.inc"
+
+static void write_packet(SmxStream *s){
+    wakes=events;
+    unsigned w=gr32(s->buf+4100);
+    for(unsigned i=0;i<s->cap-1;i++){
+        float frame[]={.25f,marker(sent_frames++)};
+        memcpy(GP(s->data+w*8),frame,sizeof frame);
+        w=(w+1)%s->cap;
+    }
+    gw32(s->buf+4100,w);
+}
+
+/* The writer keeps working while direct output occupies the mixer
+   clock. Run it independently every 250 us, including during retries. */
+static void advance_busy(u64 ns){
+    SmxStream *s=g_smx;
+    u64 end=now+ns;
+    while(now<end){
+        u64 step=250000-now%250000;
+        now+=step<end-now ? step : end-now;
+        if(now>=60000000000ull){
+            printf("%u %u %u\n",played,s->late_frames,ports);
+            while(audio_sources) free_source(&audio_sources);
+            swr_aq_free(&output_queue);
+            exit(0);
+        }
+        if(now%250000) continue;
+        unsigned ms=now/1000000;
+        if(ms>=2000 && ms<57000 && (ms%1000<95 || ms%100<blackout_ms)) continue;
+        if(sent_frames<=now*48000/1000000000 && events!=wakes && sent_frames==s->consumed)
+            write_packet(s);
+    }
+}
 
 static void timer_sleep(i64 ns){
     if(!g_smx || ns<=0 || ns>2500000) exit(2);
@@ -77,20 +118,14 @@ static void timer_sleep(i64 ns){
         if(q->pcm[q->head*2+1]!=marker(played++)) exit(16);
         swr_aq_pop(q);
     }
-    if(played!=s->consumed || played+s->late_frames!=g_smx_deadline/5000000*240) exit(17);
+    /* The busy clock first polls at 5 ms. All other schedules start at zero. */
+    u64 ticks=g_smx_deadline/5000000-(port_us!=0);
+    if(played!=s->consumed || played+s->late_frames!=ticks*240) exit(17);
+    if(port_us){ advance_busy(ns); return; }
     /* The producer can overwrite a full packet only after a real event. */
     int blocked=now>=2000000000ull && now<57000000000ull &&
                 now%100000000ull<blackout_ms*1000000ull;
-    if(!blocked && (!sent_frames || (events!=wakes && played==sent_frames))){
-        wakes=events;
-        unsigned w=gr32(s->buf+4100);
-        for(unsigned i=0;i<packet;i++){
-            float frame[]={.25f,marker(sent_frames++)};
-            memcpy(GP(s->data+w*8),frame,sizeof frame);
-            w=(w+1)%s->cap;
-        }
-        gw32(s->buf+4100,w);
-    }
+    if(!blocked && (!sent_frames || (events!=wakes && played==sent_frames))) write_packet(s);
     now+=ns;
     if(now%2500000){
         if(now%312500 || (!blackout_ms && (now%2500000!=1250000 || packet>=240 || !stall_ms))) exit(18);
@@ -112,16 +147,13 @@ static int tiny_clock(unsigned packet, unsigned pause, int secondary){
     SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,.data_ev=&event,
                  .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1,.separate=secondary};
     g_smx=&s;
-    for(unsigned i=0;i<packet;i++){
-        float frame[]={.25f,marker(sent_frames++)};
-        memcpy(GP(s.data+i*8),frame,sizeof frame);
-    }
-    gw32(s.buf+4100,packet);
+    write_packet(&s);
     stall_ms=pause;
     worker_running=1;
     if(!swr_aq_init(&output_queue,48000)) return 19;
-    if(blackout_ms) output_queue.buffer_frames=requested_buffer;
+    if(blackout_ms || port_us) output_queue.buffer_frames=requested_buffer;
     swr_audio_set_low_latency(1);
+    if(port_us) now=5000000;
     aout_clock(NULL);
     return 20;
 }
@@ -183,6 +215,12 @@ static int late_clock(unsigned packet, unsigned pause, int secondary){
 }
 
 int main(int argc,char **argv){
+    if(argc==7){
+        port_us=atoi(argv[4]);
+        jitter_us=atoi(argv[5]);
+        blackout_ms=atoi(argv[6]);
+        return tiny_clock(atoi(argv[1]),0,atoi(argv[3]));
+    }
     if(argc==6){
         blackout_ms=atoi(argv[5]);
         return tiny_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
@@ -332,3 +370,21 @@ def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, seco
     # Backoff keeps even a repeatedly blocked writer below one extra
     # wakeup per ordinary poll on average in these schedules.
     assert 0 < retries <= ports
+
+
+@pytest.mark.parametrize("packet,work_us,jitter_us,blocked_ms", [
+    (512, 4400, 800, 60), (640, 6250, 800, 60), (512, 9500, 0, 60),
+    (512, 9500, 800, 55), (512, 9500, 800, 60), (1024, 9500, 800, 50),
+])
+@pytest.mark.parametrize("secondary", [0, 1])
+def test_port_work_does_not_expire_a_late_write(packet_probe, packet, work_us, jitter_us,
+                                                blocked_ms, secondary):
+    raw = subprocess.check_output(
+        [packet_probe, str(packet), "busy", str(secondary), str(work_us), str(jitter_us), str(blocked_ms)],
+        text=True, timeout=10,
+    )
+    played, owed, ports = map(int, raw.split())
+    # The last tick falls on or immediately before the 60 s boundary.
+    assert 60 * 48000 - 240 <= played <= 60 * 48000
+    assert owed == 0
+    assert 5000 < ports < 24000
