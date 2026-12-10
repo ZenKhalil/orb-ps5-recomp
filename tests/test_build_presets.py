@@ -7,6 +7,20 @@ from builder import cli
 from scripts import prepare_ps5_assets as assets
 
 
+@pytest.mark.parametrize("args,expected", [([], 30), (["--ue-fps", "60"], 60)])
+def test_cli_build_uses_the_desktop_rate_unless_overridden(tmp_path, monkeypatch, args, expected):
+    builds = []
+
+    def build(**options):
+        builds.append(options)
+        return options["game_dir"]
+
+    monkeypatch.setattr(cli, "run_full_build", build)
+    assert cli.main(["--build", "--game-dir", str(tmp_path), *args]) == 0
+    assert len(builds) == 1
+    assert builds[0]["ue_fps"] == expected
+
+
 @pytest.mark.parametrize(
     ("framegen", "layout", "language", "expected_language"),
     [("1", "playstation", "Español (es-419)", "14"), ("0", "playstation_jp", "日本語", "0")],
@@ -52,6 +66,7 @@ def test_build_writes_selected_presets_before_packaging(tmp_path, monkeypatch, f
 
         def invoke(action, options, progress=None, cancel_file=None):
             assert action == "build"
+            assert options["ue_fps"] == 30
             assert options["framegen"] == (framegen == "1")
             assert options["accept_bottom"] == (layout == "playstation")
             assert options["game_language"] == int(expected_language)
@@ -79,6 +94,7 @@ def test_build_writes_selected_presets_before_packaging(tmp_path, monkeypatch, f
         assert window._worker.wait(3000)
         app.processEvents()
         assert settings["ps5_framegen"] == framegen
+        assert settings["ue_fps"] == "30"
         assert settings["button_layout"] == "playstation"
         assert settings["button_accept_bottom"] == ("1" if layout == "playstation" else "0")
         assert settings["language"] == expected_language
@@ -88,6 +104,7 @@ def test_build_writes_selected_presets_before_packaging(tmp_path, monkeypatch, f
 
 def test_asset_defaults_without_desktop_presets(tmp_path):
     ini = assets.write_orbitals_ini(tmp_path / "Orbitals.ini").read_text().splitlines()
+    assert "ue_fps=30" in ini
     assert "ps5_framegen=1" in ini
     assert "button_accept_bottom=1" in ini
     assert not any(line.startswith("language=") for line in ini)

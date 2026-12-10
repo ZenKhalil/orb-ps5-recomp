@@ -516,7 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--game-dir", type=Path, default=None, help="Decrypted .nup or extracted folder containing exefs/ and romfs/.")
     p.add_argument("--title-dir", type=Path, default=default_title_dir(), help="Output PPSA99201 directory.")
     p.add_argument("--resolution", choices=("1080", "1440", "2160"), default="1080")
-    p.add_argument("--ue-fps", type=int, default=60)
+    p.add_argument("--ue-fps", type=int, default=30,
+                   help="Game simulation rate (default 30 FPS). Frame generation is configured separately.")
     p.add_argument("--jobs", type=int, default=8)
     p.add_argument("--cover-image", type=Path, default=None)
     p.add_argument("--logo-image", type=Path, default=None)
