@@ -2,8 +2,8 @@
 #ifndef ORBITALS_AUDIO_SOURCES_H
 #define ORBITALS_AUDIO_SOURCES_H
 
-/* The system mixer already combines its streams. Each direct output port
-   and renderer has its own clock and must advance alongside that mix.
+/* Direct ports, renderers and secondary system streams have independent
+   packet boundaries. Advance them alongside the primary system stream.
    All list and queue accesses are protected by audio.c's queue_lock. */
 typedef struct OrbitalsAudioSource {
     struct OrbitalsAudioSource *next;
@@ -30,6 +30,20 @@ static SwrAudioQueue *source_queue(const void *owner) {
     s->next = audio_sources;
     audio_sources = s;
     return &s->queue;
+}
+
+int orbitals_audio_threaded(void) {
+    return __atomic_load_n(&worker_running, __ATOMIC_ACQUIRE);
+}
+
+/* Only the mixer clock writes to this stream. If the queue is full, leave
+   the PCM in the guest ring instead of sleeping while holding g_smx_lk. */
+int orbitals_audio_has_room(const void *owner, unsigned frames) {
+    pm_lock(&queue_lock);
+    SwrAudioQueue *q = source_queue(owner);
+    int room = q && frames <= q->capacity - q->count;
+    pm_unlock(&queue_lock);
+    return room;
 }
 
 void orbitals_audio_detach(const void *owner) {

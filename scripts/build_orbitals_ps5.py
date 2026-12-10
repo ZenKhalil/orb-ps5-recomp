@@ -434,7 +434,7 @@ g_logf=fopen(p,"w");
         1,
     )
     # Direct output ports and renderers run in parallel with the system mixer.
-    # Preserve the public submit function for the single, already-mixed SMX bus.
+    # Preserve the public submit function for the primary system stream.
     audio_h = (rt / "audio.h").read_text(encoding="utf-8")
     submit = "void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end)"
     source_submit = "void orbitals_audio_submit_source(const void* owner,const float* samples,unsigned frames,u64 sample_end)"
@@ -442,7 +442,9 @@ g_logf=fopen(p,"w");
     if audio_h.count(declaration) != 1:
         raise ValueError("Expected one audio submission declaration")
     audio_h = audio_h.replace(
-        declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n" + declaration
+        declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
+        "int orbitals_audio_threaded(void);\n"
+        "int orbitals_audio_has_room(const void* owner,unsigned frames);\n" + declaration
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
@@ -456,8 +458,8 @@ g_logf=fopen(p,"w");
     /* The synchronous fallback has no continuous worker to drain a delay line. */
     host_gain=swr_audio_gain(samples,frames,host_gain);
   }""",
-        "static SwrAudioQueue output_queue;":
-            'static SwrAudioQueue output_queue;\n#include "orbitals_audio_sources.h"',
+        "static int host_stop,worker_running;":
+            'static int host_stop,worker_running;\n#include "orbitals_audio_sources.h"',
         "swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);\n"
         "    unsigned queued=output_queue.count;":
             "unsigned queued=render_sources(pcm,g_opt_audio_slowdown);",
@@ -891,10 +893,21 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
     tick_edits = {
         "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SWR_AUDIO_FRAMES*4];",
         "if(s->opened) active=1;": "if(s->opened) active++;",
-        "    memset(mix,0,sizeof mix);": "    memset(mix,0,sizeof mix);\n    u32 pulled=0;",
-        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);":
-            "      u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,active==1);\n"
-            "      if(got>pulled) pulled=got;",
+        "    memset(mix,0,sizeof mix);":
+            "    memset(mix,0,sizeof mix);\n    u32 pulled=0;\n    int threaded=orbitals_audio_threaded();",
+        "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      if(s->separate && threaded){
+        /* One stream running short must not insert zeros into another's packet. */
+        if(orbitals_audio_has_room(s,2*SWR_AUDIO_FRAMES)){
+          float packet[SWR_AUDIO_FRAMES*4]={0};
+          u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,1);
+          u32 extra=n>SWR_AUDIO_FRAMES ? n-SWR_AUDIO_FRAMES : 0;
+          if(extra) orbitals_audio_submit_source(s,packet,extra,g_smx_deadline);
+          if(n) orbitals_audio_submit_source(s,packet+extra*2,n-extra,g_smx_deadline+5000000ull);
+        }
+      }else{
+        u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,threaded || active==1);
+        if(got>pulled) pulled=got;
+      }""",
         "    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);": r"""    if(pulled>SWR_AUDIO_FRAMES){
       u32 late=pulled-SWR_AUDIO_FRAMES;
       swr_audio_submit_at(mix,late,end-5000000ull);
@@ -913,8 +926,16 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
     rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
-        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until;", 1
+        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate;", 1
     )
+    # Assign a bus once. Removing an older stream must not strand queued
+    # samples or make an existing stream jump to a different output clock.
+    stream_link = "pm_lock(&g_smx_lk); s->next=g_smx; g_smx=s;"
+    stream_free = "  free(s); o->data=NULL; }"
+    if svc_c.count(stream_link) != 1 or svc_c.count(stream_free) != 1:
+        raise ValueError("Expected system mixer stream creation and release")
+    svc_c = svc_c.replace(stream_link, "pm_lock(&g_smx_lk); s->separate=g_smx!=NULL; s->next=g_smx; g_smx=s;")
+    svc_c = svc_c.replace(stream_free, "  if(s->separate) orbitals_audio_detach(s);\n" + stream_free)
 
     rate_helper = r"""
 static void smx_read_stereo(const SmxStream* s, u32 cursor,

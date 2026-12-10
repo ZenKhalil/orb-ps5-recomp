@@ -20,6 +20,10 @@ def outputs(tmp_path_factory):
     start = service.index("#define AOUT_MAX")
     end = service.index("static void aout_tick(void){", start)
     (work / "ports.inc").write_text(service[start:end])
+    start = service.index("typedef struct SmxStream {")
+    end = service.index("static u32 smx_event_out", start)
+    (work / "streams.inc").write_text(service[start:end])
+    assert "s->separate=g_smx!=NULL" in service
     assert "orbitals_audio_detach(a)" in service
     assert "orbitals_audio_submit_source(o,pcm" in (staged / "main.c").read_text()
     source = work / "outputs.c"
@@ -27,8 +31,16 @@ def outputs(tmp_path_factory):
 #include <assert.h>
 #include "audio.c"
 #include "ports.inc"
+#include "orbitals_hud_ps5.h"
+#include "orbitals_smx_downmix.h"
+#include "streams.inc"
 volatile int g_quit;
-u8 memory[8192], *g_mem=memory;
+u8 memory[65536], *g_mem=memory;
+static u64 now;
+u64 guest_ns(void) { return now; }
+void orbitals_hud_note_audio_underruns(uint64_t n) {}
+void kevent_signal(KEvent *e) {}
+void kobj_unref(KObj *o) {}
 void mem_query(u64 a,MemBlock* block) {
     *block=(MemBlock){.addr=0,.size=sizeof memory,.perm=PERM_R};
 }
@@ -53,6 +65,57 @@ static void port(AudOut *p, unsigned address, u64 end) {
     port_frames(p,address,end,240);
 }
 
+static void fill_stream(SmxStream *s, unsigned frames, float l, float r) {
+    unsigned w=gr32(s->buf+4100);
+    while(frames--){
+        float pair[]={l,r};
+        memcpy(GP(s->data+w*8),pair,sizeof pair);
+        w=(w+1)%s->cap;
+        assert(w!=gr32(s->buf+68));
+    }
+    gw32(s->buf+4100,w);
+}
+
+static int parallel_streams(int delayed, unsigned partial) {
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    SmxStream a={.opened=1,.buf=8192,.data=12544,.cap=1537,.format=5,.rate=48000,
+                 .bps=4,.channels=2,.stride=8,.gain=1};
+    SmxStream *b=calloc(1,sizeof *b);
+    *b=a; b->buf=32768; b->data=37120; b->separate=1; b->next=&a;
+    g_smx=b;
+    float out[480];
+    for(unsigned tick=1;tick<=600;tick++){
+        unsigned frames=tick%30==10 ? partial : tick%30==11 ? 480-partial : 240;
+        fill_stream(&a,delayed ? 240 : frames,.125f,0.f);
+        fill_stream(b,delayed ? frames : 240,0.f,.375f);
+        now=tick*5000000ull;
+        smx_tick();
+        render_sources(out,0);
+        if(tick>5) for(unsigned i=0;i<240;i++)
+            if(out[2*i]!=.125f || out[2*i+1]!=.375f) return 1;
+    }
+    if(a.consumed!=144000 || b->consumed!=144000) return 2;
+    /* With no room for a worst-case refill, leave the guest samples intact. */
+    SwrAudioQueue *q=&audio_sources->queue;
+    unsigned capacity=q->capacity;
+    q->capacity=q->count+239;
+    fill_stream(b,240,0.f,.375f);
+    now+=5000000ull;
+    smx_tick();
+    if(b->consumed!=144000) return 3;
+    q->capacity=capacity;
+    now+=5000000ull;
+    smx_tick();
+    if(b->consumed!=144240) return 4;
+    SvcObj obj={.data=b};
+    smx_stream_destroy(&obj);
+    if(obj.data || g_smx!=&a) return 5;
+    for(unsigned i=0;i<60;i++) render_sources(out,0);
+    if(audio_sources) return 6;
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 int main(int argc,char **argv) {
     int low=atoi(argv[1]), reverse=atoi(argv[2]), warmup=atoi(argv[3]);
     pthread_mutex_init(&queue_lock.l,NULL);
@@ -60,6 +123,7 @@ int main(int argc,char **argv) {
     worker_running=1;
     assert(swr_aq_init(&output_queue,48000));
     swr_audio_set_low_latency(low);
+    if(warmup==3) return parallel_streams(reverse,atoi(argv[4]));
     AudOut left={0}, right={0};
     float smx[480], out[480];
     for(unsigned i=0;i<240;i++){
@@ -156,6 +220,12 @@ def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, parti
     assert played == 59 * 240 + partial
     assert queued == played
     assert gaps == 0
+
+
+@pytest.mark.parametrize("delayed", [0, 1], ids=["primary", "secondary"])
+@pytest.mark.parametrize("partial", [0, 1, 120, 239])
+def test_late_stream_recovers_without_cutting_into_the_mix(outputs, delayed, partial):
+    subprocess.run([outputs, "1", str(delayed), "3", str(partial)], check=True, timeout=10)
 
 
 @pytest.mark.parametrize("low_latency", [0, 1])
