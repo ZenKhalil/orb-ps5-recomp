@@ -99,6 +99,25 @@ int main(int argc, char **argv) {
         swr_aq_free(&q);
         return 0;
     }
+    if(argc==4 && argv[3][0]=='b'){
+        /* A 40 ms gap alone must not switch to the long-stall reserve. */
+        tick(1920);
+        for(int i=0;i<8;i++) tick(0);
+        if(q.stall_frames) return 16;
+        for(int i=0;i<4;i++) tick(0);
+        if(!q.stall_frames) return 17;
+        /* The next 40 ms gap arrives near the end of the 400 ms window. */
+        for(int i=0;i<70;i++) tick(240);
+        for(int i=0;i<7;i++) tick(0);
+        for(int i=0;i<10;i++) tick(240);
+        if(!q.stall_frames) return 18;
+        for(int i=0;i<800;i++) tick(240);
+        if(q.stall_frames || q.recovery_frames || q.count>1920 ||
+           !q.primed || fabs(q.rate-1.)>1e-8) return 19;
+        printf("%.6f %.6f\n",slowest,fastest);
+        swr_aq_free(&q);
+        return 0;
+    }
     if(argc==4) return pause_probe(partial);
 
     /* Time out priming, then start below a quarter of the reserve. */
@@ -127,6 +146,13 @@ int main(int argc, char **argv) {
     exe = work / "speed"
     subprocess.run([cc, "-std=c11", "-O2", "-I", staged, source, "-lm", "-o", exe], check=True)
     return exe
+
+
+@pytest.mark.parametrize("smooth", [0, 1])
+def test_repeated_stalls_extend_recovery_only_until_supply_stabilizes(speed_probe, smooth):
+    raw = subprocess.check_output([speed_probe, str(smooth), "0", "bursts"], text=True, timeout=5)
+    low, high = map(float, raw.split())
+    assert 0.992 <= low <= high <= 1.015
 
 
 @pytest.mark.parametrize("smooth", [0, 1])

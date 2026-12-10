@@ -301,7 +301,7 @@ def test_repeated_long_gaps_recover_without_extra_startup_delay(device_clock, pa
     stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
     assert stalls > 250 and first_prime == 3
     assert missed <= worker_ms * 48 and late_missed == 0
-    assert late_zeros <= (350 if packet == 512 else 150) * 48
+    assert late_zeros <= {512: 300, 1024: 50, 1536: 80}[packet] * 48
     assert peak <= 1920 + 240
     assert queued <= 1920
 
