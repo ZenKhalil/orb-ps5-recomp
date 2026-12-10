@@ -286,7 +286,14 @@ g_logf=fopen(p,"w");
     )
     aq_h = aq_h.replace(
         aq_anchor,
-        "  double target=(q->count > q->reserve*2) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0);\n"
+        "  /* After a near-underrun, keep up to 20 ms of the next burst for a second.\n"
+        "     Only raise the catch-up threshold. Do not slow healthy playback. */\n"
+        "  if(!q->catchup_margin) q->recovery_frames=0;\n"
+        "  else if(q->primed && q->count<q->catchup_margin) q->recovery_frames=48000;\n"
+        "  else q->recovery_frames=q->recovery_frames>frames ? q->recovery_frames-frames : 0;\n"
+        "  unsigned high=q->reserve+(q->catchup_margin ? q->catchup_margin : q->reserve);\n"
+        "  if(q->recovery_frames) high+=2*q->catchup_margin;\n"
+        "  double target=(q->count > high) ? 1.015 : (q->count < q->reserve ? 0.992 : 1.0);\n"
         "  if(!smooth) q->rate=target;",
         1,
     )
@@ -297,7 +304,8 @@ g_logf=fopen(p,"w");
     # Keep the longer fallback for normal playback. Low-latency streams should
     # resume a partial burst within their configured priming interval.
     policy = {
-        "  unsigned reserve,prime;": "  unsigned prime_timeout; unsigned reserve,prime;",
+        "  unsigned reserve,prime;":
+            "  unsigned prime_timeout,catchup_margin,recovery_frames;\n  unsigned reserve,prime;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
     }
@@ -334,19 +342,6 @@ g_logf=fopen(p,"w");
         aq_h = aq_h.replace(old, new)
     aq_h = '#include "orbitals_audio_fade.h"\n' + aq_h
     write_if_changed(staged_dir / "orbitals_audio_fade.h", (PS5_DIR / "orbitals_audio_fade.h").read_text(encoding="utf-8"))
-    # Keep low-latency playback closer to its configured reserve.
-    field = "  unsigned prime_timeout; unsigned reserve,prime;"
-    assert aq_h.count(field) == 1
-    aq_h = aq_h.replace(
-        field, field + " unsigned catchup_margin;", 1)
-
-    threshold = "q->count > q->reserve*2"
-    assert aq_h.count(threshold) == 1
-    aq_h = aq_h.replace(
-        threshold,
-        "q->count > q->reserve + (q->catchup_margin ? q->catchup_margin : q->reserve)",
-        1,
-    )
     write_if_changed(staged_dir / "audio_queue.h", aq_h)
 
     audio_c = (rt / "audio.c").read_text(encoding="utf-8")
@@ -427,7 +422,7 @@ g_logf=fopen(p,"w");
     assert audio_c.count(surround_fallback) == 1
     audio_c = audio_c.replace(
         surround_fallback, corrected_fallback, 1)
-    # Start gentle catch-up above 40 ms for low-latency streams.
+    # Low-latency streams normally start gentle catch-up above 40 ms.
     margin = "output_queue.prime_timeout=on ? output_queue.prime : 9600u;"
     assert audio_c.count(margin) == 1
     audio_c = audio_c.replace(

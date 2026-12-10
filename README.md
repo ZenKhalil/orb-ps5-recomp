@@ -14,7 +14,7 @@
 
 - **Native 1080p & 1440p · Locked `30.00 FPS` (`60.0 FG2X` with 2× optical-flow Frame Generation)** in 1P, cutscenes, and 2P split-screen — verified over a **16-minute continuous 1440p 2-zone session** (`29.83 FPS` native / `59.7 FG2X` avg, GPU `8.60 ms/frame` avg, audio **`100.0%` real-time avg / `96.6%` min**, `3.6 GiB` DMEM free, `0` crashes).
 - **Automatic Local AOT Discovery (`PACIASP`/`BTI`/Gaps) + Address-Range PGO (`-O3 -mavx2` + Inline Hardware FMA3/SIMD):** automatically discovers ~36k uncovered AArch64 functions (`~398k` total, `4.30M` entry points) from your local executable, eliminates ~93.6% of interpreter calls, and auto-vectorizes the top >82% hot UE5 + Wwise DSP ranges (`vaddps`/`vsubps`/`vmulps`/`vfmadd`).
-- **PS5 audio** starts with 512 frames buffered. After a late wake, the output worker can refill the device queue up to a 40 ms threshold before it waits. The device thread runs at priority 600, and Wwise workers at guest priority 45 map to 695.
+- **PS5 audio** starts with 512 frames buffered. After a late wake, the output worker can refill the device queue up to a 40 ms threshold before it waits. If the mixer nearly runs dry, it can keep up to 20 ms of extra audio for one second after the last low-buffer event. The device thread runs at priority 600, and Wwise workers at guest priority 45 map to 695.
 - **Lock-free seqlock `mem_query()`:** eliminates `libkernel` mutex contention in 2P split-screen.
 - **Zero-Copy UMA + GPU Writeback Diff + `btex_view` (Upstream `#31` Deep Matter Caves laser fix) + `23,134` Pre-Translated Offline Shaders + `1,656`-Pipeline Background Pre-Warming Seed (`ps5/pipeline_seed.tsv`):** pre-warms pipelines in `40.9 ms` from disk cache for near-zero shader/pipeline stutter.
 

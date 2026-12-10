@@ -65,7 +65,11 @@ int main(int argc, char **argv) {
     }
     /* Refill above the catch-up threshold, then stabilize inside the normal range. */
     tick(2160-q.count);
-    for (unsigned i=0; i<240; ++i) tick(240);
+    /* A recent near-underrun protects this 45 ms burst for one second.
+       The queue must then drain normally, including the smooth-mode ramp. */
+    if (!q.recovery_frames || q.rate>1) return 9;
+    for (unsigned i=0; i<400; ++i) tick(240);
+    if (q.recovery_frames || q.count>1920) return 10;
     if (!q.primed || !q.count || previous<.24f) return 8;
     printf("%.12f %.12f %.12f %u %.8f\n",slowest,fastest,q.rate,advanced,jump);
     swr_aq_free(&q);

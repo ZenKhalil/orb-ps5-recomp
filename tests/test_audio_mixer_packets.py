@@ -93,7 +93,19 @@ int main(int argc,char **argv){
             }
         }
     }
-    printf("%u %u %u %u %u\n",received,q->count,silent,faded,late_fades);
+    unsigned depth=q->count;
+    /* Resume steady supply. Extra buffering must drain and playback must
+       settle without another fade, dropped sample or skipped frame. */
+    for(unsigned tick=0;tick<600;tick++){
+        float pcm[480];
+        for(unsigned i=0;i<480;i++) pcm[i]=.25f;
+        if(swr_aq_push(q,pcm,240)!=240) return 7;
+        render_sources(out,g_opt_audio_slowdown);
+        if(q->skipped || q->consumed+q->count!=q->accepted) return 8;
+        for(unsigned i=0;i<240;i++) if(out[2*i]!=.25f) return 9;
+    }
+    if(q->recovery_frames || q->count>1920 || q->rate!=1.) return 10;
+    printf("%u %u %u %u %u\n",received,depth,silent,faded,late_fades);
     swr_aq_free(q);
 }
 """)
@@ -107,14 +119,21 @@ int main(int argc,char **argv){
 
 
 @pytest.mark.parametrize("packet", [512, 1024, 1536])
-@pytest.mark.parametrize("pause_ms", [0, 15, 20, 25, 30])
+@pytest.mark.parametrize("pause_ms", [0, 15, 20, 25, 30, 35, 40, 45])
 def test_whole_packet_producer_keeps_up(packet_probe, packet, pause_ms):
     raw = subprocess.check_output([packet_probe, str(packet), str(pause_ms // 5)],
                                   text=True, timeout=10)
     received, queued, silent, faded, late_fades = map(int, raw.split())
     assert received == 20 * 48000
-    assert queued <= 40 * 48  # Low-latency reserve and catch-up margin.
-    # A 1024-frame stream may miss its first write before the queue recovers.
-    assert silent <= (8 * 48 if packet == 1024 and pause_ms >= 25 else 0)
-    assert faded <= (0 if pause_ms <= 15 else (pause_ms + 5) * 48)
+    assert queued <= (40 if pause_ms <= 30 else 60) * 48
+    # The first interruption can outlast the initial buffer. No silence is
+    # allowed in the steady case or during shorter interruptions.
+    silence_ms = max(0, pause_ms - 25) if pause_ms > 30 else 0
+    if packet == 1024 and 25 <= pause_ms <= 30:
+        silence_ms = 8
+    assert silent <= silence_ms * 48
+    max_fade_ms = 0
+    if pause_ms > 15:
+        max_fade_ms = pause_ms + 5 if pause_ms <= 30 else 55
+    assert faded <= max_fade_ms * 48
     assert late_fades == 0
