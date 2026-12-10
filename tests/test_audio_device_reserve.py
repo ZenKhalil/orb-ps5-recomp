@@ -212,8 +212,48 @@ int main(int argc,char **argv){
         swr_aq_free(q);
         return 0;
     }
-    if(argc==5 && !strcmp(argv[1],"effect")){
+    if(argc==2 && !strcmp(argv[1],"tails")){
+        worker_running=host_ready=1;
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 60;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(512);
+        q->primed=1;
+        q->envelope=1;
+        float packet[480]={0}, block[480];
+        for(int i=0;i<240;i++) packet[2*i+1]=(i+1)/256.f;
+        SwrAudioQueue *s=source_queue(&secondary);
+        s->head=s->capacity-53;
+        if(swr_aq_push(s,packet,240)!=240) return 61;
+        orbitals_audio_restart_source(&secondary);
+        SwrAudioQueue *tail=&audio_sources->queue;
+        if(!audio_sources->draining || tail->count!=240 || s->count ||
+           source_queue(&secondary)!=s || memcmp(tail->pcm,packet,sizeof packet)) return 62;
+        for(int i=0;i<16;i++){
+            if(swr_aq_push(s,packet,240)!=240) return 63;
+            orbitals_audio_restart_source(&secondary);
+        }
+        unsigned total=0, sources=0;
+        for(OrbitalsAudioSource *a=audio_sources;a;a=a->next){
+            total+=a->queue.count;
+            ++sources;
+        }
+        if(total!=17*240 || sources>9) return 64;
+        orbitals_audio_flush_source(&secondary);
+        if(audio_sources) return 65;
+        s=source_queue(&secondary);
+        swr_aq_push(s,packet,240);
+        orbitals_audio_restart_source(&secondary);
+        orbitals_audio_detach(&secondary);
+        for(int i=0;i<70;i++) render_sources(block,0);
+        if(audio_sources) return 66;
+        swr_aq_free(q);
+        return 0;
+    }
+    if((argc==5 || argc==6) && !strcmp(argv[1],"effect")){
         unsigned depth=atoi(argv[2]), first=atoi(argv[3]), continuous=atoi(argv[4]);
+        unsigned repeat=argc==6 ? atoi(argv[5]) : 400;
         float primary[480]={0}, effect[480]={0}, block[480];
         SwrAudioQueue *q=&output_queue;
         worker_running=host_ready=1;
@@ -229,16 +269,16 @@ int main(int argc,char **argv){
            actually queued is still only a few blocks ahead. */
         audio_adjust_reserve(q,20000000,1);
         for(unsigned i=0;i<240;i++) primary[2*i]=effect[2*i+1]=.25f;
-        int left=-1, right=-1;
+        int left=-1, right=-1, second_left=-1, second_right=-1;
         for(unsigned tick=0;tick<(continuous ? 80 : 480);tick++){
-            /* Reuse the same port after two seconds of inactivity. */
-            int pulse=tick%400==0;
-            if(tick==400){
-                printf("%d %d ",left,right);
-                left=right=-1;
+            int pulse=tick==0 || tick==repeat;
+            if(tick==repeat && argc==6) orbitals_audio_restart_source(&secondary);
+            /* Opposite polarities let us time both effects even when
+               the first is still queued at the second submission. */
+            if(!continuous) for(unsigned i=0;i<240;i++){
+                effect[2*i+1]=tick==repeat ? -.25f : .25f;
+                primary[2*i]=pulse ? effect[2*i+1] : 0;
             }
-            if(!continuous)
-                for(unsigned i=0;i<240;i++) primary[2*i]=pulse ? .25f : 0;
             u64 end=(tick+1)*5000000ull;
             if(first && (pulse || continuous)) orbitals_audio_submit_source(&secondary,effect,240,end);
             swr_audio_submit_at(primary,240,end);
@@ -247,10 +287,14 @@ int main(int argc,char **argv){
             for(int i=0;i<240;i++){
                 if(block[2*i]>.125f && left<0) left=tick*240+i;
                 if(block[2*i+1]>.125f && right<0) right=tick*240+i;
+                if(block[2*i]<-.125f && second_left<0) second_left=tick*240+i;
+                if(block[2*i+1]<-.125f && second_right<0) second_right=tick*240+i;
                 if(continuous && right>=0 && block[2*i+1]<.124f) return 56;
             }
         }
-        printf("%d %d\n",left,right);
+        printf("%d %d",left,right);
+        if(!continuous) printf(" %d %d",second_left,second_right);
+        puts("");
         while(audio_sources) free_source(&audio_sources);
         swr_aq_free(q);
         return 0;
@@ -489,6 +533,25 @@ def test_effect_starts_with_its_primary_packet(device_clock, depth, first, conti
         # A reused port also fades back in over the first 5 ms.
         assert min(reuse) >= 400 * 240
         assert abs(reuse[0] - reuse[1]) <= 480
+
+
+def test_pending_effects_survive_wrap_and_follow_port_lifetime(device_clock):
+    subprocess.run([device_clock, "tails"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("depth", [2, 4, 16, 32])
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("repeat", [5, 10, 20, 40, 100, 180])
+def test_restarted_effect_ignores_the_old_refill_timer(device_clock, depth, first, repeat):
+    raw = subprocess.check_output(
+        [device_clock, "effect", str(depth), str(first), "0", str(repeat)], text=True, timeout=5
+    )
+    left, right, again, restarted = map(int, raw.split())
+    assert min(left, right) >= 0
+    assert min(again, restarted) >= repeat * 240
+    assert abs(left - right) <= 240
+    assert abs(again - restarted) <= 240
+    assert abs((restarted - right) - repeat * 240) <= 240
 
 
 @pytest.mark.parametrize("worker,ppm,packet,gap,seed,marker", [

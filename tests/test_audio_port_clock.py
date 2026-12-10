@@ -28,7 +28,7 @@ def direct_clock(tmp_path_factory):
 static u8 memory[32768];
 u8 *g_mem=memory;
 static u64 now, submitted, expected;
-static unsigned room=48000, release_slots=1, signals, flushes;
+static unsigned room=48000, release_slots=1, signals, flushes, restarts;
 u64 guest_ns(void){ return now; }
 #ifdef _WIN32
 void pm_lock(PMutex *m){ AcquireSRWLockExclusive(&m->l); }
@@ -59,6 +59,7 @@ void orbitals_audio_submit_source(const void *owner,const float *pcm,unsigned n,
 static AudOut port={.channels=2,.volume=1};
 static SvcObj obj={.data=&port};
 void orbitals_audio_flush_source(const void *owner){ assert(owner==&port); ++flushes; }
+void orbitals_audio_restart_source(const void *owner){ assert(owner==&port); ++restarts; }
 static unsigned command(unsigned cmd, u64 tag){
     IpcCtx c={.cmd=cmd,.raw=(const u8*)&tag,.raw_size=8};
     assert(!audout_obj(&obj,&c));
@@ -174,12 +175,14 @@ int main(int argc,char **argv){
     u64 target=expected*1000000000ull/48000;
     printf("%llu %llu\n",(unsigned long long)now,(unsigned long long)target);
     if(now<target || now>target+7500000ull) return 1;
+    assert(!restarts);
     /* An idle port and a stopped or flushed one start new playback clocks. */
     for(unsigned i=0;i<3;i++){
         if(i==0) now+=1000000000ull;
         if(i==1){ command(2,0); command(1,0); }
         if(i==2) command(11,0);
         append(241,400+i);
+        assert(restarts==1);
         assert(port.deadline==now+5000000ull);
         now+=5000000;
         room=0;

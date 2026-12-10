@@ -8,6 +8,7 @@
 typedef struct OrbitalsAudioSource {
     struct OrbitalsAudioSource *next;
     const void *owner;
+    int draining;
     SwrAudioQueue queue;
 } OrbitalsAudioSource;
 
@@ -16,7 +17,7 @@ static OrbitalsAudioSource *audio_sources;
 static SwrAudioQueue *source_queue(const void *owner) {
     if (!owner) return &output_queue;
     for (OrbitalsAudioSource *s = audio_sources; s; s = s->next)
-        if (s->owner == owner) return &s->queue;
+        if (s->owner == owner && !s->draining) return &s->queue;
 
     OrbitalsAudioSource *s = calloc(1, sizeof *s);
     if (!s || !swr_aq_init(&s->queue, output_queue.capacity)) {
@@ -75,12 +76,51 @@ static void free_source(OrbitalsAudioSource **link) {
 void orbitals_audio_flush_source(const void *owner) {
     if (!owner) return;
     pm_lock(&queue_lock);
-    for (OrbitalsAudioSource **link = &audio_sources; *link; link = &(*link)->next) {
-        if ((*link)->owner == owner) {
-            free_source(link);
-            break;
-        }
+    for (OrbitalsAudioSource **link = &audio_sources; *link;) {
+        if ((*link)->owner == owner) free_source(link);
+        else link = &(*link)->next;
     }
+    pm_unlock(&queue_lock);
+}
+
+/* Only an explicit restart on the guest clock separates two sounds.
+   A delayed write on a continuous stream must keep its original place.
+   Let the previous sound finish at its scheduled time, even when the
+   next one arrives before the first has reached the speakers. */
+void orbitals_audio_restart_source(const void *owner) {
+    if (!owner || !orbitals_audio_threaded()) return;
+    pm_lock(&queue_lock);
+    if (!output_queue.auto_reserve || !output_queue.primed) goto done;
+    SwrAudioQueue *q = NULL;
+    unsigned tails = 0;
+    for (OrbitalsAudioSource *s = audio_sources; s; s = s->next) {
+        if (s->owner != owner) continue;
+        if (s->draining) ++tails;
+        else q = &s->queue;
+    }
+    if (!q) goto done;
+    if (q->count || q->primed) {
+        /* Bound work during a stalled device. If space is unavailable,
+           keep both packets in order in the original queue. */
+        if (tails >= 8 || q->count > 300 * 48) goto done;
+        OrbitalsAudioSource *tail = calloc(1, sizeof *tail);
+        if (!tail) goto done;
+        tail->queue = *q;
+        tail->queue.capacity = q->count ? q->count : 1;
+        tail->queue.pcm = malloc(tail->queue.capacity * 2 * sizeof(float));
+        if (!tail->queue.pcm) { free(tail); goto done; }
+        unsigned first = q->capacity - q->head;
+        if (first > q->count) first = q->count;
+        memcpy(tail->queue.pcm, q->pcm + 2 * q->head, first * 2 * sizeof(float));
+        memcpy(tail->queue.pcm + 2 * first, q->pcm, (q->count - first) * 2 * sizeof(float));
+        tail->queue.head = 0;
+        tail->owner = owner;
+        tail->draining = 1;
+        tail->next = audio_sources;
+        audio_sources = tail;
+    }
+    *q = (SwrAudioQueue){ .pcm = q->pcm, .capacity = q->capacity, .rate = 1 };
+done:
     pm_unlock(&queue_lock);
 }
 
@@ -122,7 +162,7 @@ static unsigned render_sources(float *pcm, int smooth) {
     for (OrbitalsAudioSource **link = &audio_sources; *link;) {
         OrbitalsAudioSource *s = *link;
         SwrAudioQueue *q = &s->queue;
-        if (!s->owner && !q->count && !q->primed) {
+        if ((!s->owner || s->draining) && !q->count && !q->primed) {
             free_source(link);
             continue;
         }

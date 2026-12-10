@@ -588,6 +588,7 @@ g_logf=fopen(p,"w");
     audio_h = audio_h.replace(
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
         "void orbitals_audio_flush_source(const void* owner);\n"
+        "void orbitals_audio_restart_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
         "int orbitals_audio_buffered(void);\n"
         "void orbitals_audio_buffer_option(const char* value);\n"
@@ -687,7 +688,8 @@ static void audio_output_worker(void* unused){""",
        of milliseconds before any of those samples have arrived. */
     if(owner && !q->count && !q->primed && !q->recovery_frames && !q->stall_frames &&
        output_queue.auto_reserve && output_queue.primed && !output_queue.stall_frames &&
-       output_queue.since_push<output_queue.reserve && output_queue.envelope==1.f &&
+       (output_queue.since_push<output_queue.reserve || output_queue.count>=output_queue.reserve) &&
+       output_queue.envelope==1.f &&
        output_queue.count>=SWR_AUDIO_FRAMES){
       q->waiting=0;
       q->start_limit=output_queue.count+1;
@@ -910,6 +912,13 @@ static void audio_output_worker(void* unused){""",
     if main_c.count(renderer_submit) != 1:
         raise ValueError("Expected one renderer submission")
     main_c = main_c.replace(renderer_submit, "orbitals_audio_submit_source(o,pcm,SWR_AUDIO_FRAMES,block_end);")
+    restart = "if(!o->u[6] || (!o->u[7] && starts_voice && now>o->u[6])) o->u[6]=now;"
+    if main_c.count(restart) != 1:
+        raise ValueError("Expected one idle renderer clock reset")
+    main_c = main_c.replace(restart, """if(!o->u[6] || (!o->u[7] && starts_voice && now>o->u[6])){
+      if(o->u[6] && now-o->u[6]>5000000ull) orbitals_audio_restart_source(o);
+      o->u[6]=now;
+    }""")
     write_if_changed(staged_dir / "main.c", main_c)
 
     # 5) nvn_glue.c: FreeBSD pthread_getthreadid_np & pthread_set_name_np (no Linux SYS_gettid)
@@ -2010,6 +2019,7 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         extern u64 guest_ns(void);
         u64 now=guest_ns();
         if(!a->deadline || now>a->deadline+50000000ull){
+          if(a->deadline) orbitals_audio_restart_source(a);
           a->clock_fraction=0;
           a->deadline=now+5000000ull;
         }
