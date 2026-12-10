@@ -1113,6 +1113,19 @@ static int pw_state_byte(const char *text, unsigned *value) {
         copies_end = text.index("// M6 phase B: a GPU copy", layout_start)
         copies = text[layout_start:copies_end]
         for old, new, count in (
+            # Reject the whole volume transfer before a partial mirror can
+            # write the first valid slices of an out-of-bounds region.
+            ("    VkBuffer b; VkDeviceSize o;",
+             "    if (is3d && (c->r.zoffset < 0 || level >= 32 ||\n"
+             "        (uint64_t)c->r.zoffset + nz > mipd(t->d.depth, level))) return;\n"
+             "    VkBuffer b; VkDeviceSize o;", 2),
+            # The storage mirror handles a volume mip as one tiled surface.
+            # Linear layouts have no slice pitch in nvn_texio, so keep those
+            # 3D transfers on the GPU only.
+            ("if (im->cls == VKT_STORAGE && !is3d && nvn_tex_mirror_b2t(",
+             "if (im->cls == VKT_STORAGE &&\n"
+             "        (!is3d || !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) &&\n"
+             "        nvn_tex_mirror_b2t(", 1),
             ("size_t row, img;", "size_t row, img, span;", 2),
             ("&row, &img, &rt, &ir)", "&row, &img, &rt, &ir, &span)", 2),
             ("vkm_use(c->src, img * nz,", "vkm_use(c->src, span,", 2),
