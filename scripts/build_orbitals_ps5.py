@@ -934,7 +934,7 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
           u32 n=smx_refill(s,packet,SWR_AUDIO_FRAMES,g_smx_deadline,1);
           smx_submit(s,packet,n,g_smx_deadline+5000000ull);
         }
-      }else{
+      }else if(!threaded || orbitals_audio_has_room(NULL,SMX_BURST_TICKS*SWR_AUDIO_FRAMES)){
         u32 got=smx_refill(s,mix,SWR_AUDIO_FRAMES,g_smx_deadline,threaded || active==1);
         if(got>pulled) pulled=got;
       }""",
@@ -1308,6 +1308,16 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
     port_close = "  o->data=NULL; free(a); }"
     if svc_c.count(port_submit) != 1 or svc_c.count(port_close) != 1:
         raise ValueError("Expected direct output submission and close")
+    # The same clock pumps the other ports and system mixer. Never sleep
+    # waiting for this port's queue while holding the shared port lock.
+    port_tick = "    float pcm[SWR_AUDIO_FRAMES*2]={0}; unsigned used=0;"
+    if svc_c.count(port_tick) != 1:
+        raise ValueError("Expected one direct output tick")
+    svc_c = svc_c.replace(
+        port_tick,
+        "    if(orbitals_audio_threaded() && !orbitals_audio_has_room(a,SWR_AUDIO_FRAMES)) break;\n"
+        + port_tick,
+    )
     # The port may run out of real PCM partway through a device tick.
     svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,used,a->deadline);")
     svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")

@@ -36,8 +36,9 @@ int orbitals_audio_threaded(void) {
     return __atomic_load_n(&worker_running, __ATOMIC_ACQUIRE);
 }
 
-/* Only the mixer clock writes to this stream. If the queue is full, leave
-   the PCM in the guest ring instead of sleeping while holding g_smx_lk. */
+/* Each system stream has one clock writer. Direct port writers serialize
+   on g_aout_lk. Only the consumer can change the available room between
+   this check and submission, and it can only increase it. */
 int orbitals_audio_has_room(const void *owner, unsigned frames) {
     pm_lock(&queue_lock);
     SwrAudioQueue *q = source_queue(owner);

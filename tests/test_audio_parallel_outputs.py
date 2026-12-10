@@ -47,7 +47,7 @@ void mem_query(u64 a,MemBlock* block) {
 void pm_lock(PMutex *m) { assert(!pthread_mutex_lock(&m->l)); }
 void pm_unlock(PMutex *m) { assert(!pthread_mutex_unlock(&m->l)); }
 void logf_(int level,const char *fmt,...) {}
-void plat_sleep_ns(i64 ns) { assert(0 && "producer blocked"); }
+void plat_sleep_ns(i64 ns) { exit(90); } /* No polling for room on the mixer thread. */
 void orbitals_audio_ps5_close(void) {}
 int orbitals_audio_ps5_open(void) { return 1; }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
@@ -74,6 +74,47 @@ static void fill_stream(SmxStream *s, unsigned frames, float l, float r) {
         assert(w!=gr32(s->buf+68));
     }
     gw32(s->buf+4100,w);
+}
+
+static int backpressure(int primary, unsigned room) {
+    AudOut p={.started=1,.channels=2,.volume=1,.nq=1,.deadline=5000000,
+              .address={64},.tag={123},.frames={240}};
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=1537,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    fill_stream(&s,240,.25f,0);
+    for(unsigned i=0;i<240;i++) gw32(64+i*4,8192u);
+    SwrAudioQueue *q=source_queue(primary ? NULL : &p);
+    unsigned initial=q->capacity-room;
+    q->count=initial;
+    now=5000000;
+    if(primary) {
+        smx_tick();
+        if(s.consumed || gr32(s.buf+68)) return 11;
+    } else {
+        if(aout_advance(&p,now) || p.nrel || p.played || p.cursor || !p.nq) return 12;
+        /* A blocked port must not prevent another stream from advancing. */
+        smx_tick();
+        if(s.consumed!=240) return 13;
+    }
+    if(q->count!=initial) return 14;
+    for(unsigned i=0;i<720;i++) swr_aq_pop(q);
+    now+=5000000;
+    if(primary) {
+        smx_tick();
+        if(s.consumed!=240 || gr32(s.buf+68)!=240) return 15;
+    } else {
+        if(!aout_advance(&p,now) || p.nrel!=1 || p.rel[0]!=123 || p.played!=240 || p.nq) return 16;
+    }
+    if(q->count!=initial-720+240) return 17;
+    for(unsigned i=0;i<240;i++){
+        unsigned at=(initial+i)%q->capacity;
+        if(q->pcm[2*at]!=.25f || q->pcm[2*at+1]!=0) return 18;
+    }
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
 }
 
 static int parallel_streams(int delayed, unsigned partial) {
@@ -126,6 +167,7 @@ int main(int argc,char **argv) {
     assert(swr_aq_init(&output_queue,48000));
     swr_audio_set_low_latency(low);
     if(warmup==3) return parallel_streams(reverse,atoi(argv[4]));
+    if(warmup==4) return backpressure(reverse,atoi(argv[4]));
     AudOut left={0}, right={0};
     float smx[480], out[480];
     for(unsigned i=0;i<240;i++){
@@ -222,6 +264,12 @@ def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, parti
     assert played == 59 * 240 + partial
     assert queued == played
     assert gaps == 0
+
+
+@pytest.mark.parametrize("primary", [0, 1], ids=["direct-port", "primary-stream"])
+@pytest.mark.parametrize("room", [0, 1, 239])
+def test_full_queue_leaves_guest_data_for_the_next_tick(outputs, primary, room):
+    subprocess.run([outputs, "1", str(primary), "4", str(room)], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("delayed", [0, 1], ids=["primary", "secondary"])
