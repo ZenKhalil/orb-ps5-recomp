@@ -108,6 +108,12 @@ static inline int orbitals_audio_trace_enabled(void){
 }
 """, 1
     )
+    unmap_decl = "int  mem_unmap(u64 addr, u64 size);"
+    if rt_h_patched.count(unmap_decl) != 1:
+        raise ValueError("Expected one mem_unmap declaration")
+    rt_h_patched = rt_h_patched.replace(
+        unmap_decl, unmap_decl + "\nint mem_unmap_with(u64 addr,u64 size,void (*before)(void*),void* ctx);"
+    )
     write_if_changed(staged_dir / "rt.h", rt_h_patched)
 
     # Skip the generic first-twelve-commands logger for audio too. It uses
@@ -903,6 +909,50 @@ KObj* h_get_type_ref(u32 h,int type){
 }
 
 """ + ref_anchor,1)
+    # The memory table may be full. Copy back only after the unmap can
+    # commit, and keep the old ownership and accounting on failure.
+    kernel_unmaps = {
+        """static u32 svc_unmap_memory(u64 dst, u64 src, u64 size){
+  if((dst|src|size)&0xFFF || !size) return R_BADADDR;
+  memcpy(GP(src),GP(dst),size);
+  mem_unmap(dst,size);""":
+        """typedef struct { u8 *to, *from; u64 size; KShmem* shared; } UnmapCopy;
+static void unmap_copy(void* ctx){
+  UnmapCopy* copy=ctx;
+  memcpy(copy->to,copy->from,copy->size);
+  if(copy->shared) copy->shared->gaddr=0;
+}
+static u32 svc_unmap_memory(u64 dst, u64 src, u64 size){
+  if((dst|src|size)&0xFFF || !size || !guest_range_valid(src,size) || !guest_range_valid(dst,size)) return R_BADADDR;
+  UnmapCopy copy={GP(src),GP(dst),size,NULL};
+  if(mem_unmap_with(dst,size,unmap_copy,&copy)) return R_OUTOFMEM;""",
+        """  if(s->gaddr==addr){ memcpy(s->host,GP(addr),s->size); s->gaddr=0; }
+  mem_unmap(addr,size); return 0; }""":
+        """  if(!size || !guest_range_valid(addr,size)) return R_BADADDR;
+  if(s->gaddr==addr){
+    if(!guest_range_valid(addr,s->size)) return R_BADADDR;
+    UnmapCopy copy={s->host,GP(addr),s->size,s};
+    if(mem_unmap_with(addr,size,unmap_copy,&copy)) return R_OUTOFMEM;
+  } else if(mem_unmap(addr,size)) return R_OUTOFMEM;
+  return 0; }""",
+        "case 0x2D: { u64 a=x[0], s=x[1];":
+            "case 0x2D: { u64 a=x[0], s=x[1], removed=0;\n"
+            "    if(!guest_range_valid(a,s)){ x[0]=R_BADADDR; return; }",
+        "if(b.state==MS_NORMAL){ u64 n=e-p; g_phys_mapped= g_phys_mapped>n? g_phys_mapped-n : 0; }":
+            "if(b.state==MS_NORMAL) removed+=e-p;",
+        "    mem_unmap(a,s); x[0]=0; return; }":
+            "    if(mem_unmap(a,s)){ x[0]=R_OUTOFMEM; return; }\n"
+            "    g_phys_mapped=g_phys_mapped>removed ? g_phys_mapped-removed : 0;\n"
+            "    x[0]=0; return; }",
+    }
+    for old, new in kernel_unmaps.items():
+        if kern_c.count(old) != 1:
+            raise ValueError(f"Expected one kernel unmap anchor: {old}")
+        kern_c = kern_c.replace(old, new)
+    # mem_heap_set returns HEAP_BASE even on a successful shrink to zero.
+    if kern_c.count("!a && x[1]") != 3:
+        raise ValueError("Expected the SetHeapSize result checks")
+    kern_c = kern_c.replace("!a && x[1]", "!a")
     write_if_changed(staged_dir / "kernel.c", kern_c)
 
     # 8c) svc_core.c: publish live Switch 2 audsmx underrun counter, high-priority aout_clock,
@@ -1603,7 +1653,28 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         if svc_c.count(old) != 1:
             raise ValueError(f"Expected one audio service trace anchor: {old}")
         svc_c = svc_c.replace(old, new)
+    ro_unmap = "mem_unmap(a,g_ro[i].size); g_ro[i].base=0;"
+    if svc_c.count(ro_unmap) != 1:
+        raise ValueError("Expected one module unmap")
+    svc_c = svc_c.replace(
+        ro_unmap, "if(mem_unmap(a,g_ro[i].size)){ pm_unlock(&g_ro_lk); return RC(22,4); } g_ro[i].base=0;"
+    )
     write_if_changed(staged_dir / "svc_core.c", svc_c)
+
+    ns2_c = (rt / "svc_ns2.c").read_text(encoding="utf-8")
+    sparse_type = "typedef struct { u64 gva, size, cpu; } Sparse;"
+    sparse_unmap = "nv_gpu_unmap_raw(b,g_sparse[i].size); mem_unmap(g_sparse[i].cpu,g_sparse[i].size);"
+    if ns2_c.count(sparse_type) != 1 or ns2_c.count(sparse_unmap) != 1:
+        raise ValueError("Expected one sparse GPU region unmap")
+    ns2_c = ns2_c.replace(sparse_type, sparse_type + """
+static void sparse_detach(void* ctx){
+  Sparse* region=ctx;
+  nv_gpu_unmap_raw(region->gva,region->size);
+}
+""").replace(sparse_unmap, """if(mem_unmap_with(g_sparse[i].cpu,g_sparse[i].size,sparse_detach,&g_sparse[i])){
+        ev_sig(W(c,11)); return K_OUTOFRES;
+      }""")
+    write_if_changed(staged_dir / "svc_ns2.c", ns2_c)
 
     # 8d) mem.c: lock-free seqlock mem_query() with fixed blk[16384] table (builds on 1b staged mem.c).
     # PS5 host-RIP profiling (v65_rip_prof) showed 64.9% of all 4 hottest UE5 threads
@@ -1635,12 +1706,30 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         1,
     )
     del_anchor = "static void del_at(int i){ memmove(blk+i,blk+i+1,sizeof(MemBlock)*(nblk-i-1)); nblk--; }"
-    assert del_anchor in mem_c, "mem.c del_at anchor missing"
-    mem_c = mem_c.replace(
-        del_anchor,
-        "static void del_at(int i){ memmove(blk+i,blk+i+1,sizeof(MemBlock)*(nblk-i-1)); __atomic_store_n(&nblk, nblk-1, __ATOMIC_RELEASE); }",
-        1,
-    )
+    # Readers, including the audio timer, spin while the sequence is odd.
+    # Compact once instead of moving the entire tail for every removed block.
+    merge_anchor = """static void merge(void){
+  for(int i=0;i+1<nblk;){ MemBlock* a=&blk[i], *b=&blk[i+1];
+    if(a->addr+a->size==b->addr && a->state==b->state && a->perm==b->perm && a->attr==b->attr && a->ipc==b->ipc && a->dev==b->dev){ a->size+=b->size; del_at(i+1); }
+    else i++; } }"""
+    if mem_c.count(del_anchor) != 1 or mem_c.count(merge_anchor) != 1:
+        raise ValueError("Expected one block deletion and merge implementation")
+    mem_c = mem_c.replace(del_anchor, "").replace(merge_anchor, """static void merge(void){
+  if(nblk<2) return;
+  int out=1;
+  for(int i=1;i<nblk;i++){
+    MemBlock* a=&blk[out-1];
+    const MemBlock* b=&blk[i];
+    if(a->addr+a->size==b->addr && a->state==b->state && a->perm==b->perm &&
+       a->attr==b->attr && a->ipc==b->ipc && a->dev==b->dev){
+      a->size+=b->size;
+    } else {
+      if(out!=i) blk[out]=*b;
+      out++;
+    }
+  }
+  if(out!=nblk) __atomic_store_n(&nblk,out,__ATOMIC_RELEASE);
+}""")
     # Bracket all mutators of blk[]/nblk with MEM_SEQ_BEGIN() / MEM_SEQ_END() under g_memlock
     map_anchor = "  int i=0; while(i<nblk && blk[i].addr<a) i++;\n  MemBlock b={a,s,state,perm,0,0,0}; ins_at(i,b); merge();\n  pm_unlock(&g_memlock); return 0; }"
     assert map_anchor in mem_c, "mem.c mem_map anchor missing"
@@ -1654,22 +1743,52 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         1,
     )
     unmap_anchor = (
+        "int mem_unmap(u64 a, u64 s){\n"
+        "  a&=~0xFFFull; s=(s+0xFFF)&~0xFFFull;\n"
         "  pm_lock(&g_memlock);\n"
         "  split_at(a); split_at(a+s);\n"
         "  for(int i=0;i<nblk;){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s) del_at(i); else i++; }\n"
         "  plat_vm_decommit(GP(a),s);"
     )
-    assert unmap_anchor in mem_c, "mem.c mem_unmap anchor missing"
-    mem_c = mem_c.replace(
-        unmap_anchor,
-        "  pm_lock(&g_memlock);\n"
-        "  MEM_SEQ_BEGIN();\n"
-        "  split_at(a); split_at(a+s);\n"
-        "  for(int i=0;i<nblk;){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s) del_at(i); else i++; }\n"
-        "  MEM_SEQ_END();\n"
-        "  plat_vm_decommit(GP(a),s);",
-        1,
-    )
+    if mem_c.count(unmap_anchor) != 1:
+        raise ValueError("Expected one memory unmap implementation")
+    mem_c = mem_c.replace(unmap_anchor, """int mem_unmap(u64 a, u64 s){
+  return mem_unmap_with(a,s,NULL,NULL);
+}
+
+/* before runs with the memory writer lock held after every failure check.
+   It may copy a mapping or detach GPU pages, but cannot change the block table. */
+int mem_unmap_with(u64 a,u64 s,void (*before)(void*),void* ctx){
+  if(!s) return 0;
+  a&=~0xFFFull;
+  if(!guest_range_valid(a,s)) return -1;
+  s=(s+0xFFF)&~0xFFFull;
+  u64 end=a+s;
+  pm_lock(&g_memlock);
+  int first=0;
+  while(first<nblk && blk[first].addr+blk[first].size<=a) first++;
+  int trim=first<nblk && blk[first].addr<a;
+  int split=trim && blk[first].addr+blk[first].size>end;
+  if(split && nblk==MEM_MAX_BLK){ pm_unlock(&g_memlock); return -1; }
+  if(before) before(ctx);
+  MEM_SEQ_BEGIN();
+  if(trim){
+    if(split) split_at(end);
+    blk[first].size=a-blk[first].addr;
+    first++;
+  }
+  int last=first;
+  while(last<nblk && blk[last].addr+blk[last].size<=end) last++;
+  if(last<nblk && blk[last].addr<end){
+    blk[last].size-=end-blk[last].addr;
+    blk[last].addr=end;
+  }
+  if(last>first){
+    memmove(blk+first,blk+last,sizeof *blk*(nblk-last));
+    __atomic_store_n(&nblk,nblk-(last-first),__ATOMIC_RELEASE);
+  }
+  MEM_SEQ_END();
+  plat_vm_decommit(GP(a),s);""")
     st_anchor = (
         "  pm_lock(&g_memlock); split_at(a); split_at(a+s);\n"
         "  for(int i=0;i<nblk;i++){ MemBlock* b=&blk[i]; if(b->addr>=a && b->addr+b->size<=a+s){ if(state!=0xFFFFFFFFu) b->state=state; if(perm!=0xFFFFFFFFu) b->perm=perm; } }\n"
@@ -1696,6 +1815,10 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         "  merge(); MEM_SEQ_END(); pm_unlock(&g_memlock); return 0; }",
         1,
     )
+    shrink = "    mem_unmap(HEAP_BASE+size,g_heap_size-size);"
+    if mem_c.count(shrink) != 1:
+        raise ValueError("Expected one heap unmap")
+    mem_c = mem_c.replace(shrink, "    if(mem_unmap(HEAP_BASE+size,g_heap_size-size)) return 0;")
     heap_anchor = (
         "    if(ok){\n"
         "      int found=0;\n"
