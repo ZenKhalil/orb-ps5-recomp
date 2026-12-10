@@ -26,7 +26,7 @@ def smx_runner(tmp_path_factory):
 #include "orbitals_smx_downmix.h"
 #include "smx.inc"
 
-static u8 memory[8192];
+static u8 memory[32768];
 u8* g_mem = memory;
 void logf_(int level, const char* fmt, ...) {}
 void orbitals_hud_note_audio_underruns(uint64_t count) {}
@@ -226,7 +226,42 @@ static int check_rate(unsigned rate){
     return 0;
 }
 
+static int check_late_write(unsigned rate) {
+    SmxStream s={.opened=1,.buf=64,.data=4352,.cap=1537,.format=5,.bps=4,
+                 .channels=2,.stride=8,.rate=rate,.gain=1};
+    unsigned sent=0, received=0, w=0;
+    for(unsigned tick=1;tick<=200;tick++){
+        /* Withhold half a tick every tenth packet, then return it at once. */
+        unsigned due=tick*240-(tick%10==5 ? 120 : 0);
+        unsigned target=(u64)due*rate/48000+2;
+        while(sent<target){
+            float pair[]={rate_sample(sent,0),rate_sample(sent,1)};
+            memcpy(GP(s.data)+w*8,pair,sizeof pair);
+            w=(w+1)%s.cap;
+            if(w==gr32(s.buf+68)) return 24;
+            sent++;
+        }
+        gw32(s.buf+4100,w);
+        float mix[960]={0};
+        unsigned got=smx_refill(&s,mix,240,tick*5000000ull,1);
+        if(got>480) return 25;
+        for(unsigned i=0;i<got;i++,received++){
+            u64 pos=(u64)received*rate;
+            unsigned n=pos/48000;
+            double fraction=(pos%48000)/48000.;
+            for(unsigned c=0;c<2;c++){
+                double first=rate_sample(n,c), second=rate_sample(n+1,c);
+                if(fabs(mix[2*i+c]-(first+(second-first)*fraction))>2e-6) return 26;
+            }
+        }
+        if(tick%10!=5 && received!=tick*240) return 27;
+    }
+    return received!=48000 || s.consumed!=rate || s.rate_phase || s.underruns!=20;
+}
+
 int main(int argc, char** argv) {
+    if(argc==3 && !strcmp(argv[1],"late"))
+        return check_late_write((unsigned)atoi(argv[2]));
     if(argc==3 && !strcmp(argv[1],"rate"))
         return check_rate((unsigned)atoi(argv[2]));
     if(argc==2 && !strcmp(argv[1],"wrap")) return check_wrap();
@@ -288,3 +323,10 @@ def test_stream_sample_rate_and_clock(smx_runner, rate):
         [smx_runner, "rate", str(rate)],
         check=True, timeout=30
     )
+
+
+@pytest.mark.parametrize("rate", [
+    8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 192000,
+])
+def test_late_write_recovers_at_the_source_rate(smx_runner, rate):
+    subprocess.run([smx_runner, "late", str(rate)], check=True, timeout=10)

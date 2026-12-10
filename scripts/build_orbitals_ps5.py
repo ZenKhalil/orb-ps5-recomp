@@ -856,8 +856,19 @@ KObj* h_get_type_ref(u32 h,int type){
     # A late producer may supply several packets together. Recover only the
     # frames withheld on recent ticks, using at most one extra packet per tick.
     refill = r"""
+static u64 smx_available_output(const SmxStream* s, u32 filled){
+  if(!filled || !s->rate || s->rate==48000 || s->rate>192000) return filled;
+  /* The last interpolated position must have both neighbours. The read
+     pointer after that frame must also remain within the written data. */
+  u64 last=(u64)(filled-1)*48000;
+  if(last<s->rate_phase) return 0;
+  u64 positions=1+(last-s->rate_phase)/s->rate;
+  u64 advances=((u64)filled*48000+47999-s->rate_phase)/s->rate;
+  return positions<advances ? positions : advances;
+}
+
 static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int single){
-  if(!single || s->rate!=48000 || deadline>s->refill_until){
+  if(!single || deadline>s->refill_until){
     s->late_frames=0;
     s->refill_until=0;
   }
@@ -866,16 +877,17 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, int si
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
     if(r<s->cap && w<s->cap){
       u32 filled=w>=r ? w-r : s->cap-r+w;
-      if(filled>frames){
-        u32 extra=filled-frames;
+      u64 available=smx_available_output(s,filled);
+      if(available>frames){
+        u64 extra=available-frames;
         if(extra>s->late_frames) extra=s->late_frames;
         if(extra>frames) extra=frames;
-        requested+=extra;
+        requested+=(u32)extra;
       }
     }
   }
   u32 got=smx_pull(s,mix,requested);
-  if(single && s->rate==48000){
+  if(single){
     if(got>frames) s->late_frames-=got-frames;
     /* A partial packet starts playback, but empty ticks before it do not. */
     if(got<frames && (got || s->refill_until)){
