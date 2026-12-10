@@ -1434,14 +1434,21 @@ void orbitals_take_mixer_stats(u64* late_ns,u64* empty){
   *empty=__atomic_exchange_n(&smx_empty_ticks,0,__ATOMIC_RELAXED);
 }
 
-/* Only the mixer clock sets and consumes this hint. A one-packet writer
-   cannot replace the packet until the entire ring has been drained.
-   Retry between polls only when we already owe at least one full write. */
+/* Spare ring space does not increase the size of a writer's packet.
+   Use capacity only until the first write has been observed. */
+static u32 smx_write_size(const SmxStream* s){
+  if(s->retry_packet) return s->retry_packet;
+  return s->packet_frames ? s->packet_frames : s->cap-1;
+}
+
+/* Only the mixer clock sets and consumes this hint. Retry between
+   polls only when we already owe at least one full write. */
 static int smx_retry;
 static int smx_small_debt(const SmxStream* s){
   if(s->rate!=48000 || s->cap<=1 || s->late_frames<SWR_AUDIO_FRAMES) return 0;
   if(s->cap<=SWR_AUDIO_FRAMES) return 1;
-  return s->cap<=SMX_PACKET_MAX+1 && s->late_frames>=s->cap-1 && orbitals_audio_buffered();
+  u32 packet=smx_write_size(s);
+  return packet<=SMX_PACKET_MAX && s->late_frames>=packet && orbitals_audio_buffered();
 }
 static void smx_request_retry(const SmxStream* s){
   if(!smx_small_debt(s)) return;
@@ -1452,7 +1459,7 @@ static void smx_request_retry(const SmxStream* s){
     slots=3;
     /* A small ring close to expiry may have only 5 ms left to catch up.
        Back off as soon as the writer cannot use the faster cadence. */
-    if(s->late_frames>=16*SWR_AUDIO_FRAMES && s->cap<=513) slots=7;
+    if(s->late_frames>=16*SWR_AUDIO_FRAMES && smx_write_size(s)<=512) slots=7;
   }
   if(slots>smx_retry) smx_retry=slots;
 }
@@ -1586,7 +1593,7 @@ static int smx_retry_small(void){
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
-        "\n  u32 packet_frames, sized_frames; u64 observed_end, empty_run;"
+        "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -1705,13 +1712,19 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         filled_anchor +
         "\n  if(s->rate && s->rate<=192000u && s->rate!=48000u)"
         "\n    return smx_pull_resampled(s,mix,frames,r,filled,rp);" + r"""
-  /* A large ring may carry several small writes. Measure new frames
-     during startup, excluding unread samples from previous packets. */
-  if(!s->separate && s->consumed<4800 && filled){
+  /* A writer may prefill several packets before the first poll. Keep
+     the startup maximum for sizing the reserve, but use two matching
+     increments for retries, even if the initial fill lasted over 100 ms. */
+  if(filled && ((!s->separate && s->consumed<4800) ||
+                (orbitals_audio_threaded() && orbitals_audio_buffered()))){
     u64 end=s->consumed+filled;
     if(end>s->observed_end){
       u64 added=end-s->observed_end;
-      if(added>s->packet_frames && added<s->cap) s->packet_frames=(u32)added;
+      if(added<s->cap){
+        if(s->consumed<4800 && added>s->packet_frames) s->packet_frames=(u32)added;
+        if(added==s->previous_write) s->retry_packet=(u32)added;
+        s->previous_write=(u32)added;
+      }
       s->observed_end=end;
     }
   }""",
@@ -1722,7 +1735,8 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
-        "\n      s->packet_frames=s->sized_frames=0; s->observed_end=s->empty_run=0;"
+        "\n      s->packet_frames=s->sized_frames=s->previous_write=s->retry_packet=0;"
+        "\n      s->observed_end=s->empty_run=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

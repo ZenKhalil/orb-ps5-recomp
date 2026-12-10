@@ -51,7 +51,9 @@ static int last_level=8192;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
 static unsigned skip_percent, skip_until, mid_buffer, jitter=8213;
-static u8 memory[32768];
+static u8 memory[131072];
+static int prefill;
+static unsigned next_packet;
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
                           .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1};
@@ -64,6 +66,10 @@ static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
    100 ms, then stop injecting delays for the final three seconds. */
 static void produce(void){
     static unsigned gap;
+    if(next_packet && next_write>=1000000000ull){
+        packet=next_packet;
+        next_packet=0;
+    }
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(next_write%100000000==5000000) gap=blocked_ticks ? blocked_ticks : rng()%(gap_ticks+1);
     if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
@@ -71,13 +77,14 @@ static void produce(void){
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
         previous_event=events;
         unsigned w=gr32(stream.buf+4100);
-        for(unsigned i=0;i<packet;i++){
+        unsigned written=prefill && !sent ? (stream.cap-1)/packet*packet : packet;
+        for(unsigned i=0;i<written;i++){
             float pair[]={.25f,secondary ? 0.f : -.25f};
             if(marker && sent+i>=marker && sent+i<marker+12000) pair[1]=.25f;
             memcpy(GP(stream.data+w*8),pair,sizeof pair);
             w=(w+1)%stream.cap;
         }
-        sent+=packet;
+        sent+=written;
         gw32(stream.buf+4100,w);
     }
     if(retry_phase){
@@ -507,6 +514,11 @@ int main(int argc,char **argv){
             next_stall=warmup*1000000000ull;
             count_breaks=argc>=18 && atoi(argv[17]);
             if(argc>=19) blocked_ticks=atoi(argv[18]);
+            prefill=argc==20 && !strcmp(argv[19],"prefill");
+            if(argc==21 && !strcmp(argv[19],"switch")){
+                next_packet=atoi(argv[20]);
+                if(!next_packet || next_packet>=stream.cap) return 74;
+            }
         }
         g_smx=&stream;
     }
@@ -554,16 +566,21 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
 
 
-@pytest.mark.parametrize("packet,blocked_ms", [
-    (512, 80), (512, 85), (512, 90), (512, 95), (640, 95), (1024, 90),
+@pytest.mark.parametrize("packet,capacity,blocked_ms", [
+    (512, 512, 80), (512, 512, 85), (512, 512, 90), (512, 512, 95),
+    (640, 640, 95), (1024, 1024, 90),
+    # A single spare frame and space for an entire extra write both
+    # used to disable recovery even though the writer was unchanged.
+    (512, 513, 95), (512, 1024, 95), (512, 2048, 90),
+    (1024, 2048, 95), (1536, 1537, 95), (1536, 3072, 95),
 ])
 @pytest.mark.parametrize("worker", [0, 35])
-def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, blocked_ms, worker):
+def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, capacity, blocked_ms, worker):
     # The writer is unavailable at the start of every 100 ms cycle.
     # Verify a quarter-second marker halfway through, including every
     # output sample around it, after the device has been under load.
     args = [worker, 0, packet, 0, 101297, 0, 60, 30*48000, 0, 3, "auto",
-            2500, 0, 0, packet, 2, 1, blocked_ms//5]
+            2500, 0, 0, capacity, 2, 1, blocked_ms//5]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
     length, breaks, step, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert start >= 30*48000
@@ -580,6 +597,24 @@ def test_supply_counters_distinguish_a_late_writer_from_a_refill(device_clock, o
     longest, recovered, refills, breaks, *_ = map(int, raw.split())
     assert longest > 0 and recovered > 0
     assert bool(refills) == bool(breaks) == (option == "40")
+
+
+@pytest.mark.parametrize("packet,capacity,mode", [
+    (512, 1024, ["prefill"]), (512, 8192, ["prefill"]), (640, 8192, ["prefill"]),
+    (1024, 3072, ["prefill"]), (1536, 12288, ["prefill"]),
+    (1536, 1536, ["switch", 512]), (1024, 3072, ["switch", 512]),
+    (512, 1537, ["switch", 1536]),
+])
+def test_retry_size_tracks_writes_after_startup(device_clock, packet, capacity, mode):
+    # The initial fill can span more than 100 ms, or the writer can
+    # switch sizes a second later without reopening the stream.
+    args = [35, 0, packet, 0, 101297, 0, 60, 30*48000, 0, 3, "auto",
+            2500, 0, 0, capacity, 2, 1, 19, *mode]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    length, breaks, step, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert start >= 30*48000
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
 def test_reserve_follows_overlap_and_service_cadence(device_clock):

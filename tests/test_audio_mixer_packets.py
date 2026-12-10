@@ -64,6 +64,7 @@ static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
 
 static unsigned ports, sent_frames, played, wakes, retries, stall_ms, blackout_ms;
 static unsigned port_us, jitter_us, seed=23;
+static unsigned packet_width, ring_capacity;
 void plat_thread_high_priority(void){}
 static void advance_busy(u64 ns);
 static void aout_tick(void){
@@ -79,7 +80,7 @@ static void renderer_fallback_tick(void){}
 static void write_packet(SmxStream *s){
     wakes=events;
     unsigned w=gr32(s->buf+4100);
-    for(unsigned i=0;i<s->cap-1;i++){
+    for(unsigned i=0;i<packet_width;i++){
         float frame[]={.25f,marker(sent_frames++)};
         memcpy(GP(s->data+w*8),frame,sizeof frame);
         w=(w+1)%s->cap;
@@ -112,7 +113,7 @@ static void advance_busy(u64 ns){
 static void timer_sleep(i64 ns){
     if(!g_smx || ns<=0 || ns>2500000) exit(2);
     SmxStream *s=g_smx;
-    unsigned packet=s->cap-1;
+    unsigned packet=packet_width;
     SwrAudioQueue *q=source_queue(s->separate ? s : NULL);
     while(q->count){
         if(q->pcm[q->head*2+1]!=marker(played++)) exit(16);
@@ -125,7 +126,7 @@ static void timer_sleep(i64 ns){
     /* The producer can overwrite a full packet only after a real event. */
     int blocked=now>=2000000000ull && now<57000000000ull &&
                 now%100000000ull<blackout_ms*1000000ull;
-    if(!blocked && (!sent_frames || (events!=wakes && played==sent_frames))) write_packet(s);
+    if(!blocked && (!sent_frames || (events!=wakes && sent_frames-played+packet<s->cap))) write_packet(s);
     now+=ns;
     if(now%2500000){
         if(now%312500 || (!blackout_ms && (now%2500000!=1250000 || packet>=240 || !stall_ms))) exit(18);
@@ -146,6 +147,9 @@ static int tiny_clock(unsigned packet, unsigned pause, int secondary){
     KEvent event={0};
     SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,.data_ev=&event,
                  .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1,.separate=secondary};
+    packet_width=packet;
+    if(ring_capacity) s.cap=ring_capacity+1;
+    if(s.cap<=packet || s.data+8ull*s.cap>sizeof memory) return 24;
     g_smx=&s;
     write_packet(&s);
     stall_ms=pause;
@@ -215,6 +219,11 @@ static int late_clock(unsigned packet, unsigned pause, int secondary){
 }
 
 int main(int argc,char **argv){
+    if(argc==7 && !strcmp(argv[4],"timer")){
+        blackout_ms=atoi(argv[5]);
+        ring_capacity=atoi(argv[6]);
+        return tiny_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
+    }
     if(argc==7){
         port_us=atoi(argv[4]);
         jitter_us=atoi(argv[5]);
@@ -369,6 +378,21 @@ def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, seco
     assert ports == 24000
     # Backoff keeps even a repeatedly blocked writer below one extra
     # wakeup per ordinary poll on average in these schedules.
+    assert 0 < retries <= ports
+
+
+@pytest.mark.parametrize("secondary", [0, 1], ids=["primary", "secondary"])
+@pytest.mark.parametrize("packet,capacity", [(512, 513), (512, 1024), (1536, 1537), (1536, 3072)])
+def test_spare_ring_space_preserves_order_and_wakes(packet_probe, secondary, packet, capacity):
+    # The timer probe also checks every frame's sequence number and
+    # requires a real release event before accepting another packet.
+    raw = subprocess.check_output(
+        [packet_probe, str(packet), "0", str(secondary), "timer", "95", str(capacity)],
+        text=True, timeout=10,
+    )
+    played, owed, ports, retries = map(int, raw.split())
+    assert played == 60 * 48000 and owed == 0
+    assert ports == 24000
     assert 0 < retries <= ports
 
 
