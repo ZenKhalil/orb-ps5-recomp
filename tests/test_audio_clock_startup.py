@@ -55,3 +55,54 @@ int main(int argc, char **argv) {
 @pytest.mark.parametrize("result", [0, -1, 11], ids=["started", "failed", "unavailable"])
 def test_frontend_pumps_system_mixer_only_when_clock_failed(clock_startup, result):
     subprocess.run([clock_startup, str(result)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("work_us,oversleep_us", [
+    (0, 0), (350, 0), (0, 800), (500, 1000), (2500, 0), (70000, 0),
+])
+def test_clock_accounts_for_work_and_oversleep(tmp_path, work_us, oversleep_us):
+    cc = shutil.which("cc")
+    if not cc:
+        pytest.skip("Host C compiler required")
+    staged = stage_runtime_sources(DEFAULT_UPSTREAM, tmp_path / "staged")
+    service = (staged / "svc_core.c").read_text()
+    start = service.index("static void aout_clock(void* arg)")
+    end = service.index("static void aout_destroy", start)
+    (tmp_path / "clock.inc").write_text(service[start:end])
+    probe = tmp_path / "cadence.c"
+    probe.write_text(r"""
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint64_t u64;
+typedef int64_t i64;
+static u64 now=123456789, work, jitter;
+static unsigned polls, ports, boosted;
+static void plat_thread_high_priority(void){ boosted++; }
+static u64 plat_ns(void){ return now; }
+static void aout_tick(void){ ports++; }
+static void smx_tick(void){
+    if(ports!=++polls || boosted!=1) exit(1);
+    if(polls==4001) exit(0);
+    /* Inject the long pause only once. The normal cadence should resume. */
+    if(work<2500000 || polls==10) now+=work;
+}
+static void plat_sleep_ns(i64 ns){
+    if(ns<=0 || ns>2500000) exit(2);
+    now+=ns;
+    u64 elapsed=now-123456789;
+    if(elapsed%2500000) exit(3);
+    u64 missed=polls>=10 ? work/2500000 : 0;
+    if(elapsed!=(polls+missed)*2500000ull) exit(4);
+    now+=jitter;
+}
+#include "clock.inc"
+int main(int argc,char **argv){
+    work=1000ull*atoi(argv[1]);
+    jitter=1000ull*atoi(argv[2]);
+    aout_clock(NULL);
+    return 5;
+}
+""")
+    binary = tmp_path / "cadence"
+    subprocess.run([cc, "-std=c11", probe, "-o", binary], check=True)
+    subprocess.run([binary, str(work_us), str(oversleep_us)], check=True, timeout=5)

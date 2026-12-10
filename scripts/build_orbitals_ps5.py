@@ -1057,7 +1057,7 @@ static void smx_drain_late(u64 end){
 """
     tick_edits = {
         "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
-      if(!round && g_smx_deadline-now<=2500000ull && orbitals_audio_threaded())
+      if(!round && g_smx_deadline-now<5000000ull && orbitals_audio_threaded())
         smx_drain_late(g_smx_deadline);
       pm_unlock(&g_smx_lk);
       return;
@@ -1248,7 +1248,22 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     assert aout_anchor in svc_c, "svc_core.c aout_clock anchor missing"
     svc_c = svc_c.replace(
         aout_anchor,
-        "static void aout_clock(void* arg){ (void)arg; plat_thread_high_priority(); for(;;){ aout_tick(); smx_tick(); plat_sleep_ns(2500000); } }",
+        r"""static void aout_clock(void* arg){
+  (void)arg;
+  plat_thread_high_priority();
+  const u64 interval=2500000ull;
+  u64 next=plat_ns();
+  for(;;){
+    aout_tick();
+    smx_tick();
+    /* Include mixing and wake-up jitter in the poll period. Skip missed
+       slots after a long stall instead of spinning on a backlog of polls. */
+    next+=interval;
+    u64 now=plat_ns();
+    if(now>=next) next+=((now-next)/interval+1)*interval;
+    plat_sleep_ns((i64)(next-now));
+  }
+}""",
         1,
     )
     # The frontend always services direct ports. If the clock failed to start
