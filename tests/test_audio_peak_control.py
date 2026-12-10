@@ -53,6 +53,12 @@ int main(int argc,char **argv){
         swr_audio_volume_set(50);
     }else if(mode==4){
         swr_audio_volume_set(0);
+    }else if(mode>=5){
+        /* A sustained loud mix followed by a louder, one-sided burst.
+           Move the first onset inside and outside the lookahead window. */
+        unsigned span=mode==5 ? at : mode==6 ? 10 : 47;
+        for(unsigned i=at-span;i<6400;i++) data[2*i]=4.f;
+        for(unsigned i=at;i<at+960;i+=13) data[2*i+1]=-16.f;
     }
     for(unsigned i=0;i<6400;i+=block) host_write(data+i*2,6400-i<block ? 6400-i : block);
     if(pos!=6400) return 4;
@@ -101,3 +107,20 @@ def test_invalid_values_volume_and_mute(peak_probe):
     full, half = capture(peak_probe, 0), capture(peak_probe, 0, mode=3)
     assert max(abs(x - 2*y) for x, y in zip(full, half)) <= 1
     assert not any(capture(peak_probe, 0, mode=4))
+
+
+@pytest.mark.parametrize("mode", [5, 6, 7], ids=["sustained", "10-frames", "47-frames"])
+@pytest.mark.parametrize("offset", [0, 1, 47, 120, 239])
+def test_overlapping_peaks_ramp_from_the_limited_gain(peak_probe, mode, offset):
+    pcm = capture(peak_probe, offset, mode=mode)
+    assert pcm == capture(peak_probe, offset, 17, mode)
+    left, right = pcm[::2], pcm[1::2]
+    peak = 720 + offset + 48
+    start = peak - {5: 48, 6: 10, 7: 47}[mode]
+    # With constant left input the largest allowed change is the output
+    # ceiling spread over the 48-frame attack, plus one quantization step.
+    assert max(abs(a - b) for a, b in zip(left[start:], left[start + 1:])) <= 616
+    assert max(map(abs, pcm)) <= 29_491
+    assert -right[peak] > 29_000
+    assert abs(left[peak] * 4 + right[peak]) <= 3
+    assert left[-1] > 28_000
