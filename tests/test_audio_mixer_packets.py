@@ -36,7 +36,8 @@ u64 guest_ns(void){ return now; }
 u64 plat_ns(void){ return now; }
 void pm_lock(PMutex *m){}
 void pm_unlock(PMutex *m){}
-void kevent_signal(KEvent *e){}
+static unsigned events;
+void kevent_signal(KEvent *e){ events++; }
 void logf_(int level,const char *fmt,...){}
 void orbitals_hud_note_audio_underruns(uint64_t n){}
 void plat_sleep_ns(i64 ns){ exit(2); }
@@ -48,7 +49,64 @@ uint32_t orbitals_audio_ps5_queued_bytes(void){ return 0; }
    lost, duplicated or reordered samples before the playback resampler. */
 static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
 
+static int late_clock(unsigned packet, unsigned pause, int secondary){
+    KEvent event={0};
+    SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,
+                 .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1,
+                 .separate=secondary,.data_ev=&event};
+    g_smx=&s;
+    worker_running=1;
+    if(!swr_aq_init(&output_queue,48000) || g_opt_audio_slowdown) return 11;
+    swr_audio_set_low_latency(1);
+    SwrAudioQueue *q=source_queue(secondary ? &s : NULL);
+    float out[480];
+    for(unsigned i=0;i<100;i++) render_sources(out,0);
+    unsigned sent=0, received=0, last_event=0, silent=0, late_silent=0;
+    /* The clock polls every 2.5 ms. A producer with a one-packet ring
+       can try another full write only after the mixer signals it. */
+    for(unsigned tick=0;tick<24000;tick++){
+        now=(tick+1)*2500000ull;
+        unsigned due=(tick*120/packet+1)*packet;
+        if((!sent || events!=last_event) && sent<due){
+            last_event=events;
+            if(sent==s.consumed){
+                unsigned w=gr32(s.buf+4100);
+                for(unsigned i=0;i<packet;i++){
+                    float frame[]={.25f,marker(sent++)};
+                    memcpy(GP(s.data+w*8),frame,sizeof frame);
+                    w=(w+1)%s.cap;
+                }
+                gw32(s.buf+4100,w);
+            }
+        }
+        unsigned before=q->count, signals=events, owed=s.late_frames;
+        u64 deadline=g_smx_deadline;
+        if(tick<800 || tick%40>=pause) smx_tick();
+        unsigned added=q->count-before;
+        if(now<deadline && (added>owed || s.late_frames+added!=owed ||
+           g_smx_deadline!=deadline || events-signals!=(added!=0))) return 12;
+        for(unsigned i=before;i<q->count;i++){
+            unsigned at=(q->head+i)%q->capacity;
+            if(q->pcm[2*at]!=.25f || q->pcm[2*at+1]!=marker(received++)) return 13;
+        }
+        if(received!=s.consumed || received>sent) return 14;
+        if(tick%2==0){
+            render_sources(out,0);
+            if(q->skipped || q->consumed+q->count!=received) return 15;
+            if(tick>=800) for(unsigned i=0;i<240;i++) if(out[2*i]==0.f){
+                silent++;
+                if(tick>=1200) late_silent++;
+            }
+        }
+    }
+    printf("%u %u %u\n",received,silent,late_silent);
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 int main(int argc,char **argv){
+    if(argc==4) return late_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
     unsigned packet=atoi(argv[1]), pause=atoi(argv[2]);
     SmxStream s={.opened=1,.buf=64,.data=4352,.cap=packet+1,.format=5,
                  .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1};
@@ -140,3 +198,20 @@ def test_whole_packet_producer_keeps_up(packet_probe, packet, pause_ms):
         max_fade_ms = pause_ms + 5 if pause_ms <= 30 else max(55, pause_ms + 10)
     assert faded <= max_fade_ms * 48
     assert late_fades == 0
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("packet,missed_polls", [
+    (128, 0), (160, 3), (240, 7), (256, 7), (256, 11),
+    (480, 25), (512, 28), (1024, 28), (1536, 28),
+])
+def test_event_driven_writes_recover_after_timer_stalls(packet_probe, packet, missed_polls, secondary):
+    result = subprocess.check_output(
+        [packet_probe, str(packet), str(missed_polls), str(secondary)], text=True, timeout=10
+    )
+    received, silent, late_silent = map(int, result.split())
+    assert received == 60 * 48000
+    # A first stall can outlast the startup buffer. Each subsequent
+    # 100 ms cycle must deliver uninterrupted audio for the rest of the run.
+    assert silent <= (0 if missed_polls <= 7 else 50 * 48)
+    assert late_silent == 0

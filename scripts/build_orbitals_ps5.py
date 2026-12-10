@@ -1030,8 +1030,38 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
   }
 }
 
+/* At the intervening timer poll, a guest may already have refilled a
+   one-packet ring. Only transfer frames owed by a previous tick. */
+static void smx_drain_late(u64 end){
+  for(SmxStream* s=g_smx;s;s=s->next){
+    if(!s->opened || !s->cap || !s->late_frames || s->refill_until<end || s->rate!=48000) continue;
+    u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
+    if(r>=s->cap || w>=s->cap || r==w) continue;
+    u32 n=w>=r ? w-r : s->cap-r+w;
+    SmxStream* owner=s->separate ? s : NULL;
+    u32 room=orbitals_audio_room(owner,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES);
+    if(n>room) n=room;
+    if(n>s->late_frames) n=s->late_frames;
+    if(n>SMX_PACKET_MAX) n=SMX_PACKET_MAX;
+    if(!n) continue;
+    float pcm[SMX_PACKET_MAX*2]={0};
+    u32 got=smx_pull(s,pcm,n);
+    if(!got) continue;
+    s->late_frames-=got;
+    s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
+    if(s->data_ev) kevent_signal(s->data_ev);
+    smx_submit(owner,pcm,got,end);
+  }
+}
+
 """
     tick_edits = {
+        "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
+      if(!round && g_smx_deadline-now<=2500000ull && orbitals_audio_threaded())
+        smx_drain_late(g_smx_deadline);
+      pm_unlock(&g_smx_lk);
+      return;
+    }""",
         "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SMX_PACKET_MAX*2];",
         "if(s->opened) active=1;": "if(s->opened) active++;",
         # Keep short scheduling stalls on the active playback clock. Each
