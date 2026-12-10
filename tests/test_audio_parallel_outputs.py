@@ -301,6 +301,31 @@ int main(int argc,char **argv) {
         gw32(2048+i*4,4096u<<16);
         smx[2*i]=smx[2*i+1]=.0625f;
     }
+    if(warmup==9){
+        for(unsigned i=0;i<100;i++) render_sources(out,0);
+        for(unsigned i=1;i<=16;i++){
+            if(reverse) port(&right,2048,i*5000000ull);
+            port(&left,64,i*5000000ull);
+            if(!reverse) port(&right,2048,i*5000000ull);
+            swr_audio_submit_at(smx,240,i*5000000ull);
+        }
+        render_sources(out,0);
+        assert(out[0]==.3125f && out[1]==.1875f);
+        orbitals_audio_flush_source(&left);
+        orbitals_audio_flush_source(&left);
+        for(unsigned i=0;i<8;i++){
+            render_sources(out,0);
+            for(unsigned j=0;j<240;j++) assert(out[2*j]==.0625f && out[2*j+1]==.1875f);
+        }
+        /* The next packet at the same address must start from fresh state. */
+        port(&left,64,100000000ull);
+        assert(source_queue(&left)->count==240);
+        orbitals_audio_flush_source(&left);
+        orbitals_audio_flush_source(&right);
+        assert(!audio_sources);
+        swr_aq_free(&output_queue);
+        return 0;
+    }
     if(argc==5){
         unsigned partial=atoi(argv[4]), gaps=0;
         /* A single short buffer while the device still has enough queued audio. */
@@ -378,6 +403,12 @@ int main(int argc,char **argv) {
 @pytest.mark.parametrize("reverse", [0, 1])
 def test_parallel_ports_advance_once_per_tick(outputs, low_latency, reverse):
     subprocess.run([outputs, str(low_latency), str(reverse), "0"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("low_latency", [0, 1])
+@pytest.mark.parametrize("reverse", [0, 1])
+def test_flush_removes_only_the_cancelled_ports_unmixed_audio(outputs, low_latency, reverse):
+    subprocess.run([outputs, str(low_latency), str(reverse), "9"], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("low_latency", [0, 1])

@@ -66,6 +66,20 @@ static void free_source(OrbitalsAudioSource **link) {
     free(s);
 }
 
+/* Unlike closing a port, flushing cancels its unrendered tail. Audio
+   already mixed into the shared hardware ring belongs to all sources. */
+void orbitals_audio_flush_source(const void *owner) {
+    if (!owner) return;
+    pm_lock(&queue_lock);
+    for (OrbitalsAudioSource **link = &audio_sources; *link; link = &(*link)->next) {
+        if ((*link)->owner == owner) {
+            free_source(link);
+            break;
+        }
+    }
+    pm_unlock(&queue_lock);
+}
+
 /* Mix once per device tick, before applying the shared peak limiter. */
 static unsigned render_sources(float *pcm, int smooth) {
     swr_aq_render(&output_queue, pcm, SWR_AUDIO_FRAMES, smooth);

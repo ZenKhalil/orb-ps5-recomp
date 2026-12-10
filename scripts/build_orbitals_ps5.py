@@ -500,6 +500,7 @@ g_logf=fopen(p,"w");
         raise ValueError("Expected one audio submission declaration")
     audio_h = audio_h.replace(
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
+        "void orbitals_audio_flush_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
     )
@@ -1633,6 +1634,22 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         "    if(orbitals_audio_threaded() && orbitals_audio_room(a,0)<SWR_AUDIO_FRAMES) break;\n"
         + port_tick,
     )
+    # A full playback queue can coexist with a full batch of uncollected
+    # tags. Reserve a release slot at append time so every flush is atomic,
+    # including a second flush before the client has collected the first.
+    port_release = {
+        "#define AOUT_MAX 32": "#define AOUT_MAX 32\n#define AOUT_RELEASE_MAX (2*AOUT_MAX)",
+        "u64 rel[AOUT_MAX];": "u64 rel[AOUT_RELEASE_MAX];",
+        "if(a->nq==AOUT_MAX)": "if(a->nq>=AOUT_MAX || a->nrel+a->nq>=AOUT_RELEASE_MAX)",
+        "while(used<SWR_AUDIO_FRAMES && a->nq && a->nrel<AOUT_MAX)":
+            "while(used<SWR_AUDIO_FRAMES && a->nq && a->nrel<AOUT_RELEASE_MAX)",
+        "while(a->nq && a->nrel<AOUT_MAX) aout_pop(a);":
+            "while(a->nq) aout_pop(a);\n      orbitals_audio_flush_source(a);",
+    }
+    for old, new in port_release.items():
+        if svc_c.count(old) != 1:
+            raise ValueError(f"Expected one direct output release anchor: {old}")
+        svc_c = svc_c.replace(old, new, 1)
     # A client can append the next buffer as soon as the previous one is
     # released. Charge only submitted frames, including the tail of a tick.
     # Preserve the fractional nanosecond and deadline across short refills.

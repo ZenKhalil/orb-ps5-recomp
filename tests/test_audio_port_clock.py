@@ -28,14 +28,14 @@ def direct_clock(tmp_path_factory):
 static u8 memory[32768];
 u8 *g_mem=memory;
 static u64 now, submitted, expected;
-static unsigned room=48000;
+static unsigned room=48000, release_slots=1, signals, flushes;
 u64 guest_ns(void){ return now; }
 void pm_lock(PMutex *m){}
 void pm_unlock(PMutex *m){}
 void logf_(int l,const char *fmt,...){}
-void kevent_signal(KEvent *e){}
+void kevent_signal(KEvent *e){ ++signals; }
 int buf_in(IpcCtx *c,int i,u64 *b,u64 *n){ *b=64; *n=32; return 1; }
-int buf_out(IpcCtx *c,int i,u64 *b,u64 *n){ *b=128; *n=8; return 1; }
+int buf_out(IpcCtx *c,int i,u64 *b,u64 *n){ *b=128; *n=8*release_slots; return 1; }
 void out_copy_h(IpcCtx *c,u32 h){ abort(); }
 static u32 ev_handle(KEvent *e){ abort(); }
 static int quiet_ok(SvcObj *o,IpcCtx *c){ abort(); }
@@ -53,9 +53,11 @@ void orbitals_audio_submit_source(const void *owner,const float *pcm,unsigned n,
 #include "ports.inc"
 static AudOut port={.channels=2,.volume=1};
 static SvcObj obj={.data=&port};
-static void command(unsigned cmd, u64 tag){
+void orbitals_audio_flush_source(const void *owner){ assert(owner==&port); ++flushes; }
+static unsigned command(unsigned cmd, u64 tag){
     IpcCtx c={.cmd=cmd,.raw=(const u8*)&tag,.raw_size=8};
     assert(!audout_obj(&obj,&c));
+    return c.out[0];
 }
 static void append(unsigned frames, u64 tag){
     submitted=0;
@@ -64,8 +66,50 @@ static void append(unsigned frames, u64 tag){
     gw64(88,frames*4);
     command(3,tag);
 }
+static void flush_test(unsigned released,unsigned queued,int partial){
+    command(1,0);
+    u64 next=1, oldest=1;
+    for(unsigned i=0;i<released;i++){
+        append(240,next++);
+        now+=5000000;
+        assert(aout_advance(&port,now));
+    }
+    for(unsigned i=0;i<queued;i++) append(241,next++);
+    if(partial){
+        now+=5000000;
+        assert(!aout_advance(&port,now) && port.cursor==240);
+        command(2,0);
+    }
+    u64 before=port.played;
+    assert(command(11,0)==(queued!=0) && flushes==1 && signals==(queued!=0));
+    assert(!port.nq && !port.deadline && !port.cursor && !port.clock_fraction);
+    assert(port.nrel==released+queued && !command(6,next-1));
+    assert(!command(11,0) && flushes==2 && signals==(queued!=0));
+    command(1,0);
+    for(unsigned round=0;round<128;round++){
+        /* Repeated flushes without collecting all of the previous batch. */
+        while(port.nrel<64){
+            unsigned available=64-port.nrel;
+            for(unsigned j=0;j<available && j<32;j++) append(241,next++);
+            IpcCtx c={.cmd=7,.raw=(const u8*)&next,.raw_size=8};
+            assert(audout_obj(&obj,&c)==RC(153,8));
+            assert(command(11,0) && !port.nq);
+        }
+        now+=200000000;
+        release_slots=1+round%64;
+        assert(command(round%2 ? 5 : 8,0)==release_slots);
+        for(unsigned i=0;i<release_slots;i++) assert(gr64(128+i*8)==oldest++);
+        assert(!aout_advance(&port,now) && port.played==before && expected==before);
+    }
+    assert(next==oldest && !port.nrel);
+    append(240,next);
+    now+=5000000;
+    assert(aout_advance(&port,now) && port.played==before+240);
+    assert(command(5,0)==1 && gr64(128)==next);
+}
 int main(int argc,char **argv){
     unsigned frames=atoi(argv[1]), delay=atoi(argv[2]), poll_us=atoi(argv[3]);
+    if(argc==5){ flush_test(frames,delay,poll_us); return 0; }
     command(1,0);
     for(unsigned i=1;i<=300;i++){
         append(frames,i);
@@ -109,3 +153,10 @@ int main(int argc,char **argv){
 @pytest.mark.parametrize(("delay", "poll_us"), [(0, 2500), (15, 1000)])
 def test_immediate_requeue_preserves_the_sample_clock(direct_clock, frames, delay, poll_us):
     subprocess.run([direct_clock, str(frames), str(delay), str(poll_us)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(("released", "queued"), [(0, 32), (31, 2), (32, 32), (32, 1), (1, 1)])
+@pytest.mark.parametrize("partial", [0, 1], ids=["playing", "stopped-mid-buffer"])
+def test_flush_returns_every_tag_once_without_replaying_audio(direct_clock, released, queued, partial):
+    subprocess.run([direct_clock, str(released), str(queued), str(partial), "flush"],
+                   check=True, timeout=5)
