@@ -22,6 +22,8 @@ def priority_probe(tmp_path_factory):
     (work / "priority.inc").write_text(kernel[:kernel.index("typedef struct { u32 imm, res;")])
     (work / "wait.inc").write_text(kernel[wait:kernel.index("/* ===", wait)])
     (work / "set.inc").write_text(kernel[priority:kernel.index("  case 0x0E:", priority)])
+    start = kernel.index("  { u64 wf_ = ", kernel.index("static void thread_body("))
+    (work / "startup.inc").write_text(kernel[start:kernel.index("  swr_fpcr_apply(c);", start)])
     source = work / "probe.c"
     source.write_text(r"""
 #include "rt.h"
@@ -30,12 +32,18 @@ def priority_probe(tmp_path_factory):
 static int locked, calls, failures, applied, slept;
 static KThread thread;
 static KEvent audio, other;
-static u8 mem[32];
+static u8 mem[1024];
 u8 *g_mem=mem;
 static int ready(KObj* event){ return ((KEvent*)event)->signaled; }
 static KObj* h_get_nl(u32 h){ return h==1 ? &audio.o : &other.o; }
 KObj* h_get_type(u32 h,int ty){ return h==3 && ty==KO_THREAD ? &thread.o : NULL; }
-int guest_span_readable(u64 a,u64 n,u64 align){ return 0; }
+int guest_span_readable(u64 a,u64 n,u64 align){
+    return a<sizeof mem && n<=sizeof mem-a && !(a%align);
+}
+void *plat_thread_self(void){ static pthread_t host; host=pthread_self(); return &host; }
+static void start_thread(KThread *t){
+    #include "startup.inc"
+}
 u64 plat_ns(void){ return 0; }
 void logf_(int level,const char *fmt,...){}
 void pm_lock(PMutex *m){ CHECK(m==&g_klock && !locked); locked=1; }
@@ -71,7 +79,27 @@ int main(int argc,char **argv){
     gw32(0,1); gw32(4,2);
     u32 idx=99;
     u64 x[]={3,47};
-    if(mode==0){
+    if(mode>=6){
+        thread.host=NULL;
+        thread.arg=64;
+        thread.entry=mode==8 ? 0x46a00000 : 0x40009000;
+        gw64(144,256); gw64(152,256);
+        gw64(480,mode==6 ? 0x46a00000 : 0);
+        set_priority(x);
+        CHECK(!calls && thread.prio==47);
+        start_thread(&thread);
+        int expected=mode==7 ? 735 : 640;
+        CHECK(applied==expected && calls==1 && !locked);
+        /* Once running, the stack slot may hold unrelated data. */
+        gw64(480,mode==7 ? 0x46a00000 : 0);
+        for(int i=0;i<100;i++){
+            set_priority(x);
+            CHECK(applied==expected && thread.prio==47 && !locked);
+        }
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        set_priority(x);
+        CHECK(applied==635);
+    }else if(mode==0){
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx) && !slept && applied==635);
         for(int i=0;i<1000;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
         CHECK(calls==1);
@@ -109,9 +137,9 @@ int main(int argc,char **argv){
     return binary
 
 
-@pytest.mark.parametrize("mode", range(6), ids=[
+@pytest.mark.parametrize("mode", range(9), ids=[
     "already-ready", "preserve-on-priority-change", "retry", "second-handle",
-    "poll-other-and-cancel", "exited",
+    "poll-other-and-cancel", "exited", "wrapped-audio", "reused-stack", "direct-audio",
 ])
 def test_mixer_thread_priority(priority_probe, mode):
     subprocess.run([priority_probe, str(mode)], check=True, timeout=5)

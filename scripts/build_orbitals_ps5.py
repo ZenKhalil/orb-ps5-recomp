@@ -99,7 +99,7 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     thread_flag = "  int is_main;"
     if rt_h_patched.count(thread_flag) != 1:
         raise ValueError("Expected one main-thread flag")
-    rt_h_patched = rt_h_patched.replace(thread_flag, "  int is_main, ps5_smx_boosted;")
+    rt_h_patched = rt_h_patched.replace(thread_flag, "  int is_main, ps5_smx_boosted, ps5_wwise;")
     rt_h_patched = rt_h_patched.replace(
         "#include <string.h>\n", """#include <string.h>
 static inline int orbitals_audio_trace_enabled(void){
@@ -1098,7 +1098,7 @@ static void audio_output_worker(void* unused){""",
         "  return 0;\n"
         "}\n"
         "static inline int ps5_thread_prio_(const KThread* t, int requested){\n"
-        "  return ps5_wwise_entry_(t) ? 640 : ps5_nx_prio_(requested);\n"
+        "  return t->ps5_wwise ? 640 : ps5_nx_prio_(requested);\n"
         "}\n"
         "/* Called under g_klock. Retry a failed promotion on the next audio wait. */\n"
         "static inline void ps5_smx_wait_(KThread* t, const KObj* event){\n"
@@ -1107,12 +1107,21 @@ static void audio_output_worker(void* unused){""",
         "}\n"
         + kern_c
     )
+    publish_host = "  __atomic_store_n(&t->host,plat_thread_self(),__ATOMIC_RELEASE);"
+    if kern_c.count(publish_host) != 1:
+        raise ValueError("Expected one guest thread startup")
     kern_c = kern_c.replace(
-        "  swr_fpcr_apply(c);",
-        "  { u64 wf_ = ps5_wwise_entry_(t); int pr_ = wf_ ? 640 : ps5_nx_prio_(t->prio);\n"
-        "    (void)scePthreadSetprio(pthread_self(), pr_);\n"
-        '    if(wf_) LOG("[ps5-prio] promoted Wwise engine thread tid=%llu fn=0x%llx -> prio 640\\n", (unsigned long long)t->id, (unsigned long long)wf_); }\n'
-        "  swr_fpcr_apply(c);",
+        publish_host,
+        "  /* The guest wrapper reuses its entry slot after launch. Classify it\n"
+        "     once, before guest execution, and serialize the initial priority\n"
+        "     with SetThreadPriority so the last request wins. */\n"
+        "  { u64 wf_ = ps5_wwise_entry_(t); void* host = plat_thread_self();\n"
+        "    pm_lock(&g_klock);\n"
+        "    t->ps5_wwise = wf_ != 0;\n"
+        "    __atomic_store_n(&t->host,host,__ATOMIC_RELEASE);\n"
+        "    (void)scePthreadSetprio(pthread_self(), ps5_thread_prio_(t,t->prio));\n"
+        "    pm_unlock(&g_klock);\n"
+        '    if(wf_) LOG("[ps5-prio] promoted Wwise engine thread tid=%llu fn=0x%llx -> prio 640\\n", (unsigned long long)t->id, (unsigned long long)wf_); }',
         1,
     )
     svc0d_anchor = "  case 0x0D: { KThread* n=(KThread*)h_get_type((u32)x[0],KO_THREAD); if(!n){ x[0]=R_BADHANDLE; return; } n->prio=(int)(u32)x[1]; x[0]=0; return; }"
@@ -1122,14 +1131,14 @@ static void audio_output_worker(void* unused){""",
         """  case 0x0D: {
     KThread* n=(KThread*)h_get_type((u32)x[0],KO_THREAD);
     if(!n){ x[0]=R_BADHANDLE; return; }
-    int requested=(int)(u32)x[1], priority=ps5_thread_prio_(n,requested);
+    int requested=(int)(u32)x[1];
     /* Serialize with audio promotion and the transition to exited, before
        svc_exit_thread frees the host handle. Keep the guest priority visible. */
     pm_lock(&g_klock);
     n->prio=requested;
     if(n->state==1 && !n->ps5_smx_boosted){
       void* hp=__atomic_load_n(&n->host,__ATOMIC_ACQUIRE);
-      if(hp) (void)scePthreadSetprio(*(pthread_t*)hp,priority);
+      if(hp) (void)scePthreadSetprio(*(pthread_t*)hp,ps5_thread_prio_(n,requested));
     }
     pm_unlock(&g_klock);
     x[0]=0; return;
