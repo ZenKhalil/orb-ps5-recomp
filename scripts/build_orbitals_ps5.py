@@ -1239,7 +1239,8 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
     port_close = "  o->data=NULL; free(a); }"
     if svc_c.count(port_submit) != 1 or svc_c.count(port_close) != 1:
         raise ValueError("Expected direct output submission and close")
-    svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,SWR_AUDIO_FRAMES,a->deadline);")
+    # The port may run out of real PCM partway through a device tick.
+    svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,used,a->deadline);")
     svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")
     write_if_changed(staged_dir / "svc_core.c", svc_c)
 

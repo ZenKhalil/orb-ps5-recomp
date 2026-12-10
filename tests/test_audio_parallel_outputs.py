@@ -42,11 +42,15 @@ int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { retur
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
 u64 plat_ns(void) { return 0; }
 
-static void port(AudOut *p, unsigned address, u64 end) {
+static void port_frames(AudOut *p, unsigned address, u64 end, unsigned frames) {
     p->started=1; p->channels=2; p->volume=1;
     p->nq=1; p->nrel=0; p->deadline=end;
-    p->frames[0]=240; p->address[0]=address;
+    p->frames[0]=frames; p->address[0]=address;
     assert(aout_advance(p,end) && p->nrel==1);
+}
+
+static void port(AudOut *p, unsigned address, u64 end) {
+    port_frames(p,address,end,240);
 }
 
 int main(int argc,char **argv) {
@@ -62,6 +66,22 @@ int main(int argc,char **argv) {
         gw32(64+i*4,8192u);
         gw32(2048+i*4,4096u<<16);
         smx[2*i]=smx[2*i+1]=.0625f;
+    }
+    if(argc==5){
+        unsigned partial=atoi(argv[4]), gaps=0;
+        /* A single short buffer while the device still has enough queued audio. */
+        for(unsigned tick=1;tick<=60;tick++){
+            port_frames(&left,64,tick*5000000ull,tick==30 ? partial : 240);
+            render_sources(out,0);
+            if(tick>=30) for(unsigned i=0;i<240;i++)
+                if(out[2*i]!=.25f || out[2*i+1]!=0.f) gaps++;
+        }
+        printf("%llu %llu %u\n",(unsigned long long)left.played,
+               (unsigned long long)audio_sources->queue.accepted,gaps);
+        orbitals_audio_detach(&left);
+        for(unsigned i=0;i<60;i++) render_sources(out,0);
+        swr_aq_free(&output_queue);
+        return 0;
     }
     if(warmup){
         for(unsigned i=0;i<100;i++) {
@@ -124,6 +144,18 @@ int main(int argc,char **argv) {
 @pytest.mark.parametrize("reverse", [0, 1])
 def test_parallel_ports_advance_once_per_tick(outputs, low_latency, reverse):
     subprocess.run([outputs, str(low_latency), str(reverse), "0"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("low_latency", [0, 1])
+@pytest.mark.parametrize("partial", [1, 120, 239])
+def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, partial):
+    result = subprocess.check_output(
+        [outputs, str(low_latency), "0", "0", str(partial)], text=True, timeout=10
+    )
+    played, queued, gaps = map(int, result.split())
+    assert played == 59 * 240 + partial
+    assert queued == played
+    assert gaps == 0
 
 
 @pytest.mark.parametrize("low_latency", [0, 1])
