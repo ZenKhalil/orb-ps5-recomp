@@ -76,6 +76,34 @@ static void fill_stream(SmxStream *s, unsigned frames, float l, float r) {
     gw32(s->buf+4100,w);
 }
 
+static int clock_delay(unsigned late_ms, int established) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=5761,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    now=5000000;
+    if(established) fill_stream(&s,240,.125f,0);
+    smx_tick();
+    if(established==2) for(int i=0;i<25;i++){ now+=5000000; smx_tick(); }
+    unsigned due=(1+late_ms/5)*240;
+    fill_stream(&s,due,.25f,0);
+    now+=5000000ull+late_ms*1000000ull;
+    unsigned initial=established ? 240 : 0, received=0;
+    for(unsigned poll=0;poll<4;poll++){
+        smx_tick();
+        if(!poll && s.consumed>initial+8*240) return 19;
+        while(output_queue.count){
+            if(output_queue.pcm[output_queue.head*2]!=(received<initial ? .125f : .25f)) return 20;
+            swr_aq_pop(&output_queue);
+            received++;
+        }
+    }
+    unsigned expected=initial+(established==1 && late_ms<=100 ? due : 240);
+    if(s.consumed!=expected || received!=expected) return 21;
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 static int backpressure(int primary, unsigned room) {
     AudOut p={.started=1,.channels=2,.volume=1,.nq=1,.deadline=5000000,
               .address={64},.tag={123},.frames={240}};
@@ -190,6 +218,7 @@ int main(int argc,char **argv) {
     if(warmup==3) return parallel_streams(reverse,atoi(argv[4]));
     if(warmup==4) return backpressure(reverse,atoi(argv[4]));
     if(warmup==5) return restart(reverse,atoi(argv[4]));
+    if(warmup==6) return clock_delay(atoi(argv[4]),reverse);
     AudOut left={0}, right={0};
     float smx[480], out[480];
     for(unsigned i=0;i<240;i++){
@@ -311,3 +340,9 @@ def test_late_stream_recovers_without_cutting_into_the_mix(outputs, delayed, par
 @pytest.mark.parametrize("warmup", [1, 2], ids=["idle", "playing"])
 def test_short_port_starts_with_mixer(outputs, low_latency, close_immediately, warmup):
     subprocess.run([outputs, str(low_latency), str(close_immediately), str(warmup)], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("late_ms", [51, 55, 60, 65, 99, 100, 101])
+@pytest.mark.parametrize("established", [0, 1, 2], ids=["idle", "playing", "paused"])
+def test_mixer_clock_preserves_bounded_backlog(outputs, late_ms, established):
+    subprocess.run([outputs, "1", str(established), "6", str(late_ms)], check=True, timeout=5)

@@ -947,6 +947,15 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
     tick_edits = {
         "    float mix[SWR_AUDIO_FRAMES*2];": "    float mix[SMX_BURST_TICKS*SWR_AUDIO_FRAMES*2];",
         "if(s->opened) active=1;": "if(s->opened) active++;",
+        # Keep short scheduling stalls on the active playback clock. Each
+        # poll still services at most eight ticks. Rebase after a long pause.
+        "    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;": r"""    if(!g_smx_deadline || now>g_smx_deadline+50000000ull){
+      int recover=0;
+      if(g_smx_deadline && now<=g_smx_deadline+100000000ull && orbitals_audio_threaded())
+        for(SmxStream* s=g_smx;s;s=s->next)
+          if(s->opened && s->refill_until>=g_smx_deadline){ recover=1; break; }
+      if(!recover) g_smx_deadline=now;
+    }""",
         "    memset(mix,0,sizeof mix);":
             "    memset(mix,0,sizeof mix);\n    u32 pulled=0;\n    int threaded=orbitals_audio_threaded();",
         "      smx_pull(s,mix,SWR_AUDIO_FRAMES);": r"""      /* A stalled consumer leaves the samples on the guest ring. Limit the
