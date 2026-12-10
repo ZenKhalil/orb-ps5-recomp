@@ -1401,12 +1401,14 @@ void orbitals_take_mixer_stats(u64* late_ns,u64* empty){
   *empty=__atomic_exchange_n(&smx_empty_ticks,0,__ATOMIC_RELAXED);
 }
 
-/* Only the mixer clock sets and consumes this hint. A ring smaller
-   than one tick needs more than two writes to recover missed deadlines. */
+/* Only the mixer clock sets and consumes this hint. A one-packet writer
+   cannot replace the packet until the entire ring has been drained.
+   Retry between polls only when we already owe at least one full write. */
 static int smx_retry;
 static int smx_small_debt(const SmxStream* s){
-  return s->cap>1 && s->cap<=SWR_AUDIO_FRAMES && s->rate==48000 &&
-         s->late_frames>=SWR_AUDIO_FRAMES;
+  if(s->rate!=48000 || s->cap<=1 || s->late_frames<SWR_AUDIO_FRAMES) return 0;
+  if(s->cap<=SWR_AUDIO_FRAMES) return 1;
+  return s->cap<=SMX_PACKET_MAX+1 && s->late_frames>=s->cap-1 && orbitals_audio_buffered();
 }
 
 /* At the intervening timer poll, a guest may already have refilled a

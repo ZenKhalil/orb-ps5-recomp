@@ -62,7 +62,7 @@ int orbitals_audio_ps5_pad(uint32_t frames){ abort(); }
    lost, duplicated or reordered samples before the playback resampler. */
 static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
 
-static unsigned ports, sent_frames, played, wakes, retries, stall_ms;
+static unsigned ports, sent_frames, played, wakes, retries, stall_ms, blackout_ms;
 void plat_thread_high_priority(void){}
 static void aout_tick(void){ ports++; }
 #include "timer.inc"
@@ -78,7 +78,9 @@ static void timer_sleep(i64 ns){
     }
     if(played!=s->consumed || played+s->late_frames!=g_smx_deadline/5000000*240) exit(17);
     /* The producer can overwrite a full packet only after a real event. */
-    if(!sent_frames || (events!=wakes && played==sent_frames)){
+    int blocked=now>=2000000000ull && now<57000000000ull &&
+                now%100000000ull<blackout_ms*1000000ull;
+    if(!blocked && (!sent_frames || (events!=wakes && played==sent_frames))){
         wakes=events;
         unsigned w=gr32(s->buf+4100);
         for(unsigned i=0;i<packet;i++){
@@ -90,7 +92,7 @@ static void timer_sleep(i64 ns){
     }
     now+=ns;
     if(now%2500000){
-        if(now%2500000!=1250000 || packet>=240 || !stall_ms) exit(18);
+        if(now%2500000!=1250000 || (!blackout_ms && (packet>=240 || !stall_ms))) exit(18);
         retries++;
     }
     /* Delay the clock every 150 ms, then allow three seconds to recover. */
@@ -117,6 +119,7 @@ static int tiny_clock(unsigned packet, unsigned pause, int secondary){
     stall_ms=pause;
     worker_running=1;
     if(!swr_aq_init(&output_queue,48000)) return 19;
+    if(blackout_ms) output_queue.buffer_frames=requested_buffer;
     swr_audio_set_low_latency(1);
     aout_clock(NULL);
     return 20;
@@ -179,6 +182,10 @@ static int late_clock(unsigned packet, unsigned pause, int secondary){
 }
 
 int main(int argc,char **argv){
+    if(argc==6){
+        blackout_ms=atoi(argv[5]);
+        return tiny_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
+    }
     if(argc==5) return tiny_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
     if(argc==4) return late_clock(atoi(argv[1]),atoi(argv[2]),atoi(argv[3]));
     unsigned packet=atoi(argv[1]), pause=atoi(argv[2]);
@@ -305,3 +312,18 @@ def test_small_ring_gets_bounded_recovery_polls(packet_probe, secondary, packet,
         assert 0 < retries <= ports
     else:
         assert retries == 0
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("packet,blackout_ms", [(512, 80), (512, 85), (640, 85), (768, 85)])
+def test_buffered_writer_recovers_whole_packets_between_ticks(packet_probe, secondary, packet, blackout_ms):
+    # A 512-frame writer needs ten chances to replace a packet in 100 ms.
+    # After an 80 ms stall the normal clock gives it just eight.
+    raw = subprocess.check_output(
+        [packet_probe, str(packet), "0", str(secondary), "timer", str(blackout_ms)],
+        text=True, timeout=10,
+    )
+    played, owed, ports, retries = map(int, raw.split())
+    assert played == 60 * 48000 and owed == 0
+    assert ports == 24000
+    assert 0 < retries <= ports
