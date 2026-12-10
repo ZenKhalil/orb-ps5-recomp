@@ -2055,7 +2055,13 @@ static int hwacod_client_disp(SvcObj* o,IpcCtx* c){
         svc_c = svc_c.replace(old, new, 1)
     # The port may run out of real PCM partway through a device tick.
     svc_c = svc_c.replace(port_submit, "orbitals_audio_submit_source(a,pcm,used,a->deadline);")
-    svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); o->data=NULL; free(a); }")
+    # A guest may close and re-register its release handle while the port
+    # is still playing. Keep the event alive until the timer loses the port.
+    port_event = 'a->ev=kevent_new("audout buffers",0);'
+    if svc_c.count(port_event) != 1:
+        raise ValueError("Expected one direct output event")
+    svc_c = svc_c.replace(port_event, port_event + " kobj_ref(&a->ev->o);")
+    svc_c = svc_c.replace(port_close, "  orbitals_audio_detach(a); kobj_unref(&a->ev->o); o->data=NULL; free(a); }")
     # The same timer services direct output and the system stream. A log
     # under either lock can prevent the next guest write on both paths.
     service_trace = {

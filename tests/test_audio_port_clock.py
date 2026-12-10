@@ -18,8 +18,17 @@ def direct_clock(tmp_path_factory):
     source = (staged / "svc_core.c").read_text()
     start = source.index("#define AOUT_MAX")
     end = source.index("/* PCM output can't depend", start)
-    dispatch = source.index("static int audout_obj(", end)
-    (work / "ports.inc").write_text(source[start:end] + source[dispatch:source.index("static SvcObj* aout_new", dispatch)])
+    dispatch = source.index("static void aout_destroy(", end)
+    (work / "ports.inc").write_text(source[start:end] + source[dispatch:source.index("static int audout_disp(", dispatch)])
+    kernel = (staged / "kernel.c").read_text()
+    ipc = (staged / "ipc.c").read_text()
+    (work / "handles.inc").write_text(
+        kernel[kernel.index("#define R_BADHANDLE"):kernel.index("#define R_BADSTATE")]
+        + kernel[kernel.index("#define MAXH "):kernel.index("static KObj* h_get_nl(")]
+        + kernel[kernel.index("int h_close("):kernel.index("/* ===", kernel.index("int h_close("))]
+        + kernel[kernel.index("static int ev_sig("):kernel.index("void kevent_signal(")]
+        + ipc[ipc.index("SvcObj* svcobj_new("):ipc.index("static void domain_unref(")]
+    )
     probe = work / "port.c"
     probe.write_text(r"""
 #include <assert.h>
@@ -38,11 +47,16 @@ void pm_lock(PMutex *m){ assert(!pthread_mutex_lock(&m->l)); }
 void pm_unlock(PMutex *m){ assert(!pthread_mutex_unlock(&m->l)); }
 #endif
 void logf_(int l,const char *fmt,...){}
-void kevent_signal(KEvent *e){ ++signals; }
+PMutex g_klock;
+void fatal(const char *fmt,...){ abort(); }
+#include "handles.inc"
+static unsigned destroyed;
+static void track_destroy(KObj *o){ ++destroyed; ev_destroy(o); }
+void kevent_signal(KEvent *e){ if(e) e->signaled=1; ++signals; }
 int buf_in(IpcCtx *c,int i,u64 *b,u64 *n){ *b=64; *n=32; return 1; }
 int buf_out(IpcCtx *c,int i,u64 *b,u64 *n){ *b=128; *n=8*release_slots; return 1; }
-void out_copy_h(IpcCtx *c,u32 h){ abort(); }
-static u32 ev_handle(KEvent *e){ abort(); }
+void out_copy_h(IpcCtx *c,u32 h){ c->out_copy[c->nout_copy++]=h; }
+static u32 ev_handle(KEvent *e){ return h_new(&e->o); }
 static int quiet_ok(SvcObj *o,IpcCtx *c){ abort(); }
 int orbitals_audio_threaded(void){ return 1; }
 unsigned orbitals_audio_room(const void *owner,unsigned limit){ return room; }
@@ -55,6 +69,7 @@ void orbitals_audio_submit_source(const void *owner,const float *pcm,unsigned n,
     assert(n && n<=240 && end<=now);
     expected+=n;
 }
+void orbitals_audio_detach(const void *owner){}
 #include "ports.inc"
 static AudOut port={.channels=2,.volume=1};
 static SvcObj obj={.data=&port};
@@ -116,7 +131,33 @@ static void flush_test(unsigned released,unsigned queued,int partial){
 int main(int argc,char **argv){
 #ifndef _WIN32
     assert(!pthread_mutex_init(&g_aout_lk.l,NULL));
+    assert(!pthread_mutex_init(&g_klock.l,NULL));
 #endif
+    if(argc==3 && !strcmp(argv[1],"event")){
+        unsigned mode=atoi(argv[2]);
+        SvcObj *o=aout_new(2);
+        AudOut *a=o->data;
+        a->ev->o.destroy=track_destroy;
+        IpcCtx event={.cmd=4};
+        if(mode){
+            if(o->dispatch(o,&event) || event.nout_copy!=1) return 20;
+            if(mode==2){
+                if(h_close(event.out_copy[0]) || destroyed) return 21;
+                /* A buffer can finish before the client asks for a new handle. */
+                a->started=a->nq=1;
+                a->address[0]=2048;
+                a->frames[0]=240;
+                a->deadline=now=5000000;
+                aout_tick();
+                if(signals!=1 || submitted!=240) return 22;
+                event.nout_copy=0;
+                if(o->dispatch(o,&event) || !a->ev->signaled || event.nout_copy!=1) return 23;
+            }
+        }
+        svcobj_unref(o);
+        if(g_aouts || (mode && (destroyed || h_close(event.out_copy[0])))) return 24;
+        return destroyed==1 ? 0 : 25;
+    }
     if(argc==2 && !strcmp(argv[1],"busy")){
         g_aouts=&port;
         command(1,0);
@@ -199,6 +240,11 @@ int main(int argc,char **argv){
     subprocess.run([cc, "-std=gnu11", "-fshort-wchar", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
                     "-I", Path(__file__).resolve().parents[1] / "ps5", probe, "-lm", "-o", binary], check=True)
     return binary
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2], ids=["no-handle", "port-first", "re-register"])
+def test_release_event_lives_until_both_port_and_handles_close(direct_clock, mode):
+    subprocess.run([direct_clock, "event", str(mode)], check=True, timeout=5)
 
 
 def test_busy_pcm_port_does_not_block_the_mixer_timer(direct_clock):
