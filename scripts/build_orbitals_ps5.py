@@ -670,7 +670,10 @@ static void audio_output_worker(void* unused){""",
     int fresh_stall=output_queue.stall_frames>ORBITALS_STALL_WINDOW-4*SWR_AUDIO_FRAMES;
     audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
+    int playing=output_queue.primed;
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
+    if(playing && !output_queue.primed)
+      __atomic_fetch_add(&audio_rebuffers,1,__ATOMIC_RELAXED);
     int buffered=output_queue.buffer_frames && output_queue.catchup_margin;
     int priming=!output_queue.primed || !queued;
     /* Auto has already counted the refill pause. Replacing it with
@@ -806,7 +809,10 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
     q->prime=q->prime_timeout=target;
   }
 }
-static u64 audio_worker_late_ns;
+static u64 audio_worker_late_ns, audio_rebuffers;
+u64 orbitals_take_rebuffers(void){
+  return __atomic_exchange_n(&audio_rebuffers,0,__ATOMIC_RELAXED);
+}
 u64 orbitals_take_worker_lateness(void){
   return __atomic_exchange_n(&audio_worker_late_ns,0,__ATOMIC_RELAXED);
 }
@@ -1418,7 +1424,11 @@ static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
 
 /* The watchdog reads these without ever taking an audio lock. Empty
    ticks count running streams that had room but supplied no frames. */
-static u64 smx_max_late_ns, smx_empty_ticks;
+static u64 smx_max_late_ns, smx_empty_ticks, smx_longest_empty, smx_retry_frames;
+void orbitals_take_supply_stats(u64* longest,u64* recovered){
+  *longest=__atomic_exchange_n(&smx_longest_empty,0,__ATOMIC_RELAXED);
+  *recovered=__atomic_exchange_n(&smx_retry_frames,0,__ATOMIC_RELAXED);
+}
 void orbitals_take_mixer_stats(u64* late_ns,u64* empty){
   *late_ns=__atomic_exchange_n(&smx_max_late_ns,0,__ATOMIC_RELAXED);
   *empty=__atomic_exchange_n(&smx_empty_ticks,0,__ATOMIC_RELAXED);
@@ -1471,6 +1481,8 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     s->refill_until=(now>end ? now : end)+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
+    s->empty_run=0;
+    if(!owner) __atomic_fetch_add(&smx_retry_frames,got,__ATOMIC_RELAXED);
     delivered=1;
     if(s->data_ev) notify=s->late_notify=1;
   }
@@ -1544,8 +1556,13 @@ static int smx_retry_small(void){
          regular poll. Never add retries for idle streams without debt. */
       if(threaded && (got || (s->late_frames>=16*SWR_AUDIO_FRAMES && s->data_ev &&
                               orbitals_audio_buffered()))) smx_request_retry(s);
-      if(!got && s->consumed && room>=SWR_AUDIO_FRAMES)
-        __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);""",
+      if(!got && s->consumed && room>=SWR_AUDIO_FRAMES){
+        __atomic_fetch_add(&smx_empty_ticks,1,__ATOMIC_RELAXED);
+        /* Separate a sustained primary shortage from isolated misses
+           on other streams. A full output queue breaks the streak. */
+        if(!s->separate && ++s->empty_run>__atomic_load_n(&smx_longest_empty,__ATOMIC_RELAXED))
+          __atomic_store_n(&smx_longest_empty,s->empty_run,__ATOMIC_RELAXED);
+      }else s->empty_run=0;""",
         "      /* the SDK writes when its data event says there is room */":
             """    }
     /* Signaling an event waits on the global kernel lock. Make every
@@ -1569,7 +1586,7 @@ static int smx_retry_small(void){
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
-        "\n  u32 packet_frames, sized_frames; u64 observed_end;"
+        "\n  u32 packet_frames, sized_frames; u64 observed_end, empty_run;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -1705,7 +1722,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
-        "\n      s->packet_frames=s->sized_frames=0; s->observed_end=0;"
+        "\n      s->packet_frames=s->sized_frames=0; s->observed_end=s->empty_run=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

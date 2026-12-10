@@ -34,6 +34,8 @@ Automatic mode limits playback speed adjustments to 0.1%. It can take several mi
 
 For a shorter delay from startup, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
+The local log at `/data/orbitals-ps5/logs/orbitals_ps5.log` includes audio counters alongside FPS. `primary_empty_run` is the longest streak of 5 ms mixer ticks with no new frames from an active primary stream despite space in the output queue. `retry_frames` counts primary frames recovered between ticks. `rebuffers` counts how often the primary queue finished fading out and had to refill. A game pause or a stream ending can also cause these events. The counters contain no recorded sound.
+
 ### Why Locked `30 FPS` + 2× Frame Generation (`60 FG2X`) Is Enforced
 
 - *Orbitals* is an Unreal Engine 5 title designed around a 30 FPS simulation rate on Switch 2.

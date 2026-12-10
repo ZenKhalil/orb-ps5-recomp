@@ -21,6 +21,8 @@ extern void orbitals_ps5_sample_hot_chunks(const char *out_path, int duration_ms
 extern int32_t sceKernelUsleep(uint32_t microseconds);
 extern uint64_t plat_now_ns(void);
 extern void orbitals_take_mixer_stats(uint64_t *late_ns, uint64_t *empty);
+extern void orbitals_take_supply_stats(uint64_t *longest, uint64_t *recovered);
+extern uint64_t orbitals_take_rebuffers(void);
 extern uint64_t orbitals_take_worker_lateness(void);
 extern uint64_t orbitals_take_device_short_frames(void);
 
@@ -77,13 +79,15 @@ static void *watchdog_main(void *arg) {
 
             OrbitalsPs5Arena ar;
             if (orbitals_mem_query_arena(&ar)) {
-                uint64_t mixer_late, empty;
+                uint64_t mixer_late, empty, longest, recovered;
                 orbitals_take_mixer_stats(&mixer_late, &empty);
-                char buf[384];
+                orbitals_take_supply_stats(&longest, &recovered);
+                char buf[512];
                 snprintf(
                     buf, sizeof buf,
                     "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
-                    " mix_late_us=%llu empty_ticks=%llu worker_late_us=%llu short_frames=%llu\n",
+                    " mix_late_us=%llu empty_ticks=%llu worker_late_us=%llu short_frames=%llu"
+                    " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -92,7 +96,10 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)(mixer_late / 1000),
                     (unsigned long long)empty,
                     (unsigned long long)(orbitals_take_worker_lateness() / 1000),
-                    (unsigned long long)orbitals_take_device_short_frames()
+                    (unsigned long long)orbitals_take_device_short_frames(),
+                    (unsigned long long)longest,
+                    (unsigned long long)recovered,
+                    (unsigned long long)orbitals_take_rebuffers()
                 );
                 orbitals_ps5_klog(buf);
             }

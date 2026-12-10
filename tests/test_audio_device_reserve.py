@@ -433,6 +433,11 @@ int main(int argc,char **argv){
         smx_tick();  /* Three empty deadlines, first 12 ms late. */
         orbitals_take_mixer_stats(&late,&empty);
         if(late!=12000000 || empty!=3) return 14;
+        u64 longest,recovered;
+        orbitals_take_supply_stats(&longest,&recovered);
+        if(longest!=3 || recovered || orbitals_take_rebuffers()) return 68;
+        orbitals_take_supply_stats(&longest,&recovered);
+        if(longest || recovered) return 69;
         orbitals_take_mixer_stats(&late,&empty);
         if(late || empty) return 15;
         output_queue.count=4800;
@@ -440,6 +445,18 @@ int main(int argc,char **argv){
         smx_tick();  /* Output backpressure is not an empty source. */
         orbitals_take_mixer_stats(&late,&empty);
         if(empty) return 16;
+        orbitals_take_supply_stats(&longest,&recovered);
+        if(longest || recovered || stream.empty_run) return 70;
+        output_queue.count=0;
+        next_write+=5000000;
+        smx_tick();
+        gw32(stream.buf+4100,480);
+        next_write+=1000000;
+        smx_tick();  /* A successful intermediate read ends the streak. */
+        orbitals_take_supply_stats(&longest,&recovered);
+        if(longest!=1 || recovered!=240 || stream.empty_run) return 71;
+        orbitals_take_supply_stats(&longest,&recovered);
+        if(longest || recovered) return 72;
         OrbitalsAudioSource idle={0};
         audio_sources=&idle;
         output_queue.primed=output_queue.count=0;
@@ -502,6 +519,12 @@ int main(int argc,char **argv){
     if(packet && !gap_ticks && !secondary && !skip_percent && output_queue.auto_reserve &&
        worker_late>(stall_ms+8)*1000000ull) return 67;
     if(log_calls){ fprintf(stderr,"%u blocking logs on audio paths\n",log_calls); return 4; }
+    if(argc==20 && !strcmp(argv[19],"supply")){
+        u64 longest,recovered;
+        orbitals_take_supply_stats(&longest,&recovered);
+        printf("%llu %llu %llu ",longest,recovered,orbitals_take_rebuffers());
+        if(orbitals_take_rebuffers()) return 73;
+    }
     if(marker){
         if(!begin || end<=begin) return 18;
         printf("%u ",end-begin);
@@ -546,6 +569,17 @@ def test_event_writer_catches_up_without_breaking_speech(device_clock, packet, b
     assert start >= 30*48000
     assert abs(length - 12000) <= 24
     assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("option", ["auto", "40"])
+def test_supply_counters_distinguish_a_late_writer_from_a_refill(device_clock, option):
+    # The same delayed writer can exhaust a short queue or be covered
+    # by a larger reserve. Compare the counter with actual device output.
+    args = [0, 0, 512, 0, 101297, 0, 20, 0, 0, 3, option, 2500, 0, 0, 512, 2, 1, 18, "supply"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    longest, recovered, refills, breaks, *_ = map(int, raw.split())
+    assert longest > 0 and recovered > 0
+    assert bool(refills) == bool(breaks) == (option == "40")
 
 
 def test_reserve_follows_overlap_and_service_cadence(device_clock):
