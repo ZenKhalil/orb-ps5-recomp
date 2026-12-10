@@ -2,6 +2,8 @@
 
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +38,7 @@ def test_audio_surround_fallback(tmp_path):
 #include <assert.h>
 #include <math.h>
 #include <string.h>
+#include "orbitals_smx_downmix.h"
 
 #define NF 240
 
@@ -125,8 +128,89 @@ int main(void){
     binary = tmp_path / "surround"
 
     subprocess.run([
-        cc, "-std=c11", "-O2",
+        cc, "-std=c11", "-O2", "-I", Path(__file__).resolve().parents[1] / "ps5",
         str(harness), "-lm", "-o", str(binary)
     ], check=True, timeout=60)
 
     subprocess.run([binary], check=True, timeout=10)
+
+
+@pytest.fixture(scope="module")
+def routing_probe(tmp_path_factory):
+    cc = shutil.which("cc")
+    if not cc or sys.platform not in ("darwin", "linux"):
+        pytest.skip("the staged renderer needs a macOS or Linux C compiler")
+    work = tmp_path_factory.mktemp("routing")
+    stage = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
+    source = work / "routing.c"
+    source.write_text(r"""
+#include <assert.h>
+#include "audio.c"
+static u8 memory[8192];
+u8 *g_mem=memory;
+void mem_query(u64 addr, MemBlock *b){ *b=(MemBlock){.size=sizeof memory,.perm=PERM_R}; }
+void logf_(int level,const char *fmt,...){}
+void pm_lock(PMutex *m){}
+void pm_unlock(PMutex *m){}
+static void put(u8 *p, u32 x){ memcpy(p,&x,4); }
+static void set_gain(u8 *p, float x){ memcpy(p,&x,4); }
+
+int main(int argc,char **argv){
+    unsigned n=atoi(argv[1]), mode=atoi(argv[2]);
+    const float s=.70710678f;
+    /* L/R, optional LFE, then the rear pair. 5.1 adds front center. */
+    const float expected[4][6][2]={
+        {{1,0},{0,1},{.5f,.5f}},
+        {{1,0},{0,1},{s,0},{0,s}},
+        {{1,0},{0,1},{.5f,.5f},{s,0},{0,s}},
+        {{1,0},{0,1},{s,s},{.5f,.5f},{s,0},{0,s}}
+    };
+    SvcObj o={0};
+    u8 v[0x170]={0}, mix[0x930]={0}, sink[0x140]={0}, status[16]={0}, route[0x70]={0};
+    float out[NF*2];
+    v[8]=v[9]=1; v[11]=2; put(v+12,48000); put(v+24,n); set_gain(v+32,1);
+    put(v+0x60,64); put(v+0x68,NF*n*2); put(v+0x74,NF);
+    set_gain(mix,1); put(mix+8,mode==2 || mode==4 ? 2 : n); mix[12]=1;
+    /* Every channel has an explicit right-only route in this mode. */
+    route[0x64]=1; set_gain(route+8,.25f);
+    if(mode==5){
+        sink[0]=sink[1]=sink[0x12b]=1; put(sink+0x120,6);
+        for(int i=0;i<6;i++) sink[0x124+i]=i;
+        for(int i=0;i<4;i++) set_gain(sink+0x12c+4*i,.25f);
+    }
+    for(unsigned j=0;j<n;j++){
+        memset(memory,0,sizeof memory);
+        for(unsigned f=0;f<NF;f++){
+            i16 x=(f&1)?8192:-8192;
+            memcpy(memory+64+2*(f*n+j),&x,2);
+        }
+        if(mode==3) assert(swr_audio_read_pcm16(64,NF,n,1,out));
+        else assert(swr_audio_mix(&o,v,1,sizeof v,route,mode==4?sizeof route:0,
+                                  mix,mode?sizeof mix:0,sink,sizeof sink,status,out)==1);
+        for(unsigned f=0;f<NF;f++) for(unsigned k=0;k<2;k++){
+            float gain=expected[n-3][j][k];
+            if(mode==4) gain=k?.25f:0;
+            if(mode==5 && gain) gain=.25f;
+            assert(fabsf(out[2*f+k]-gain*((f&1)?.25f:-.25f))<1e-6f);
+        }
+    }
+    swr_audio_destroy(&o);
+}
+""")
+    binary = work / "routing"
+    strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    subprocess.run([cc, "-std=gnu11", "-O2", "-fshort-wchar", "-ffunction-sections",
+                    "-fdata-sections", strip, "-I", stage, "-I", DEFAULT_UPSTREAM / "runtime",
+                    "-I", Path(__file__).resolve().parents[1] / "ps5", source, "-lm", "-o", binary],
+                   check=True)
+    return binary
+
+
+@pytest.mark.parametrize("channels", [3, 4, 5, 6])
+@pytest.mark.parametrize("mode", range(5), ids=["direct", "sink", "stereo-bus", "pcm16", "routed"])
+def test_every_speaker_reaches_the_correct_output(routing_probe, channels, mode):
+    subprocess.run([routing_probe, str(channels), str(mode)], check=True, timeout=5)
+
+
+def test_explicit_sink_downmix_overrides_default_gains(routing_probe):
+    subprocess.run([routing_probe, "6", "5"], check=True, timeout=5)

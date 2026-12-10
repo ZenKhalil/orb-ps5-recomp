@@ -39,4 +39,14 @@ static inline void orbitals_smx_add_surround(const float *ch, unsigned channels,
     }
 }
 
+/* Derive a planar voice's stereo gains from the same mapping used for
+   interleaved PCM. Compute once per channel, outside the sample loop. */
+static inline void orbitals_voice_gains(unsigned channels, unsigned index, float *gains) {
+    float unit[6] = {0};
+    unit[index] = 1.f;
+    gains[0] = unit[0];
+    gains[1] = unit[1];
+    orbitals_smx_add_surround(unit, channels, &gains[0], &gains[1]);
+}
+
 #endif

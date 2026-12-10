@@ -464,24 +464,33 @@ g_logf=fopen(p,"w");
         "  plat_thread_high_priority();",
         1,
     )
-    # Match the existing 5.1 sink downmix in the direct-mix fallback.
+    # With no speaker mask or routing matrix, use the same channel order
+    # as the system mixer. Keep explicit guest routes and 5.1 sink gains.
+    audio_c = '#include "orbitals_smx_downmix.h"\n' + audio_c
     surround_fallback = """          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
-    corrected_fallback = """          } else if(channels==6){
-            /* FL, FR, FC, LFE, BL, BR */
-            static const float left_gain[6]={
-              1.f,0.f,.70710678f,.5f,.70710678f,0.f
-            };
-            static const float right_gain[6]={
-              0.f,1.f,.70710678f,.5f,0.f,.70710678f
-            };
+    corrected_fallback = """          } else if(channels>2){
+            float gains[2];
+            orbitals_voice_gains(channels,ch,gains);
             for(unsigned f=0;f<produced;f++){
-              stereo[f*2]+=decoded[ch][f]*left_gain[ch];
-              stereo[f*2+1]+=decoded[ch][f]*right_gain[ch];
+              stereo[f*2]+=decoded[ch][f]*gains[0];
+              stereo[f*2+1]+=decoded[ch][f]*gains[1];
             }
-          } else { unsigned side=ch==1 || ch==5?1:0; for(unsigned f=0;f<produced;f++) stereo[f*2+side]+=decoded[ch][f]; }"""
-    assert audio_c.count(surround_fallback) == 1
-    audio_c = audio_c.replace(
-        surround_fallback, corrected_fallback, 1)
+          } else { for(unsigned f=0;f<produced;f++) stereo[f*2+ch]+=decoded[ch][f]; }"""
+    routing_edits = {
+        surround_fallback: corrected_fallback,
+        "else if(dest>=0){ routing[ch]":
+            "else if(dest>=0 && nbuf[dest]==2 && channels>2) orbitals_voice_gains(channels,ch,routing[ch]);\n"
+            "          else if(dest>=0){ routing[ch]",
+        "    if(channels==6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; r+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }":
+            "    if(channels>2) orbitals_smx_add_surround(ch,channels,&l,&r);",
+        "      stereo[f*2]+=l*volume; stereo[f*2+1]+=r*volume;":
+            "      else if(ninput>2) orbitals_smx_add_surround(ch,ninput,&l,&r);\n"
+            "      stereo[f*2]+=l*volume; stereo[f*2+1]+=r*volume;",
+    }
+    for old, new in routing_edits.items():
+        if audio_c.count(old) != 1:
+            raise ValueError(f"Expected one audio routing anchor: {old}")
+        audio_c = audio_c.replace(old, new, 1)
     # Low-latency streams normally start gentle catch-up above 40 ms.
     margin = "output_queue.prime_timeout=on ? output_queue.prime : 9600u;"
     assert audio_c.count(margin) == 1
