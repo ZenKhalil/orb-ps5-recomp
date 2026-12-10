@@ -2331,10 +2331,33 @@ free_stage:
             "    vkCmdEndRendering(f->cb);",
             1,
         )
+        # The game and splash both retry a stale swapchain once. A timed-out
+        # acquisition returns the same status but does not need a rebuild.
+        for old, new in (
+            ("r = present_one(&sp); if (r == 1) r = present_one(&sp);", "r = present_primary(&sp);"),
+            ("int r = present_one(&it);\n"
+             "        if (r == 1) r = present_one(&it);   // the swapchain was out of date: once more at the new size",
+             "int r = present_primary(&it);"),
+        ):
+            if text.count(old) != 1:
+                raise ValueError(f"vk_present.c retry anchor missing or ambiguous: {old}")
+            text = text.replace(old, new, 1)
         fg_second_present = (
             "    g_p.fg_pend_ds = (fg_res_ == 2) ? fg_curr_ds_ : VK_NULL_HANDLE;\n"
             "    g_p.fg_pend_hud = (fg_res_ == 2) ? hud_on_ : 0;\n"
             "    return 0;\n"
+            "}\n"
+            "\n"
+            "static int present_primary(const pq_item *it) {\n"
+            "    for (int attempt = 0; ; ++attempt) {\n"
+            "        int r = present_one(it);\n"
+            "        if (!r) return 0;\n"
+            "        /* Recording advances history before the display accepts the frame.\n"
+            "           A same-size rebuild keeps those images, so reseed on retry. */\n"
+            "        orbitals_fg_reset();\n"
+            "        g_p.fg_last_p1_ns = g_p.fg_last_enqueue_ns = g_p.fg_credit_ns = 0;\n"
+            "        if (attempt || r != 1 || !g_p.stale) return r;\n"
+            "    }\n"
             "}\n"
             "\n"
             "static void present_fg_second(void) {\n"
