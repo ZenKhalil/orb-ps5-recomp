@@ -39,7 +39,18 @@ u8 memory[65536], *g_mem=memory;
 static u64 now;
 u64 guest_ns(void) { return now; }
 void orbitals_hud_note_audio_underruns(uint64_t n) {}
-void kevent_signal(KEvent *e) {}
+static KEvent first, second;
+static unsigned expected, other_frames, first_wakes, second_wakes;
+void kevent_signal(KEvent *e) {
+    if(!expected) return;
+    /* The worker can run while this first wake waits for the kernel lock. */
+    for(SmxStream *s=g_smx;s;s=s->next){
+        unsigned frames=s->data_ev==&first ? expected : other_frames;
+        assert(source_queue(s->separate ? s : NULL)->accepted==frames);
+    }
+    if(e==&first) first_wakes++;
+    else { assert(e==&second); second_wakes++; }
+}
 void kobj_unref(KObj *o) {}
 void mem_query(u64 a,MemBlock* block) {
     *block=(MemBlock){.addr=0,.size=sizeof memory,.perm=PERM_R};
@@ -76,6 +87,32 @@ static void fill_stream(SmxStream *s, unsigned frames, float l, float r) {
         assert(w!=gr32(s->buf+68));
     }
     gw32(s->buf+4100,w);
+}
+
+static int late_wake(int reverse, int retry, unsigned frames){
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    SmxStream a={.opened=1,.buf=8192,.data=12544,.cap=241,.format=5,.rate=48000,
+                 .bps=4,.channels=2,.stride=8,.gain=1,.data_ev=&first,
+                 .late_frames=720,.refill_until=100000000};
+    SmxStream b=a;
+    b.buf=32768; b.data=37120; b.data_ev=&second; b.separate=1;
+    if(retry) a.cap=b.cap=240;
+    if(reverse){ g_smx=&a; a.next=&b; } else { g_smx=&b; b.next=&a; }
+    now=2500000; g_smx_deadline=5000000;
+    fill_stream(&a,frames,.25f,0);
+    fill_stream(&b,frames,0,.25f);
+    expected=other_frames=frames;
+    if(retry) smx_retry_small(); else smx_tick();
+    assert(first_wakes==1 && second_wakes==1);
+    /* Only the primary has more data on the following poll. */
+    fill_stream(&a,frames,.25f,0);
+    expected+=frames;
+    if(retry) smx_retry_small(); else smx_tick();
+    if(retry) smx_retry_small(); else smx_tick();
+    assert(first_wakes==2 && second_wakes==1);
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
 }
 
 static int clock_delay(unsigned late_ms, int established) {
@@ -290,6 +327,7 @@ int main(int argc,char **argv) {
     worker_running=1;
     assert(swr_aq_init(&output_queue,48000));
     swr_audio_set_low_latency(low);
+    if(warmup==10) return late_wake(reverse,atoi(argv[4]),atoi(argv[5]));
     if(warmup==3) return parallel_streams(reverse,atoi(argv[4]));
     if(warmup==4) return backpressure(reverse,atoi(argv[4]));
     if(warmup==5) return restart(reverse,atoi(argv[4]));
@@ -399,6 +437,12 @@ int main(int argc,char **argv) {
                     "-I", Path(__file__).resolve().parents[1] / "ps5", source, "-lm", "-o", binary],
                    check=True)
     return binary
+
+
+@pytest.mark.parametrize("reverse", [0, 1])
+@pytest.mark.parametrize("retry,frames", [(0, 120), (0, 240), (1, 120), (1, 239)])
+def test_late_mixer_submits_both_inputs_before_waking_guests(outputs, reverse, retry, frames):
+    subprocess.run([outputs, "1", str(reverse), "10", str(retry), str(frames)], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("low_latency", [0, 1])

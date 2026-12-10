@@ -1351,7 +1351,9 @@ static int smx_small_debt(const SmxStream* s){
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
 static void smx_drain_late(u64 end,int small_only){
+  int notify=0;
   for(SmxStream* s=g_smx;s;s=s->next){
+    s->late_notify=0;
     if(small_only && !smx_small_debt(s)) continue;
     if(!s->opened || !s->cap || !s->late_frames || s->refill_until<end || s->rate!=48000) continue;
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
@@ -1370,8 +1372,12 @@ static void smx_drain_late(u64 end,int small_only){
     s->refill_until=end+SMX_QUEUE_TICKS*5000000ull;
     if(!small_only && smx_small_debt(s)) smx_retry=1;
     smx_submit(owner,pcm,got,end);
-    if(s->data_ev) kevent_signal(s->data_ev);
+    if(s->data_ev) notify=s->late_notify=1;
   }
+  /* A wake can block on the kernel lock. Submit every late input first,
+     as on a regular mixer tick. Only wake streams we actually drained. */
+  if(notify) for(SmxStream* s=g_smx;s;s=s->next)
+    if(s->late_notify) kevent_signal(s->data_ev);
 }
 
 static void smx_retry_small(void){
@@ -1452,7 +1458,7 @@ static void smx_retry_small(void){
     rate_field = "  u32 format, channels, rate, frames, cap, bps, stride;"
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
-        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus;"
+        rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
         "\n  u32 packet_frames, sized_frames; u64 observed_end;"
         "\n  u32 held; float history[3][2];", 1
     )
