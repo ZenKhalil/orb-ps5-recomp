@@ -46,6 +46,19 @@ static int record(const pq_item *it){
 
 int main(int argc, char **argv){
     hz=atoi(argv[1]);
+    if(argc==3){
+        /* Three queued frames can leave the presenter 90 ms behind. */
+        pq_item item={1,1000000000ull,33333333./1e9};
+        now=item.t_enq+90000000;
+        if(record(&item)!=1) return 7;
+        now+=33333333; item.t_enq+=33333333;
+        if(record(&item)!=2) return 8;
+        now+=33333333; item.t_enq+=atoll(argv[2]);
+        int after_gap=record(&item);
+        now+=33333333; item.t_enq+=33333333;
+        printf("%d %d\n",after_gap,record(&item));
+        return 0;
+    }
     unsigned fps=atoi(argv[2]), output_rate=atoi(argv[3]);
     int jitter=atoi(argv[4]);
     pq_item item={1,0,fps>60 ? 1./fps : 1./60};
@@ -106,3 +119,12 @@ def test_paced_presentation_can_absorb_bursty_enqueues(cadence):
 @pytest.mark.parametrize("fps", [30, 60])
 def test_hitch_invalidates_history_and_recovers(cadence, fps):
     subprocess.run([cadence, "60", str(fps), str(fps), "0", "60", "recover"], check=True)
+
+
+@pytest.mark.parametrize("hz,gap,expected", [
+    (60, 75000000, 2), (60, 75000001, 1), (60, 100000000, 1),
+    (120, 100000000, 1), (60, -1, 1),
+])
+def test_queued_source_hitch_starts_new_history(cadence, hz, gap, expected):
+    result = subprocess.check_output([cadence, str(hz), str(gap)], text=True)
+    assert tuple(map(int, result.split())) == (expected, 2)
