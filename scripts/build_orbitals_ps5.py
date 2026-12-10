@@ -379,16 +379,16 @@ g_logf=fopen(p,"w");
             "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
             "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n"
-            "  unsigned buffer_frames,auto_reserve,steady_ticks,restart_timeout;\n  unsigned reserve,prime;",
+            "  unsigned buffer_frames,auto_reserve,steady_ticks,start_limit;\n  unsigned reserve,prime;",
         "      q->waiting++;":
             "      if(!q->buffer_frames || !q->catchup_margin || q->count) q->waiting++;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime":
             "q->waiting>=q->prime_timeout ||\n"
-            "                      (q->restart_timeout && q->waiting>=q->restart_timeout)",
+            "                      (q->start_limit && q->waiting>=q->start_limit)",
         "swr_aq_pop(q); q->primed=1;":
-            "swr_aq_pop(q); q->restart_timeout=0; q->primed=1;",
+            "swr_aq_pop(q); q->start_limit=0; q->primed=1;",
     }
     for old, new in policy.items():
         if aq_h.count(old) != 1:
@@ -412,7 +412,7 @@ g_logf=fopen(p,"w");
           /* The worker can change the startup target on the next tick.
              Measure the restart from returning samples independently. */
           q->waiting=0;
-          q->restart_timeout=refill;
+          q->start_limit=refill;
         }
       }
       continue;""",
@@ -678,7 +678,17 @@ static void audio_output_worker(void* unused){""",
         "    unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done);":
             "    SwrAudioQueue* q=source_queue(owner);\n"
             "    if(!q){ pm_unlock(&queue_lock); WARN(\"audio: output queue allocation failed\\n\"); return; }\n"
-            "    unsigned accepted=swr_aq_push(q,samples+done*2,frames-done);",
+            """    /* Match a new effect to the primary audio actually waiting
+       to play. A worker stall can raise the requested reserve by hundreds
+       of milliseconds before any of those samples have arrived. */
+    if(owner && !q->count && !q->primed && !q->recovery_frames && !q->stall_frames &&
+       output_queue.auto_reserve && output_queue.primed && !output_queue.stall_frames &&
+       output_queue.since_push<output_queue.reserve && output_queue.envelope==1.f &&
+       output_queue.count>=SWR_AUDIO_FRAMES){
+      q->waiting=0;
+      q->start_limit=output_queue.count+1;
+    }
+    unsigned accepted=swr_aq_push(q,samples+done*2,frames-done);""",
         "void swr_audio_destroy(SvcObj* o){":
             "void swr_audio_destroy(SvcObj* o){ orbitals_audio_detach(o);",
     }

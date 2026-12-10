@@ -187,6 +187,49 @@ void plat_sleep_ns(i64 ns){
 
 int main(int argc,char **argv){
     if(argc==1) return orbitals_audio_trace_enabled();
+    if(argc==5 && !strcmp(argv[1],"effect")){
+        unsigned depth=atoi(argv[2]), first=atoi(argv[3]), continuous=atoi(argv[4]);
+        float primary[480]={0}, effect[480]={0}, block[480];
+        SwrAudioQueue *q=&output_queue;
+        worker_running=host_ready=1;
+        if(!swr_aq_init(q,48000)) return 55;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(512);
+        q->primed=1;
+        q->envelope=1;
+        q->buffer_frames=q->prime=q->prime_timeout=840;
+        for(unsigned i=0;i<depth;i++) swr_aq_push(q,primary,240);
+        /* The worker wakes late. Its target grows, but the sound that's
+           actually queued is still only a few blocks ahead. */
+        audio_adjust_reserve(q,20000000);
+        for(unsigned i=0;i<240;i++) primary[2*i]=effect[2*i+1]=.25f;
+        int left=-1, right=-1;
+        for(unsigned tick=0;tick<(continuous ? 80 : 480);tick++){
+            /* Reuse the same port after two seconds of inactivity. */
+            int pulse=tick%400==0;
+            if(tick==400){
+                printf("%d %d ",left,right);
+                left=right=-1;
+            }
+            if(!continuous)
+                for(unsigned i=0;i<240;i++) primary[2*i]=pulse ? .25f : 0;
+            u64 end=(tick+1)*5000000ull;
+            if(first && (pulse || continuous)) orbitals_audio_submit_source(&secondary,effect,240,end);
+            swr_audio_submit_at(primary,240,end);
+            if(!first && (pulse || continuous)) orbitals_audio_submit_source(&secondary,effect,240,end);
+            render_sources(block,0);
+            for(int i=0;i<240;i++){
+                if(block[2*i]>.125f && left<0) left=tick*240+i;
+                if(block[2*i+1]>.125f && right<0) right=tick*240+i;
+                if(continuous && right>=0 && block[2*i+1]<.124f) return 56;
+            }
+        }
+        printf("%d %d\n",left,right);
+        while(audio_sources) free_source(&audio_sources);
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==3 && !strcmp(argv[1],"reserve")){
         float pcm[480], block[480];
         for(unsigned i=0;i<480;i++) pcm[i]=.25f;
@@ -401,6 +444,22 @@ def test_refill_timeout_survives_a_reserve_increase(device_clock):
     raw = subprocess.check_output([device_clock, "reserve", "empty"], text=True, timeout=5)
     elapsed, target = map(int, raw.split())
     assert 0 < elapsed <= 110 < target
+
+
+@pytest.mark.parametrize("depth", [2, 4, 16, 32])
+@pytest.mark.parametrize("first", [0, 1], ids=["primary-first", "effect-first"])
+@pytest.mark.parametrize("continuous", [0, 1], ids=["one-shot", "continuous"])
+def test_effect_starts_with_its_primary_packet(device_clock, depth, first, continuous):
+    raw = subprocess.check_output(
+        [device_clock, "effect", str(depth), str(first), str(continuous)], text=True, timeout=5
+    )
+    left, right, *reuse = map(int, raw.split())
+    assert left >= 0 and right >= 0
+    assert abs(left - right) <= 240
+    if not continuous:
+        # A reused port also fades back in over the first 5 ms.
+        assert min(reuse) >= 400 * 240
+        assert abs(reuse[0] - reuse[1]) <= 480
 
 
 @pytest.mark.parametrize("worker,ppm,packet,gap,seed,marker", [
