@@ -326,6 +326,21 @@ NXRT_API void adapter_nvnWindowBuilderGetPresentInterval(NxwGuestCpu *cpu) {
         assert text.count(old_entry) == 1
         text = text.replace(old_entry, new_entry, 1)
     elif name == "vk_dev.c":
+        # A recording can start after the completion thread snapshots the slots,
+        # including while it runs a destructor outside the retirement lock. Never
+        # apply that snapshot (or its idle shortcut) to a later recording.
+        snapshot = "    uint64_t vks_oldest_recording(uint64_t *assigned);"
+        for old, new in (
+            (snapshot, "    uint64_t vks_take_seq(void);\n"
+             "    const uint64_t through = vks_take_seq();\n" + snapshot),
+            ("atomic_load(&g_vk.presents), 0, 1, fn, arg", "atomic_load(&g_vk.presents), vks_take_seq(), 1, fn, arg"),
+            ("if (!g_ret[i].known &&", "if (g_ret[i].seq <= through && !g_ret[i].known &&"),
+            ("if (g_ret[i].known &&", "if (g_ret[i].seq <= through && g_ret[i].known &&"),
+        ):
+            if text.count(old) != 1:
+                raise ValueError(f"vk_dev.c retirement anchor missing or ambiguous: {old}")
+            text = text.replace(old, new, 1)
+
         # Golden Rule 2.2: Enable VK_EXT_external_memory_host on PS5 RADV NAVI21 for zero-copy UMA NVN pools
         text = text.replace(
             '#include "vk_internal.h"',
