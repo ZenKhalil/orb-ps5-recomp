@@ -288,8 +288,12 @@ g_logf=fopen(p,"w");
         aq_anchor,
         "  /* After a near-underrun, keep up to 20 ms of the next burst for a second.\n"
         "     Only raise the catch-up threshold. Do not slow healthy playback. */\n"
+        "  /* Renew protection when a second gap exceeds the normal reserve,\n"
+        "     even if some of the last refill is still available. */\n"
+        "  int repeat=q->recovery_frames && q->since_push>q->reserve;\n"
+        "  if(q->primed && q->since_push<=q->reserve) q->since_push+=frames;\n"
         "  if(!q->catchup_margin) q->recovery_frames=0;\n"
-        "  else if(q->primed && q->count<q->catchup_margin) q->recovery_frames=48000;\n"
+        "  else if(q->primed && q->count<(repeat ? q->reserve : q->catchup_margin)) q->recovery_frames=48000;\n"
         "  else q->recovery_frames=q->recovery_frames>frames ? q->recovery_frames-frames : 0;\n"
         "  unsigned high=q->reserve+(q->catchup_margin ? q->catchup_margin : q->reserve);\n"
         "  if(q->recovery_frames) high+=2*q->catchup_margin;\n"
@@ -305,7 +309,8 @@ g_logf=fopen(p,"w");
     # resume a partial burst within their configured priming interval.
     policy = {
         "  unsigned reserve,prime;":
-            "  unsigned prime_timeout,catchup_margin,recovery_frames;\n  unsigned reserve,prime;",
+            "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push;\n  unsigned reserve,prime;",
+        "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
         "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
     }
@@ -445,11 +450,11 @@ g_logf=fopen(p,"w");
     )
     write_if_changed(staged_dir / "audio.h", audio_h)
     source_edits = {
-        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* If a late wake drained the device, move one extra buffered packet
-       to it. The first write refills the ring, so this cannot repeat on
-       the same wake. Never hold back the normal startup or an empty mixer. */
+        "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* One partial packet cannot cover the next device read. On a late
+       wake move one extra buffered packet forward before the ring empties.
+       A successful write restores at least one packet of headroom. */
     int refill=now-next>=5000000ull && host_ready && queued>=2*SWR_AUDIO_FRAMES
-               && !orbitals_audio_ps5_queued_bytes();
+               && orbitals_audio_ps5_queued_bytes()<SWR_AUDIO_FRAMES*4u;
     host_write(pcm,SWR_AUDIO_FRAMES);""",
         "    next+=5000000ull;": "    if(!refill) next+=5000000ull;",
         "static float host_gain=1.f;":

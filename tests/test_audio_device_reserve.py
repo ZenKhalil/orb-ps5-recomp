@@ -17,16 +17,51 @@ def device_clock(tmp_path_factory):
         pytest.skip("native audio worker requires a POSIX C compiler")
     work = tmp_path_factory.mktemp("device_clock")
     staged = stage_runtime_sources(DEFAULT_UPSTREAM, work / "staged")
+    service = (staged / "svc_core.c").read_text()
+    start = service.index("typedef struct SmxStream {")
+    end = service.index("static void smx_stream_destroy", start)
+    (work / "stream.inc").write_text(service[start:end])
     source = work / "clock.c"
     source.write_text(r"""
 #include "audio.c"
 #include "orbitals_audio_ps5.c"
+#include "orbitals_hud_ps5.h"
+#include "orbitals_smx_downmix.h"
+#include "stream.inc"
 
 volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
 static unsigned peak_depth, stall_ms;
 static int ppm;
+static unsigned packet, gap_ticks, sent, seed=101297;
+static u8 memory[32768];
+u8 *g_mem=memory;
+static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
+                          .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1};
+u64 guest_ns(void){ return next_write; }
+void kevent_signal(KEvent *e){}
+void orbitals_hud_note_audio_underruns(uint64_t count){}
+static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
+
+/* A whole-packet producer with its own 5 ms clock. Vary the gap every
+   100 ms, then stop injecting delays for the final three seconds. */
+static void produce(void){
+    static unsigned gap;
+    unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
+    if(tick%20==0) gap=rng()%(gap_ticks+1);
+    if((tick<400 || tick>=11400 || tick%20>=gap) && sent<due && sent==stream.consumed){
+        unsigned w=gr32(stream.buf+4100);
+        for(unsigned i=0;i<packet;i++){
+            float pair[]={.25f,-.25f};
+            memcpy(GP(stream.data+w*8),pair,sizeof pair);
+            w=(w+1)%stream.cap;
+        }
+        sent+=packet;
+        gw32(stream.buf+4100,w);
+    }
+    smx_tick();
+}
 
 void pm_lock(PMutex *m){}
 void pm_unlock(PMutex *m){}
@@ -61,23 +96,30 @@ static void drain(void){
 
 void plat_sleep_ns(i64 ns){
     u64 wake=now+ns;
-    /* Delay only the worker. The producer and device keep running. Stop
-       injecting delays for the last two seconds to measure residual lag. */
-    if(stall_ms && wake>=next_stall && next_stall<18000000000ull){
-        wake+=stall_ms*1000000ull;
-        next_stall+=173000000ull;
+    /* The producer and device keep running while the worker is delayed. */
+    if(stall_ms && wake>=next_stall && next_stall<(packet ? 57 : 18)*1000000000ull){
+        if(packet){
+            wake+=(rng()%(1+stall_ms*1000))*1000ull;
+            next_stall+=(95+rng()%210)*1000000ull;
+        }else{
+            wake+=stall_ms*1000000ull;
+            next_stall+=173000000ull;
+        }
         ++stalls;
     }
     while(next_write<=wake || next_drain<=wake){
         if(next_write<next_drain){
-            float pcm[480];
-            for(unsigned i=0;i<480;i++) pcm[i]=.25f;
-            if(swr_aq_push(&output_queue,pcm,240)!=240) exit(2);
+            if(packet) produce();
+            else {
+                float pcm[480];
+                for(unsigned i=0;i<480;i++) pcm[i]=.25f;
+                if(swr_aq_push(&output_queue,pcm,240)!=240) exit(2);
+            }
             next_write+=5000000;
         }else drain();
     }
     now=wake;
-    if(now>=20000000000ull) g_quit=1;
+    if(now>=(packet ? 60 : 20)*1000000000ull) g_quit=1;
 }
 
 int main(int argc,char **argv){
@@ -87,7 +129,15 @@ int main(int argc,char **argv){
     g_opt_audio_slowdown=0;
     if(!swr_aq_init(&output_queue,48000)) return 1;
     swr_audio_set_low_latency(1);
+    if(argc>=5){
+        packet=atoi(argv[3]); gap_ticks=atoi(argv[4]);
+        if(argc>=6) seed=atoi(argv[5]);
+        stream.cap=packet+1;
+        g_smx=&stream;
+    }
     audio_output_worker(NULL);
+    if(packet && (stream.consumed!=60*48000 || output_queue.skipped ||
+                  output_queue.accepted!=stream.consumed)) return 3;
     printf("%u %u %u %u %u %u %u\n",stalls,first_prime,missed,late_missed,
            late_zeros,peak_depth,output_queue.count);
     swr_aq_free(&output_queue);
@@ -118,3 +168,21 @@ def test_worker_recovers_without_accumulating_delay(device_clock, stall_ms, ppm)
     assert missed <= stall_ms * 48
     if not stall_ms:
         assert peak <= 960
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+@pytest.mark.parametrize("ppm", [-100, 0, 100])
+@pytest.mark.parametrize("gap_ms", [30, 45, 50])
+def test_worker_and_mixer_recover_from_independent_stalls(device_clock, packet, ppm, gap_ms):
+    result = subprocess.check_output(
+        [device_clock, "35", str(ppm), str(packet), str(gap_ms // 5)], text=True, timeout=10
+    )
+    stalls, first_prime, missed, late_missed, late_zeros, peak, queued = map(int, result.split())
+    assert stalls > 250 and first_prime == 3
+    assert missed <= 35 * 48
+    assert late_missed == 0
+    # Count silence separately. The first long producer gaps can outlast
+    # the mixer's reserve even if every subsequent device read is full.
+    assert late_zeros <= (0 if gap_ms == 30 else 2 * gap_ms * 48)
+    assert peak <= 1920 + 240
+    assert queued <= 1920
