@@ -43,6 +43,7 @@ int orbitals_audio_ps5_open(void) {
 }
 void orbitals_audio_ps5_close(void) {}
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
+uint32_t orbitals_audio_ps5_pcm_frames(void) { return 0; }
 int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
 int orbitals_audio_ps5_reclaim(uint32_t frames) { return 0; }
 int orbitals_audio_ps5_write_s16(const int16_t *pcm, uint32_t frames) {
@@ -90,7 +91,7 @@ int main(int argc, char **argv) {
         worker(NULL);
         return 0;
     }
-    if (!orbitals_audio_dialogue_enabled() || output_queue.buffer_frames != 90*48u) return 9;
+    if (!orbitals_audio_dialogue_enabled() || output_queue.buffer_frames != 85*48u) return 9;
     if (worker) {
         worker(NULL);
     } else {

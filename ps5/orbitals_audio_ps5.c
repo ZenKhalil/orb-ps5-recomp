@@ -55,10 +55,15 @@ static pthread_t g_thread;
 static int g_has_thread = 0;
 static int g_inited = 0;
 
-static uint32_t ring_avail(void) {
+uint32_t orbitals_audio_ps5_pcm_frames(void) {
     uint64_t wr = atomic_load_explicit(&g_wr, memory_order_acquire);
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_acquire);
     uint64_t d = wr > rd ? wr - rd : 0u;
+    return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
+}
+
+static uint32_t ring_avail(void) {
+    uint32_t d = orbitals_audio_ps5_pcm_frames();
     d += atomic_load_explicit(&g_padding, memory_order_acquire);
     return d > ORB_AUDIO_RING_CAP ? ORB_AUDIO_RING_CAP : (uint32_t)d;
 }

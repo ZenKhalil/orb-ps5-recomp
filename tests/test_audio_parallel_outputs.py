@@ -53,6 +53,7 @@ int orbitals_audio_ps5_open(void) { return 1; }
 int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
+uint32_t orbitals_audio_ps5_pcm_frames(void) { return 0; }
 u64 plat_ns(void) { return 0; }
 
 static void port_frames(AudOut *p, unsigned address, u64 end, unsigned frames) {

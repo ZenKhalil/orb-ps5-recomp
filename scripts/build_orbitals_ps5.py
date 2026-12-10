@@ -559,8 +559,9 @@ g_logf=fopen(p,"w");
         declaration, source_submit + ";\nvoid orbitals_audio_detach(const void* owner);\n"
         "void orbitals_audio_flush_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
+        "int orbitals_audio_buffered(void);\n"
         "void orbitals_audio_buffer_option(const char* value);\n"
-        "void orbitals_audio_size_buffer(unsigned ring_frames,int coarse);\n"
+        "void orbitals_audio_size_buffer(unsigned packet_frames,int coarse);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -576,7 +577,7 @@ g_logf=fopen(p,"w");
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),late_until=0,empty_until=0;\n  unsigned refills=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
-            "    buffer_auto=__atomic_load_n(&requested_auto,__ATOMIC_RELAXED);\n"
+            "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
             "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);",
         "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* During the first 20 ms of a stall, set aside overdue worker ticks
@@ -618,6 +619,17 @@ static void audio_output_worker(void* unused){""",
         "    unsigned queued=output_queue.count;":
             """
     int primary_only=!secondary_active();
+    /* A short source packet need not fade while the device still has
+       seven full grains of real PCM (37 ms). Release the lock so the mixer can
+       finish the packet, then check both queues again. Wait before
+       rendering any source to keep the streams on the same clock. */
+    if(host_ready && output_queue.buffer_frames && output_queue.catchup_margin &&
+       output_queue.primed && output_queue.count<=SWR_AUDIO_FRAMES &&
+       orbitals_audio_ps5_pcm_frames()>=7u*ORB_AUDIO_GRAIN){
+      pm_unlock(&queue_lock);
+      plat_sleep_ns(500000);
+      continue;
+    }
     int starved=primary_only && mixer_starved();
     if(starved) empty_until=now+400000000ull;
     int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
@@ -648,10 +660,14 @@ static void audio_output_worker(void* unused){""",
         "static void audio_output_worker(void* unused){":
             """static int audio_trace;
 /* Apply at startup. A live INI reload must not change existing timelines. */
-enum { ORBITALS_DEFAULT_BUFFER = 90*48 };
+enum { ORBITALS_DEFAULT_BUFFER = 85*48, ORBITALS_STABLE_BUFFER = 170*48 };
+enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE };
 static unsigned requested_buffer=ORBITALS_DEFAULT_BUFFER;
-static int requested_auto=1,buffer_auto=1;
+static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
 static int requested_dialogue=1;
+int orbitals_audio_buffered(void){
+  return __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED)!=0;
+}
 void orbitals_audio_dialogue_option(const char* value){
   __atomic_store_n(&requested_dialogue,strcmp(value,"0")!=0,__ATOMIC_RELAXED);
 }
@@ -660,20 +676,26 @@ void orbitals_audio_buffer_option(const char* value){
   char* end;
   long ms=strtol(value,&end,10);
   int fixed=!*end && ms>=40 && ms<=300;
-  unsigned frames=fixed ? (unsigned)ms*48u : !strcmp(value,"0") ? 0 : ORBITALS_DEFAULT_BUFFER;
-  __atomic_store_n(&requested_auto,!fixed && frames!=0,__ATOMIC_RELAXED);
+  int mode=fixed || !strcmp(value,"0") ? BUFFER_FIXED :
+           !strcmp(value,"stable") ? BUFFER_STABLE : BUFFER_AUTO;
+  unsigned frames=mode==BUFFER_FIXED ? (unsigned)ms*48u :
+                  mode==BUFFER_STABLE ? ORBITALS_STABLE_BUFFER : ORBITALS_DEFAULT_BUFFER;
+  __atomic_store_n(&requested_mode,mode,__ATOMIC_RELAXED);
   __atomic_store_n(&requested_buffer,frames,__ATOMIC_RELAXED);
 }
 /* A coarse mixer clock loses the intermediate refill between deadlines.
    A small ring can then take several deadlines to recover a missed burst.
    Change the live target without interrupting a playing stream. */
-void orbitals_audio_size_buffer(unsigned ring_frames,int coarse){
-  if(!buffer_auto || !ring_frames || ring_frames>5*SWR_AUDIO_FRAMES) return;
-  /* A ring holding at most three ticks cannot replace a 70 ms gap in
-     the next 30 ms without intermediate polls. Allow for missed polls
-     even when the clock starts on time. */
-  int small=ring_frames<=3*SWR_AUDIO_FRAMES;
-  unsigned frames=(coarse ? (small ? 300u : 150u) : (small ? 200u : 120u))*48u;
+void orbitals_audio_size_buffer(unsigned packet_frames,int coarse){
+  if(buffer_mode==BUFFER_FIXED || !packet_frames) return;
+  /* At one write per 5 ms, four ticks per write can make up 70 ms
+     in five writes. Smaller packets can fall behind across bursts.
+     In stable mode prepare for slow polls before the clock changes. */
+  int stable=buffer_mode==BUFFER_STABLE;
+  unsigned frames=stable ? ORBITALS_STABLE_BUFFER : ORBITALS_DEFAULT_BUFFER;
+  if(packet_frames<640) frames=(stable || coarse ? 290u : 195u)*48u;
+  else if(packet_frames<3*SWR_AUDIO_FRAMES) frames=(stable ? 210u : 120u)*48u;
+  else if(!stable && packet_frames<4*SWR_AUDIO_FRAMES) frames=105u*48u;
   pm_lock(&queue_lock);
   if(output_queue.buffer_frames && output_queue.catchup_margin){
     __atomic_store_n(&output_queue.buffer_frames,frames,__ATOMIC_RELAXED);
@@ -690,7 +712,7 @@ static void audio_output_worker(void* unused){""",
         "    float pcm[SWR_AUDIO_FRAMES*2];\n    pm_lock(&queue_lock);":
             """    /* A full device ring can wait. Rendering before a free slot
        exists can fade a packet whose last samples arrive during the wait. */
-    if(host_ready && __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED) &&
+    if(host_ready && orbitals_audio_buffered() &&
        orbitals_audio_ps5_queued_bytes()>1920*4u){
       plat_sleep_ns(1000000); continue;
     }
@@ -748,7 +770,7 @@ static void audio_output_worker(void* unused){""",
     )
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
-        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
+        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
         '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )
@@ -1221,10 +1243,11 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline,
         u64 extra=available-frames;
         if(extra>s->late_frames) extra=s->late_frames;
         if(extra>room-frames) extra=room-frames;
-        /* A full one-packet ring blocks the next write until the last
-           frame is read. Use the larger buffer only for overdue playback. */
+        /* The next whole write can be blocked even with a few free
+           slots. Only drain frames already owed, bounded by room. */
         u32 maximum=SMX_BURST_TICKS*frames;
-        if(mode==SMX_BUFFERED && filled==s->cap-1 && s->late_frames>=SMX_PACKET_MAX+frames)
+        if(mode==SMX_BUFFERED && (filled==s->cap-1 || s->packet_frames>=s->cap-filled) &&
+           (s->late_frames>=SMX_PACKET_MAX+frames || orbitals_audio_buffered()))
           maximum=SMX_PACKET_MAX;
         if(extra>maximum-frames) extra=maximum-frames;
         requested+=(u32)extra;
@@ -1327,15 +1350,19 @@ static void smx_retry_small(void){
     static u64 last_poll;
     static unsigned polls, coarse, window;
     if(!round && orbitals_audio_threaded()){
-      if(!g_smx_deadline){ last_poll=0; polls=coarse=0; window=12; }
+      u32 packet=0;
+      for(SmxStream* s=g_smx;s;s=s->next)
+        if(s->opened && !s->separate && s->rate==48000 && s->packet_frames){
+          packet=s->packet_frames;
+          break;
+        }
+      if(!g_smx_deadline || !packet){ last_poll=0; polls=coarse=0; window=12; }
       if(last_poll && now>last_poll){
         if(now-last_poll>=4000000ull) coarse++;
         if(++polls==window){
           int slow=coarse*5>=window*4;
           if(window==12 || slow || coarse*5<=window)
-            for(SmxStream* s=g_smx;s;s=s->next)
-              if(s->opened && !s->separate && s->rate==48000 && s->cap>1)
-                orbitals_audio_size_buffer(s->cap-1,slow);
+            orbitals_audio_size_buffer(packet,slow);
           window=200; polls=coarse=0;
         }
       }
@@ -1398,6 +1425,7 @@ static void smx_retry_small(void){
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus;"
+        "\n  u32 packet_frames; u64 observed_end;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -1515,7 +1543,17 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
         filled_anchor,
         filled_anchor +
         "\n  if(s->rate && s->rate<=192000u && s->rate!=48000u)"
-        "\n    return smx_pull_resampled(s,mix,frames,r,filled,rp);",
+        "\n    return smx_pull_resampled(s,mix,frames,r,filled,rp);" + r"""
+  /* A large ring may carry several small writes. Measure new frames
+     during startup, excluding unread samples from previous packets. */
+  if(!s->separate && s->consumed<4800 && filled){
+    u64 end=s->consumed+filled;
+    if(end>s->observed_end){
+      u64 added=end-s->observed_end;
+      if(added>s->packet_frames && added<s->cap) s->packet_frames=(u32)added;
+      s->observed_end=end;
+    }
+  }""",
         1,
     )
 
@@ -1523,6 +1561,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     assert svc_c.count(reset_anchor) == 1
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
+        "\n      s->packet_frames=0; s->observed_end=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

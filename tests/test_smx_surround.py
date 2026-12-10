@@ -24,6 +24,7 @@ def smx_runner(tmp_path_factory):
 #include "rt.h"
 #include "orbitals_hud_ps5.h"
 #include "orbitals_smx_downmix.h"
+int orbitals_audio_buffered(void) { return 1; }
 #include "smx.inc"
 
 static u8 memory[32768];
