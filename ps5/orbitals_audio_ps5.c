@@ -27,7 +27,9 @@ enum {
     ORB_AUDIO_GRAIN = 256u,
     ORB_AUDIO_PRIME_FRAMES = 512u,
     ORB_AUDIO_RECOVERY_FRAMES = 48u, /* 1 ms at 48 kHz */
-    ORB_AUDIO_FREQ = 48000u
+    ORB_AUDIO_FREQ = 48000u,
+    ORB_AUDIO_FAILURE_LIMIT = 8u, /* tolerate short interruptions (~43 ms) */
+    ORB_AUDIO_RETRY_GRAINS = (ORB_AUDIO_FREQ + ORB_AUDIO_GRAIN - 1u) / ORB_AUDIO_GRAIN
 };
 
 static int16_t g_ring[ORB_AUDIO_RING_CAP * 2u];
@@ -117,22 +119,45 @@ static void ring_drain(int16_t *out, uint32_t frames) {
     }
 }
 
+static int32_t open_audio_port(void) {
+    return sceAudioOutOpen(0xFF, 0, 0, ORB_AUDIO_GRAIN, ORB_AUDIO_FREQ, 1u);
+}
+
 static void *audio_drain_thread(void *arg) {
     (void)arg;
     (void)scePthreadSetprio(pthread_self(), 600);
     _Alignas(64) int16_t grain[ORB_AUDIO_GRAIN * 2u];
+    unsigned failures = 0, retry_in = 0;
     while (!atomic_load_explicit(&g_stop, memory_order_acquire)) {
+        if (retry_in) --retry_in;
         ring_drain(grain, ORB_AUDIO_GRAIN);
-        if (g_handle < 0 || sceAudioOutOutput(g_handle, grain) < 0) {
-            /* Failed submissions can return immediately. Keep advancing at the device rate. */
-            (void)sceKernelUsleep(ORB_AUDIO_GRAIN * 1000000u / ORB_AUDIO_FREQ);
+        if (g_handle >= 0 && sceAudioOutOutput(g_handle, grain) >= 0) {
+            failures = 0;
+            continue;
         }
+        /* Failed submissions can return immediately. Keep draining at the
+           device rate even with no port, so old effects cannot pile up. */
+        (void)sceKernelUsleep(ORB_AUDIO_GRAIN * 1000000u / ORB_AUDIO_FREQ);
+        if (failures < ORB_AUDIO_FAILURE_LIMIT) ++failures;
+        if (failures < ORB_AUDIO_FAILURE_LIMIT || retry_in) continue;
+        if (atomic_load_explicit(&g_stop, memory_order_acquire)) break;
+
+        /* Only this thread owns the handle between creation and join.
+           Limit retries to once per second even if new ports also fail. */
+        if (g_handle >= 0) (void)sceAudioOutClose(g_handle);
+        g_handle = -1;
+        if (atomic_load_explicit(&g_stop, memory_order_acquire)) break;
+        g_handle = open_audio_port();
+        retry_in = ORB_AUDIO_RETRY_GRAINS;
+        g_last_l = g_last_r = 0;
+        g_fade_from[0] = g_fade_from[1] = 0;
+        g_fade_remaining = ORB_AUDIO_RECOVERY_FRAMES;
     }
     return NULL;
 }
 
 int orbitals_audio_ps5_open(void) {
-    if (g_handle >= 0) return 1;
+    if (g_has_thread) return 1;
     if (!g_inited) {
         g_inited = sceAudioOutInit() >= 0;
     }
@@ -143,7 +168,7 @@ int orbitals_audio_ps5_open(void) {
     g_last_l = 0;
     g_last_r = 0;
     g_fade_remaining = 0;
-    g_handle = sceAudioOutOpen(0xFF, 0, 0, ORB_AUDIO_GRAIN, ORB_AUDIO_FREQ, 1u);
+    g_handle = open_audio_port();
     if (g_handle < 0) {
         char buf[96];
         snprintf(buf, sizeof buf, "[orbitals-ps5] sceAudioOutOpen failed: %d\n", (int)g_handle);

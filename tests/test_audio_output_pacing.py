@@ -61,6 +61,115 @@ int main(void) {
     subprocess.run([str(binary)], check=True, timeout=10)
 
 
+@pytest.fixture(scope="module")
+def port_recovery(tmp_path_factory):
+    cc = shutil.which("cc")
+    if os.name != "posix" or cc is None:
+        pytest.skip("a POSIX host C compiler is required")
+    work = tmp_path_factory.mktemp("port_recovery")
+    source = work / "recovery.c"
+    source.write_text(r"""
+#include <assert.h>
+#include <sched.h>
+#include "orbitals_audio_ps5.c"
+
+enum { BURSTS, BROKEN, BUSY, OFFLINE, BROKEN_REPLACEMENTS, STOP_WAIT, STOP_CLOSE };
+static unsigned mode, ticks, limit, opens, closes, sleeps, accepted, last_retry, first_good;
+static int live = -1;
+static _Atomic int ready;
+
+static void write_grain(unsigned tick) {
+    int16_t pcm[ORB_AUDIO_GRAIN * 2];
+    for (unsigned i = 0; i < ORB_AUDIO_GRAIN * 2; i++) pcm[i] = 1000 + tick % 30000;
+    assert(!orbitals_audio_ps5_write_s16(pcm, ORB_AUDIO_GRAIN));
+}
+static void tick(void) {
+    write_grain(++ticks + 1);
+    if (ticks == limit) atomic_store(&g_stop, 1);
+}
+int32_t sceAudioOutInit(void) { return 0; }
+int32_t scePthreadSetprio(pthread_t t, int p) {
+    while (!atomic_load(&ready)) sched_yield();
+    return 0;
+}
+void orbitals_ps5_klog(const char *msg) {}
+int32_t sceAudioOutOpen(int32_t u, int32_t t, int32_t i, uint32_t n, uint32_t f, uint32_t p) {
+    assert(live < 0 && !atomic_load(&g_stop));
+    assert(n == 256 && f == 48000 && p == 1);
+    if (++opens > 1) {
+        assert(ticks == (opens == 2 ? 8 : last_retry + 188));
+        last_retry = ticks;
+        if (mode == OFFLINE || (mode == BUSY && opens < 4)) return -1;
+    }
+    return live = opens;
+}
+int32_t sceAudioOutClose(int32_t handle) {
+    assert(handle == live && handle >= 0);
+    ++closes;
+    live = -1;
+    if (mode == STOP_CLOSE) atomic_store(&g_stop, 1);
+    return 0;
+}
+int32_t sceKernelUsleep(uint32_t us) {
+    assert(us == 5333);
+    ++sleeps;
+    tick();
+    return 0;
+}
+int32_t sceAudioOutOutput(int32_t handle, const void *ptr) {
+    const int16_t *pcm = ptr;
+    assert(handle == live && handle >= 0);
+    assert(pcm[511] == 1000 + ticks % 30000); /* never replay a failed grain */
+    if (mode == BURSTS ? ticks % 8 != 7 : handle == 1 || mode == BROKEN_REPLACEMENTS) return -1;
+    if (!accepted++) {
+        first_good = ticks;
+        if (mode != BURSTS) assert(pcm[0] == pcm[511] / 48 && pcm[94] == pcm[511]);
+    }
+    tick();
+    return 0;
+}
+int main(int argc, char **argv) {
+    mode = atoi(argv[1]);
+    limit = mode == STOP_WAIT ? 8 : 20000;
+    assert(orbitals_audio_ps5_open());
+    write_grain(0);
+    write_grain(1);
+    atomic_store(&ready, 1);
+    while (!atomic_load(&g_stop)) {
+        assert(orbitals_audio_ps5_open()); /* a missing port still has a drain thread */
+        sched_yield();
+    }
+    orbitals_audio_ps5_close();
+    assert(live < 0 && sleeps + accepted == ticks);
+    assert(g_rd == (uint64_t)ticks * 256 && !orbitals_take_device_short_frames());
+    switch (mode) {
+        case BURSTS: assert(opens == 1 && closes == 1 && accepted == ticks / 8); break;
+        case BROKEN: assert(opens == 2 && closes == 2 && first_good == 8 && sleeps == 8); break;
+        case BUSY: assert(opens == 4 && closes == 2 && first_good == 384 && sleeps == 384); break;
+        case OFFLINE:
+        case BROKEN_REPLACEMENTS:
+            assert(opens == 2 + (ticks - 8) / 188 && !accepted);
+            assert(closes == (mode == OFFLINE ? 1 : opens));
+            break;
+        default: assert(ticks == 8 && !accepted && opens == 1 && closes == 1);
+    }
+}
+""", encoding="utf-8")
+    binary = work / "recovery"
+    ps5 = Path(__file__).resolve().parents[1] / "ps5"
+    subprocess.run([cc, "-std=c11", "-O2", "-fshort-wchar", "-pthread", "-I", ps5,
+                    source, "-o", binary], check=True)
+    return binary
+
+
+@pytest.mark.parametrize("mode", range(7), ids=[
+    "short-bursts", "failed-handle", "busy-port", "offline", "dead-replacements",
+    "stop-during-sleep", "stop-during-close",
+])
+def test_drain_thread_owns_port_recovery(port_recovery, mode):
+    subprocess.run([port_recovery, str(mode)], check=True, timeout=10)
+
+
 def test_device_ring_recovers_without_a_sample_step(tmp_path):
     cc = shutil.which("cc")
     if os.name != "posix" or cc is None:
