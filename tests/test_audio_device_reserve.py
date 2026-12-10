@@ -187,6 +187,41 @@ void plat_sleep_ns(i64 ns){
 
 int main(int argc,char **argv){
     if(argc==1) return orbitals_audio_trace_enabled();
+    if(argc==3 && !strcmp(argv[1],"reserve")){
+        float pcm[480], block[480];
+        for(unsigned i=0;i<480;i++) pcm[i]=.25f;
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 51;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        int joining=!strcmp(argv[2],"join");
+        if(joining && swr_aq_push(source_queue(&secondary),pcm,240)!=240) return 52;
+        orbitals_audio_size_buffer(512);
+        if(!joining){
+            /* Empty the reduced queue before the worker notices a late
+               submission. The next tick restores the larger target. */
+            q->primed=1;
+            q->envelope=1;
+            q->buffer_frames=q->prime=q->prime_timeout=840;
+            q->consumed=q->accepted=2000;
+            for(int i=0;i<5;i++){
+                audio_adjust_reserve(q,5000000);
+                render_sources(block,0);
+            }
+            if(q->primed || q->prime_timeout!=q->auto_reserve) return 53;
+        }
+        unsigned elapsed=0;
+        while(!q->primed && elapsed<350){
+            if(swr_aq_push(q,pcm,240)!=240) return 54;
+            audio_adjust_reserve(q,5000000);
+            render_sources(block,0);
+            elapsed+=5;
+        }
+        printf("%u %u\n",elapsed,q->auto_reserve/48);
+        while(audio_sources) free_source(&audio_sources);
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"padding")){
         float pcm[SWR_AUDIO_FRAMES*2]={0};
         worker_running=host_ready=1;
@@ -353,6 +388,18 @@ int main(int argc,char **argv){
 
 def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
+
+
+def test_active_secondary_does_not_shorten_primary_startup(device_clock):
+    raw = subprocess.check_output([device_clock, "reserve", "join"], text=True, timeout=5)
+    elapsed, target = map(int, raw.split())
+    assert elapsed == target
+
+
+def test_refill_timeout_survives_a_reserve_increase(device_clock):
+    raw = subprocess.check_output([device_clock, "reserve", "empty"], text=True, timeout=5)
+    elapsed, target = map(int, raw.split())
+    assert 0 < elapsed <= 110 < target
 
 
 @pytest.mark.parametrize("worker,ppm,packet,gap,seed,marker", [

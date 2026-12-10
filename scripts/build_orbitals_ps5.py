@@ -379,12 +379,16 @@ g_logf=fopen(p,"w");
             "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
             "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n"
-            "  unsigned buffer_frames,auto_reserve,steady_ticks;\n  unsigned reserve,prime;",
+            "  unsigned buffer_frames,auto_reserve,steady_ticks,restart_timeout;\n  unsigned reserve,prime;",
         "      q->waiting++;":
             "      if(!q->buffer_frames || !q->catchup_margin || q->count) q->waiting++;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
         "q->prime=2400; return": "q->prime=2400; q->prime_timeout=9600u; return",
-        "q->waiting>=q->prime": "q->waiting>=q->prime_timeout",
+        "q->waiting>=q->prime":
+            "q->waiting>=q->prime_timeout ||\n"
+            "                      (q->restart_timeout && q->waiting>=q->restart_timeout)",
+        "swr_aq_pop(q); q->primed=1;":
+            "swr_aq_pop(q); q->restart_timeout=0; q->primed=1;",
     }
     for old, new in policy.items():
         if aq_h.count(old) != 1:
@@ -405,7 +409,10 @@ g_logf=fopen(p,"w");
           unsigned refill=110*48;
           if(q->since_push>=q->reserve && q->auto_reserve/2>refill)
             refill=q->auto_reserve/2;
-          q->waiting=q->prime_timeout>refill ? q->prime_timeout-refill : 0;
+          /* The worker can change the startup target on the next tick.
+             Measure the restart from returning samples independently. */
+          q->waiting=0;
+          q->restart_timeout=refill;
         }
       }
       continue;""",
@@ -723,8 +730,7 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
     output_queue.auto_reserve=stable ? 0 : frames;
     output_queue.steady_ticks=0;
     __atomic_store_n(&output_queue.buffer_frames,frames,__ATOMIC_RELAXED);
-    if(!output_queue.primed && !secondary_active())
-      output_queue.prime=output_queue.prime_timeout=frames;
+    output_queue.prime=output_queue.prime_timeout=frames;
   }
   pm_unlock(&queue_lock);
 }
