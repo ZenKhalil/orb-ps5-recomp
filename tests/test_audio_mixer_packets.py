@@ -65,6 +65,7 @@ static float marker(unsigned frame){ return -(float)(frame+1)/1048576.f; }
 static unsigned ports, sent_frames, played, wakes, retries, stall_ms, blackout_ms;
 void plat_thread_high_priority(void){}
 static void aout_tick(void){ ports++; }
+static void renderer_fallback_tick(void){}
 #include "timer.inc"
 
 static void timer_sleep(i64 ns){

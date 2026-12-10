@@ -1765,6 +1765,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     if(start>=next+interval) next+=(start-next)/interval*interval;
     smx_retry=0;
     smx_tick();
+    renderer_fallback_tick();
     aout_tick();
     /* Include mixing and wake-up jitter in the poll period. Skip missed
        slots after a long stall instead of spinning on a backlog of polls. */
@@ -1805,12 +1806,32 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     # it also owns the system mixer, which otherwise has no polling path.
     pump = "void swr_audout_tick(void){ aout_tick(); }"
     clock_start = "if(plat_thread(aout_clock,NULL,256*1024))"
-    if svc_c.count(pump) != 1 or svc_c.count(clock_start) != 1:
+    renderer_start = "if(plat_thread(audio_clock,NULL,1u<<20))"
+    if any(svc_c.count(anchor) != 1 for anchor in (pump, clock_start, renderer_start)):
         raise ValueError("Expected one frontend pump and one audio clock startup")
     svc_c = svc_c.replace(
         pump,
-        "static int aout_frontend_clock;\n"
-        "void swr_audout_tick(void){ if(aout_frontend_clock){ smx_tick(); aout_poll(200); } else aout_tick(); }",
+        """static int aout_frontend_clock, renderer_fallback;
+/* Use exactly one remaining clock to wake a waiting renderer. The
+   renderer processes elapsed quanta itself after a delayed wakeup. */
+static void renderer_fallback_tick(void){
+  if(!renderer_fallback) return;
+  extern u64 guest_ns(void);
+  static u64 next;
+  u64 now=guest_ns();
+  if(!next || now>=next){
+    if(!next || now-next>=5000000ull) next=now;
+    next+=5000000ull;
+    kevent_signal(g_aud_ev);
+  }else if(__atomic_load_n(&g_aud_catchup,__ATOMIC_ACQUIRE)) kevent_signal(g_aud_ev);
+}
+void swr_audout_tick(void){
+  if(aout_frontend_clock){ smx_tick(); renderer_fallback_tick(); aout_poll(200); }
+  else aout_tick();
+}""",
+    ).replace(
+        renderer_start,
+        "renderer_fallback=plat_thread(audio_clock,NULL,1u<<20)!=0;\n  if(renderer_fallback)",
     ).replace(
         clock_start,
         "aout_frontend_clock=plat_thread(aout_clock,NULL,256*1024)!=0;\n  if(aout_frontend_clock)",
