@@ -1226,6 +1226,22 @@ static void heal_note(const char* what, u64 addr, u32 v){
          (unsigned long long)p->addr,p->what,p->value,p->count);
   }
 }""")
+    # A repeated mixer notification can race both kernel and guest resets.
+    # Keep transitions to ready and all waiter-list changes under g_klock.
+    event_access = {
+        "return ((KEvent*)o)->signaled;":
+            "return __atomic_load_n(&((KEvent*)o)->signaled,__ATOMIC_ACQUIRE);",
+        "e->signaled=1; kobj_signal_nl(&e->o);":
+            "__atomic_store_n(&e->signaled,1,__ATOMIC_RELEASE); kobj_signal_nl(&e->o);",
+        "int was=e->signaled; e->signaled=0;":
+            "int was=__atomic_exchange_n(&e->signaled,0,__ATOMIC_ACQ_REL);",
+        "pm_lock(&g_klock); e->signaled=0;":
+            "pm_lock(&g_klock); __atomic_exchange_n(&e->signaled,0,__ATOMIC_ACQ_REL);",
+    }
+    for old, new in event_access.items():
+        if kern_c.count(old) != 1:
+            raise ValueError(f"Expected one event state access: {old}")
+        kern_c = kern_c.replace(old, new)
     # An overloaded producer may always find its event ready. Only promote a
     # multi-object waiter when the actual selected event is the audio event.
     ready = "if(objs[i]->is_signaled(objs[i])){ *out_idx=i;"
@@ -1528,6 +1544,16 @@ static void smx_request_retry(const SmxStream* s){
   if(slots>smx_retry) smx_retry=slots;
 }
 
+/* g_smx_lk keeps the event alive. A pending manual-reset signal has
+   already woken its waiters. Publish the new cursor in the same atomic
+   operation that verifies no reset intervened. */
+static void smx_signal_data(KEvent* e){
+  int ready=1;
+  if(!e->autoclear && __atomic_compare_exchange_n(&e->signaled,&ready,1,0,
+       __ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) return;
+  kevent_signal(e);
+}
+
 /* At the intervening timer poll, a guest may already have refilled a
    one-packet ring. Only transfer frames owed by a previous tick. */
 static int smx_drain_late(u64 end,u64 now,int small_only){
@@ -1560,7 +1586,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
   /* A wake can block on the kernel lock. Submit every late input first,
      as on a regular mixer tick. Only wake streams we actually drained. */
   if(notify) for(SmxStream* s=g_smx;s;s=s->next)
-    if(s->late_notify) kevent_signal(s->data_ev);
+    if(s->late_notify) smx_signal_data(s->data_ev);
   return delivered;
 }
 
@@ -1576,6 +1602,7 @@ static int smx_retry_small(void){
 
 """
     tick_edits = {
+        "if(s->data_ev) kevent_signal(s->data_ev);": "if(s->data_ev) smx_signal_data(s->data_ev);",
         "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
       if(!round && g_smx_deadline-now<5000000ull && orbitals_audio_threaded())
         smx_drain_late(g_smx_deadline,now,0);
