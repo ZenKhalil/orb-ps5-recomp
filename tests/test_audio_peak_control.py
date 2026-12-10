@@ -1,5 +1,7 @@
 """Measure the actual PCM16 sent to the device around sudden loud effects."""
 
+import cmath
+import math
 import shutil
 import subprocess
 import sys
@@ -124,3 +126,21 @@ def test_overlapping_peaks_ramp_from_the_limited_gain(peak_probe, mode, offset):
     assert -right[peak] > 29_000
     assert abs(left[peak] * 4 + right[peak]) <= 3
     assert left[-1] > 28_000
+
+
+@pytest.mark.parametrize("offset", [0, 47, 120, 239])
+def test_overlapping_peaks_keep_click_energy_low(peak_probe, offset):
+    # A constant left input has no high-frequency content. A loud transient
+    # on the right can introduce a broadband click through the linked gain.
+    left = capture(peak_probe, offset, mode=5)[::2]
+    size = 96  # 2 ms at 48 kHz, with 500 Hz frequency bins
+    window = [0.5 - 0.5 * math.cos(math.tau * i / (size - 1)) for i in range(size)]
+    scale = size * sum(w * w for w in window)
+    # Measure the 8–20 kHz band of each short-time spectrum around the attack.
+    bins = [[w * cmath.exp(-1j * math.tau * k * i / size) for i, w in enumerate(window)]
+            for k in range(16, 41)]
+    for start in range(660 + offset, 828 + offset, 12):
+        block = left[start:start + size]
+        power = sum(abs(sum(x * w for x, w in zip(block, row))) ** 2 for row in bins)
+        rms = math.sqrt(2 * power / scale) / 32768
+        assert rms < 0.0015
