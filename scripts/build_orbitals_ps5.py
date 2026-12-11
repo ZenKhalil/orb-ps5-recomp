@@ -1746,7 +1746,10 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
   for(SmxStream* s=g_smx;s;s=s->next){
     s->late_notify=0;
     if(small_only && !smx_small_debt(s)) continue;
-    if(!s->opened || !s->cap || !s->late_frames || s->refill_until<end || s->rate!=48000) continue;
+    /* A late tick can put expiry between two regular deadlines. The
+       intervening poll can still take a packet before credit expires. */
+    if(!s->opened || !s->cap || !s->late_frames || s->rate!=48000 ||
+       (s->refill_until<end && s->refill_until<now)) continue;
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
     if(r>=s->cap || w>=s->cap || r==w) continue;
     u32 n=w>=r ? w-r : s->cap-r+w;
@@ -1761,7 +1764,11 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     if(!got) continue;
     s->late_frames-=got;
     s->refill_until=(now>end ? now : end)+SMX_QUEUE_TICKS*5000000ull;
-    if(!owner) orbitals_audio_note_backlog(0);
+    if(!owner){
+      /* As on the regular tick, only count a single large-packet writer. */
+      u32 owed=s==g_smx && !s->next && smx_write_size(s)>2*SWR_AUDIO_FRAMES ? s->late_frames : 0;
+      orbitals_audio_note_backlog(owed);
+    }
     if(!small_only) smx_request_retry(s);
     smx_submit(owner,pcm,got,end);
     if(small_only && !owner) orbitals_audio_note_retry();
@@ -1790,6 +1797,10 @@ static int smx_retry_small(void){
 
 """
     tick_edits = {
+        # Stream updates can hold the lock across the next mixer deadline.
+        # Keep one clock sample for all catch-up rounds in the same poll.
+        "u64 now=guest_ns();": "u64 now=0;",
+        "    pm_lock(&g_smx_lk);": "    pm_lock(&g_smx_lk);\n    if(!round) now=guest_ns();",
         "if(s->data_ev) kevent_signal(s->data_ev);": "if(s->data_ev) smx_signal_data(s->data_ev);",
         "    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }": r"""    if(now<g_smx_deadline){
       if(!round && g_smx_deadline-now<5000000ull && orbitals_audio_threaded())

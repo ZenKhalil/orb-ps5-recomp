@@ -55,7 +55,14 @@ void kobj_unref(KObj *o) {}
 void mem_query(u64 a,MemBlock* block) {
     *block=(MemBlock){.addr=0,.size=sizeof memory,.perm=PERM_R};
 }
-void pm_lock(PMutex *m) { assert(!pthread_mutex_lock(&m->l)); }
+static u64 mixer_lock_delay;
+void pm_lock(PMutex *m) {
+    assert(!pthread_mutex_lock(&m->l));
+    if(m==&g_smx_lk && mixer_lock_delay){
+        now+=mixer_lock_delay;
+        mixer_lock_delay=0;
+    }
+}
 void pm_unlock(PMutex *m) { assert(!pthread_mutex_unlock(&m->l)); }
 void logf_(int level,const char *fmt,...) {}
 void plat_sleep_ns(i64 ns) { exit(90); } /* No polling for room on the mixer thread. */
@@ -258,6 +265,59 @@ static int backpressure(int primary, unsigned room) {
     return 0;
 }
 
+static int delayed_mixer_lock(unsigned delay) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=481,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    fill_stream(&s,480,.25f,0);
+    now=5000000;
+    smx_tick();
+    now+=2500000;
+    mixer_lock_delay=delay;
+    smx_tick();
+    if(mixer_lock_delay || s.consumed!=(delay>=2500000 ? 480 : 240)) return 35;
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
+static int refill_window(unsigned offset) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=513,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    now=5000000;
+    if(!offset){
+        /* A partial late drain must report the remaining primary debt. */
+        fill_stream(&s,512,.25f,0);
+        smx_tick();
+        for(int i=0;i<7;i++){ now+=5000000; smx_tick(); }
+        unsigned debt=s.late_frames;
+        if(debt!=8*240-512 || audio_primary_backlog!=debt) return 31;
+        fill_stream(&s,512,.25f,0);
+        now+=1000000;
+        smx_tick();
+        if(s.late_frames!=debt-512 || audio_primary_backlog!=s.late_frames) return 32;
+    }else{
+        fill_stream(&s,240,.25f,0);
+        smx_tick();
+        /* The last write was 1.5 ms late. Its 100 ms window ends
+           between the 110 ms and 115 ms regular deadlines. */
+        now=11500000;
+        fill_stream(&s,240,.25f,0);
+        smx_tick();
+        for(int i=0;i<20;i++){ now=(15+i*5)*1000000ull; smx_tick(); }
+        if(s.refill_until!=111500000) return 33;
+        now+=offset;
+        unsigned before=s.consumed;
+        fill_stream(&s,480,.25f,0);
+        smx_tick();
+        if(s.consumed-before!=(offset<=1500000 ? 480 : 0)) return 34;
+    }
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 static int restart(unsigned empty, unsigned room) {
     SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=1537,.format=5,
                  .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
@@ -327,6 +387,8 @@ int main(int argc,char **argv) {
     worker_running=1;
     assert(swr_aq_init(&output_queue,48000));
     swr_audio_set_low_latency(low);
+    if(warmup==12) return delayed_mixer_lock(atoi(argv[4]));
+    if(warmup==11) return refill_window(atoi(argv[4]));
     if(warmup==10) return late_wake(reverse,atoi(argv[4]),atoi(argv[5]));
     if(warmup==3) return parallel_streams(reverse,atoi(argv[4]));
     if(warmup==4) return backpressure(reverse,atoi(argv[4]));
@@ -467,6 +529,19 @@ def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, parti
     assert played == 59 * 240 + partial
     assert queued == played
     assert gaps == 0
+
+
+@pytest.mark.parametrize("delay", [2499999, 2500000, 2500001, 7500000])
+def test_mixer_samples_clock_after_taking_stream_lock(outputs, delay):
+    subprocess.run([outputs, "1", "0", "12", str(delay)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("offset", [
+    pytest.param(0, id="partial-drain"), pytest.param(1499999, id="before-expiry"),
+    pytest.param(1500000, id="at-expiry"), pytest.param(1500001, id="after-expiry"),
+])
+def test_buffered_refill_window(outputs, offset):
+    subprocess.run([outputs, "1", "0", "11", str(offset)], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("empty", [11, 13, 19, 20, 100])
