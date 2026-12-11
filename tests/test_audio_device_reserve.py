@@ -791,6 +791,25 @@ def test_small_write_recovery_does_not_prolong_a_gap(
     assert zeros <= max_silence and fades <= max_silence + 2*240
 
 
+@pytest.mark.parametrize("ppm,seed,warmup,duration,max_gaps,max_silence", [
+    (-350, 415750619, 210, 256, 0, 0),
+    (153, 654469206, 115, 168, 1, 5280),
+])
+def test_partial_packet_bridges_a_slow_writer_when_the_worker_is_on_time(
+        device_clock, ppm, seed, warmup, duration, max_gaps, max_silence):
+    # A refill can save the whole word. If a later shortage does require
+    # a restart, the time spent waiting on an empty ring counts only once.
+    args = [0, ppm, 512, 14, seed, 0, duration, warmup*48000-4800,
+            3, 3, "auto", 5000, 0, 0, 512, warmup, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert onset == missed == short == 0
+    assert breaks <= max_gaps and step <= 35 and zeros <= max_silence
+    assert fades <= zeros + breaks*480
+
+
 @pytest.mark.parametrize("packet,capacity,blocked_ms", [
     (512, 512, 80), (512, 512, 85), (512, 512, 90), (512, 512, 95),
     (640, 640, 95), (1024, 1024, 90),

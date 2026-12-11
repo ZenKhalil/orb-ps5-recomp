@@ -644,9 +644,9 @@ g_logf=fopen(p,"w");
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
-            "  unsigned refills=0, restart_mark=0, padding=0;\n"
+            "  unsigned refills=0, restart_mark=0, padding=0, silent=0;\n"
             "  int recovery=RECOVERY_NEW, short_refill=0, reduced=0, trimmed=0, can_pad=0;\n"
-            "  u64 read_until=0, poll_until=0;",
+            "  u64 read_until=0, poll_until=0, busy_until=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
@@ -712,7 +712,7 @@ static void audio_output_worker(void* unused){""",
       int fast=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED);
       int retry=fast && __atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED);
       if(solo && recovery==RECOVERY_NEW && real<7u*ORB_AUDIO_GRAIN)
-        recovery=audio_recovery_mode(&output_queue,real,fast,retry);
+        recovery=audio_recovery_mode(&output_queue,real,fast,retry,now>=busy_until);
       int bridge=solo && recovery==RECOVERY_BRIDGE;
       int large=output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER;
       /* A second shortage after a restart may be a partial packet.
@@ -796,7 +796,10 @@ static void audio_output_worker(void* unused){""",
     /* Once a partial refill has spent the device reserve, avoid waiting
        for it twice. Count at most 80 ms of returning audio or 80 ms
        actually queued. The initial start and other streams are unchanged. */
-    if(!playing && short_refill && output_queue.start_limit && output_queue.count>=16*SWR_AUDIO_FRAMES)
+    if(!playing && short_refill && output_queue.start_limit &&
+       (output_queue.count>=16*SWR_AUDIO_FRAMES ||
+        (output_queue.auto_reserve>210u*48 && output_queue.count>=8*SWR_AUDIO_FRAMES &&
+         silent+output_queue.waiting>=16*SWR_AUDIO_FRAMES)))
       output_queue.start_limit=1;
     /* Give a returning packet up to 1 ms to complete before committing
        another 5 ms of silence. A late wake cannot renew this deadline. */
@@ -819,6 +822,10 @@ static void audio_output_worker(void* unused){""",
       restart_mark=__atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED);
       __atomic_fetch_add(&audio_rebuffers,1,__ATOMIC_RELAXED);
     }
+    /* waiting starts at the first returning frame. Include silence already
+       written while that ring was empty, without counting the fade twice. */
+    if(output_queue.primed || !short_refill) silent=0;
+    else if(silent<16*SWR_AUDIO_FRAMES) silent+=output_queue.empty_tail;
     /* This entire block was spent waiting. Mark only its last 3 ms as
        replaceable, once per restart. Leave the limiter's delay line and
        every guest sample intact, including silence in the source. */
@@ -1025,7 +1032,7 @@ static void audio_refill_primary(void){
 enum { RECOVERY_NEW, RECOVERY_NORMAL, RECOVERY_LATE, RECOVERY_PARTIAL, RECOVERY_TIMED, RECOVERY_BRIDGE, RECOVERY_RESTART };
 /* Assess the first shortage once. Backlog estimates the original lead.
    Only real samples count toward the next device read. */
-static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int retry){
+static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int retry,int on_time){
   unsigned lead=real+q->count+__atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED);
   int small=q->auto_reserve>210u*48;
   if(fast){
@@ -1061,6 +1068,13 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
     if(small && lead<=41*SWR_AUDIO_FRAMES && real+q->count>=7u*ORB_AUDIO_GRAIN &&
        q->since_push>=10*SWR_AUDIO_FRAMES && q->count>=SWR_AUDIO_FRAMES/2 &&
        lead+SWR_AUDIO_FRAMES>=40*SWR_AUDIO_FRAMES) return RECOVERY_BRIDGE;
+    /* A worker that has kept every 5 ms deadline can wait for a slow
+       writer with seven real reads available across the two queues.
+       Leave one read and the limiter window for the next handoff. */
+    if(on_time && small && real+q->count>7u*ORB_AUDIO_GRAIN &&
+       q->count>=ORBITALS_LOOKAHEAD && q->since_push>=8*SWR_AUDIO_FRAMES &&
+       lead+ORB_AUDIO_GRAIN+ORBITALS_LOOKAHEAD>=40*SWR_AUDIO_FRAMES)
+      return RECOVERY_PARTIAL;
   }
   return RECOVERY_NORMAL;
 }
@@ -1090,6 +1104,7 @@ static void audio_output_worker(void* unused){""",
     if(delay>__atomic_load_n(&audio_worker_late_ns,__ATOMIC_RELAXED))
       __atomic_store_n(&audio_worker_late_ns,delay,__ATOMIC_RELAXED);
     if(delay>=20000000ull) late_until=now+1000000000ull;
+    if(delay>=5000000ull) busy_until=now+1000000000ull;
     float pcm[SWR_AUDIO_FRAMES*2];
     pm_lock(&queue_lock);""",
         "void swr_audio_init(void){":
