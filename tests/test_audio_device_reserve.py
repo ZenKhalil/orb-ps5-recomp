@@ -46,7 +46,7 @@ static unsigned marker, begin, end, secondary, warmup;
 static unsigned count_breaks, breaks, in_fade, max_step;
 static unsigned blocked_ticks, retry_phase, retry_step;
 static unsigned retry_slots, consecutive;
-static u64 fast_until;
+static u64 fast_until, retry_start, retry_end;
 static int last_level=8192;
 static KEvent data_ready;
 static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
@@ -196,7 +196,9 @@ void plat_sleep_ns(i64 ns){
             }
             /* Exercise the optional read slots with the mixer and device
                running together. Keep the original missed-poll tests intact. */
-            if(blocked_ticks || allow_retries){
+            if(retry_start && next_write>=retry_start) poll_us=2500;
+            if(blocked_ticks || (allow_retries && next_write>=retry_start &&
+                                 (!retry_end || retry_phase || next_write<retry_end))){
                 if(!retry_phase){
                     retry_slots=smx_retry==7 && next_write>=fast_until ? 3 : smx_retry;
                     retry_step=2500000/(retry_slots+1);
@@ -278,7 +280,10 @@ int main(int argc,char **argv){
         audio_adjust_reserve(q,5000000,0);
         if(q->buffer_frames!=q->auto_reserve) return 60;
         for(int i=0;i<10000;i++) audio_adjust_reserve(q,5000000,1);
-        if(q->buffer_frames!=720 || !q->primed) return 61;
+        if(q->buffer_frames!=552 || !q->primed) return 61;
+        for(int i=404;i<=804;i++) orbitals_audio_note_poll(i*2500000ull);
+        audio_adjust_reserve(q,5000000,1);
+        if(q->buffer_frames!=720 || !q->primed) return 85;
         swr_aq_free(q);
         return 0;
     }
@@ -554,6 +559,14 @@ int main(int argc,char **argv){
             if(argc>=19) blocked_ticks=atoi(argv[18]);
             prefill=argc==20 && !strcmp(argv[19],"prefill");
             allow_retries=argc==20 && !strcmp(argv[19],"retries");
+            if(argc==21 && !strcmp(argv[19],"stop-retries")){
+                allow_retries=1;
+                retry_end=warmup*1000000000ull+atoi(argv[20])*1000000ull;
+            }
+            if(argc==21 && !strcmp(argv[19],"start-retries")){
+                allow_retries=1;
+                retry_start=atoi(argv[20])*1000000000ull;
+            }
             if(argc==21 && !strcmp(argv[19],"switch")){
                 next_packet=atoi(argv[20]);
                 if(!next_packet || next_packet>=stream.cap) return 74;
@@ -662,6 +675,69 @@ def test_partial_device_read_keeps_the_original_clock(
     assert count == repaired and first == start
     assert abs(length - 12000) <= 13
     assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,worker,ppm,seed", [
+    (768, 28, 55, 811965558),
+    (960, 32, -356, 667222164),
+    (1024, 35, -132, 1997571851),
+    (1280, 17, 13, 1500886182),
+])
+def test_late_primary_without_extra_read_slots(device_clock, packet, worker, ppm, seed):
+    # The producer is blocked for 95 ms, but a full packet of overdue
+    # samples is ready before the last device read. No retries are enabled.
+    args = [worker, ppm, packet, 14, seed, 0, 124, 64*48000-4800,
+            3, 3, "auto", 2500, 0, 0, packet, 64, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,poll,retries,max_silence", [
+    (1280, 35, 102, 1792086699, 120, 168, 2500, True, 4320),
+    (1536, 28, 404, 1282837795, 64, 124, 2500, False, 2880),
+    (1024, 24, -212, 1659908973, 210, 256, 5000, False, 6240),
+    (1024, 35, 0, 101297, 150, 188, 5000, False, 6000),
+    (960, 17, 247, 2088920205, 120, 180, 2500, True, 4561),
+])
+def test_large_write_resumes_once_after_starvation(
+        device_clock, packet, worker, ppm, seed, warmup, duration, poll, retries, max_silence):
+    # Unlike a late read, a true outage runs out of playable samples.
+    # Check the duration of the gap and guard against a second fade.
+    args = [worker, ppm, packet, 14, seed, 0, duration, warmup*48000-4800,
+            3, 3, "auto", poll, 0, 0, packet, warmup, 1]
+    if retries:
+        args += [0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    _, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= max_silence and fades <= zeros + 2*240
+
+
+@pytest.mark.parametrize("packet,worker,gap,ppm,seed,warmup,duration,change,when,break_limit,silence_limit", [
+    (960, 35, 15, 0, 1512465182, 310, 352, "stop-retries", 105, 1, 5280),
+    (1280, 33, 16, 150, 1689721203, 170, 208, "stop-retries", 145, 2, 4800),
+    (1280, 35, 15, -350, 85253481, 340, 378, "start-retries", 330, 1, 4080),
+    (1024, 35, 15, 350, 97160698, 340, 378, "start-retries", 330, 1, 5040),
+])
+def test_recovery_when_extra_read_slots_change(
+        device_clock, packet, worker, gap, ppm, seed, warmup, duration, change, when,
+        break_limit, silence_limit):
+    # Either gain a faster clock ten seconds before the first outage or
+    # lose retry slots just after it. Finish any read already in progress.
+    slow = change == "start-retries"
+    args = [worker, ppm, packet, gap, seed, 0, duration, warmup*48000-4800,
+            3, 3, "auto", 5000 if slow else 2500, 0, 0, packet, warmup, 1, 0, change, when]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    _, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= break_limit and step <= 35
+    assert zeros <= silence_limit and fades <= zeros + breaks*480
 
 
 @pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,max_silence", [
@@ -916,27 +992,35 @@ def test_fixed_output_latency_at_the_device(device_clock, packet, limit_ms):
 
 
 @pytest.mark.parametrize("packet,limit_ms", [
-    (512, 340), (640, 255), (768, 215), (960, 210), (1024, 210), (1536, 205),
+    (512, 340), (640, 255), (768, 215), (960, 210), (1024, 210), (1280, 210), (1536, 205),
 ])
 @pytest.mark.parametrize("seconds", [2, 360])
-def test_auto_latency_at_startup_and_after_clean_playback(device_clock, packet, limit_ms, seconds):
+@pytest.mark.parametrize("poll_us", [2500, 5000])
+def test_auto_latency_at_startup_and_after_clean_playback(device_clock, packet, limit_ms, seconds, poll_us):
     marker = seconds * 48000
-    args = [0, 0, packet, 0, 101297, 0, seconds + 4, marker, 0, 3, "auto", 2500]
+    args = [0, 0, packet, 0, 101297, 0, seconds + 4, marker, 0, 3, "auto", poll_us]
     raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20)
     interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert 0 < start - marker <= (limit_ms if seconds == 2 else 62) * 48
     if seconds == 360:
-        assert depth == 720
+        reduced = poll_us == 5000 and packet >= 960
+        assert depth == (552 if reduced else 720)
+        if reduced:
+            assert start - marker <= 58 * 48
     assert abs(interval - 12000) <= 24
     assert onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("poll_us", [2500, 5000])
-@pytest.mark.parametrize("packet,ppm", [(512, -250), (640, 250), (1024, 700), (1536, -500)])
-def test_worker_stalls_after_the_reserve_has_drained(device_clock, packet, ppm, poll_us):
-    args = [35, ppm, packet, 0, 733489070, 0, 418, 0, 0, 3, "auto",
+@pytest.mark.parametrize("packet,ppm,seed", [
+    (512, -250, 733489070), (640, 250, 733489070), (1024, 700, 733489070),
+    (1536, -500, 733489070), (1536, 700, 7), (1024, 500, 7),
+])
+def test_worker_stalls_after_the_reserve_has_drained(device_clock, packet, ppm, seed, poll_us):
+    args = [35, ppm, packet, 0, seed, 0, 418, 0, 0, 3, "auto",
             poll_us, 0, 0, packet, 380, 1]
-    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15)
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
     breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert breaks == step == onset == fades == missed == short == zeros == 0
 

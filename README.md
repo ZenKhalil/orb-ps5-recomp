@@ -24,7 +24,7 @@ The defaults also apply to existing installs. To change them, edit `/data/orbita
 
 | Setting | What it does |
 | --- | --- |
-| `audio_buffer_ms=auto` | Starts with 150–290 ms in the mixer, depending on how much audio the game supplies per write. After five seconds of steady playback with one stream, the mixer gradually reduces the reserve toward 15 ms. The output device adds about 40 ms. Late writes or a delayed worker restore the higher target. |
+| `audio_buffer_ms=auto` | Starts with 150–290 ms in the mixer, depending on how much audio the game supplies per write. After five seconds of steady playback with one stream, the mixer gradually reduces the reserve toward 15 ms. With writes of at least 20 ms and a 5 ms polling interval, it can reach 11.5 ms. The output device adds about 40 ms. Late writes or a delayed worker restore the higher target. |
 | `audio_buffer_ms=stable` | Use this instead of `auto` if sound repeatedly cuts out during heavy action. The mixer reserves 170 ms for large writes, 210 ms for medium writes and 290 ms for small writes. Speech and effects can arrive later than the picture. |
 | `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
 

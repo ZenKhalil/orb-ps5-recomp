@@ -644,7 +644,7 @@ g_logf=fopen(p,"w");
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
-            "  unsigned refills=0, restart_mark=0;\n  int recovery=RECOVERY_NEW, short_refill=0;\n  u64 read_until=0;",
+            "  unsigned refills=0, restart_mark=0;\n  int recovery=RECOVERY_NEW, short_refill=0, reduced=0;\n  u64 read_until=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
@@ -715,8 +715,16 @@ static void audio_output_worker(void* unused){""",
         if(real>=ORB_AUDIO_GRAIN) read_until=now+4500000ull;
         if(real<ORB_AUDIO_GRAIN && now<read_until) minimum=1;
       }
+      /* After a burst of extra reads, the writer can fall behind again.
+         Keep five device periods of real samples before deferring a
+         restart on that path. A backlog alone cannot cover a late wake. */
+      int large=output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER;
+      int returning=recovery==RECOVERY_RESTART && large &&
+                    (!fast || real+output_queue.count>=5u*ORB_AUDIO_GRAIN ||
+                     __atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED)==restart_mark);
       if(real>=7u*ORB_AUDIO_GRAIN ||
-         (solo && (extend || (retry && output_queue.since_push>=3*SWR_AUDIO_FRAMES)) &&
+         (solo && large && !fast && output_queue.since_push<3*SWR_AUDIO_FRAMES && real>=5u*ORB_AUDIO_GRAIN) ||
+         (solo && (extend || ((retry || returning) && output_queue.since_push>=3*SWR_AUDIO_FRAMES)) &&
           orbitals_audio_ps5_defer(minimum))){
         /* Publish the last real samples before the next read. Keep one
            interpolation neighbour. Never run a secondary stream ahead. */
@@ -740,17 +748,34 @@ static void audio_output_worker(void* unused){""",
     int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
                 output_queue.stall_frames && output_queue.recovery_frames;
     int fresh_stall=output_queue.stall_frames>ORBITALS_STALL_WINDOW-4*SWR_AUDIO_FRAMES;
+    /* A stall restores the target before the last buffered samples play.
+       Remember a reduced reserve until the next restart or stream change. */
+    if(!primary_only || !output_queue.auto_reserve) reduced=0;
+    else if(output_queue.buffer_frames<3*SWR_AUDIO_FRAMES) reduced=1;
     audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
     int playing=output_queue.primed;
-    /* A fast timer alone does not guarantee the writer is catching up.
-       After a dropout, require two successful extra writes and 120 ms
-       of fresh PCM before ending the restart wait early. Keep the
-       original startup and overlapping-source clocks intact. */
+    /* Small writes need proof of catch-up. A fast clock can lose the
+       extra read slots immediately after a successful delivery. */
     if(!playing && primary_only && output_queue.auto_reserve && output_queue.start_limit &&
-       output_queue.count>=24*SWR_AUDIO_FRAMES && __atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) &&
-       __atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED)-restart_mark>=2u)
-      output_queue.start_limit=1;
+       output_queue.count>=8*SWR_AUDIO_FRAMES){
+      int fast=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED);
+      unsigned delivered=__atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED)-restart_mark;
+      int large=output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER;
+      unsigned refill=(large && reduced ? 21u : 24u)*SWR_AUDIO_FRAMES;
+      if(fast && delivered>=2u && output_queue.count>=refill)
+        output_queue.start_limit=1;
+      else if(large){
+        /* Count time already spent waiting, including the device queue.
+           Backlog is elapsed time. Only actual mixer samples satisfy
+           the eight-block minimum above. Leave three extra ticks when
+           the clock only services the writer once per mixer block. */
+        unsigned goal=ORBITALS_DEFAULT_BUFFER+(fast ? 0 : 3*SWR_AUDIO_FRAMES);
+        unsigned lead=output_queue.count+orbitals_audio_ps5_queued_bytes()/4+
+                      __atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED);
+        if(lead>=goal) output_queue.start_limit=1;
+      }
+    }
     /* Once a partial refill has spent the device reserve, avoid waiting
        for it twice. Count at most 80 ms of returning audio or 80 ms
        actually queued. The initial start and other streams are unchanged. */
@@ -760,10 +785,13 @@ static void audio_output_worker(void* unused){""",
     if(playing && !output_queue.primed){
       if(short_refill && output_queue.start_limit>16*SWR_AUDIO_FRAMES)
         output_queue.start_limit=16*SWR_AUDIO_FRAMES;
+      if(primary_only && output_queue.auto_reserve && output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER &&
+         output_queue.start_limit>SWR_AUDIO_FRAMES) output_queue.start_limit-=SWR_AUDIO_FRAMES;
       recovery=RECOVERY_RESTART;
       restart_mark=__atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED);
       __atomic_fetch_add(&audio_rebuffers,1,__ATOMIC_RELAXED);
     }
+    if(!playing && output_queue.primed) reduced=0;
     int buffered=output_queue.buffer_frames && output_queue.catchup_margin;
     int priming=!output_queue.primed || !queued;
     /* Auto has already counted the refill pause. Replacing it with
@@ -912,17 +940,15 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
   }else if(q->steady_ticks<1000){
     ++q->steady_ticks;
   }else if(q->count<=target+3*SWR_AUDIO_FRAMES){
-    /* A gap in one stream while another plays through would shift their
-       relative timing. Keep more lead while both are active, without
-       pausing an already running stream when an effect joins. */
-    /* Three packets leave room to track drift without waiting on
-       the next producer wake or borrowing from the device margin. */
-    unsigned floor=3*SWR_AUDIO_FRAMES;
+    /* A single stream with writes of at least 20 ms can settle at
+       11.5 ms on the 5 ms clock. Keep the full device reserve. */
+    int fast=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED);
+    unsigned floor=q->auto_reserve<=ORBITALS_DEFAULT_BUFFER && !fast ? 552u : 3*SWR_AUDIO_FRAMES;
     if(!primary_only)
-      floor=__atomic_load_n(&audio_fast_poll,__ATOMIC_RELAXED) ? paired_floor : q->auto_reserve;
+      floor=fast ? paired_floor : q->auto_reserve;
     /* A one-shot should not raise the target. For sustained overlap,
        rebuild missing lead at the same bounded clock correction. */
-    if(target<floor && q->paired_ticks>=200) target=floor;
+    if(target<floor && (primary_only || q->paired_ticks>=200)) target=floor;
     else if(target>floor) --target;
   }
   if(target!=q->buffer_frames){
@@ -965,6 +991,10 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
   unsigned lead=real+q->count+__atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED);
   int small=q->auto_reserve>210u*48;
   if(fast){
+    /* Large writes may cover the next read even without an extra
+       poll. Leave the full 100 ms refill window plus eight ticks. */
+    if(!retry && q->auto_reserve<=170u*48 && lead>=28*SWR_AUDIO_FRAMES)
+      return RECOVERY_LATE;
     if(!retry || real+q->count<7u*ORB_AUDIO_GRAIN) return RECOVERY_NORMAL;
     /* Leave room for the limiter and two more reads on small rings.
        The intermediate size can cover two late ticks with a live retry
