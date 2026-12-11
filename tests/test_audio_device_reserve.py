@@ -283,7 +283,7 @@ int main(int argc,char **argv){
         if(q->buffer_frames!=552 || !q->primed) return 61;
         for(int i=404;i<=804;i++) orbitals_audio_note_poll(i*2500000ull);
         audio_adjust_reserve(q,5000000,1);
-        if(q->buffer_frames!=720 || !q->primed) return 85;
+        if(q->buffer_frames!=624 || !q->primed) return 85;
         swr_aq_free(q);
         return 0;
     }
@@ -718,6 +718,34 @@ def test_large_write_resumes_once_after_starvation(
     assert zeros <= max_silence and fades <= zeros + 2*240
 
 
+@pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,retries,ms", [
+    (768, 21, -79, 733489070, 220, 258, True, 113),
+    (768, 35, 202, 1913664407, 120, 180, False, 107),
+    (960, 17, 247, 2088920205, 120, 180, True, 94),
+    (1024, 24, 349, 396815214, 210, 288, True, 103),
+    (1280, 35, 0, 101297, 150, 188, True, 94),
+    (1536, 21, -79, 733489070, 150, 188, True, 93),
+])
+def test_auto_recovery_after_the_mixer_reserve_settles(
+        device_clock, packet, worker, ppm, seed, warmup, duration, retries, ms):
+    # Force a 95 ms outage after clean playback. Count the entire gap,
+    # including the time between the first returning packets. Also guard
+    # against a second fade and against hiding a delay outside the marker.
+    marker = warmup * 48000 - 4800
+    args = [worker, ppm, packet, 14, seed, 0, duration, marker, 3, 3,
+            "auto", 2500, 0, 0, packet, warmup, 1]
+    if retries:
+        args += [0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, start, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= ms * 48 and fades <= zeros + 480
+    assert length <= 12000 + fades + 24
+    assert start / (1 + ppm / 1_000_000) - marker <= 105 * 48
+
+
 @pytest.mark.parametrize("packet,worker,gap,ppm,seed,warmup,duration,change,when,break_limit,silence_limit", [
     (960, 35, 15, 0, 1512465182, 310, 352, "stop-retries", 105, 1, 5280),
     (1280, 33, 16, 150, 1689721203, 170, 208, "stop-retries", 145, 2, 4800),
@@ -1003,10 +1031,11 @@ def test_auto_latency_at_startup_and_after_clean_playback(device_clock, packet, 
     interval, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert 0 < start - marker <= (limit_ms if seconds == 2 else 62) * 48
     if seconds == 360:
-        reduced = poll_us == 5000 and packet >= 960
-        assert depth == (552 if reduced else 720)
-        if reduced:
-            assert start - marker <= 58 * 48
+        if packet < 960:
+            assert depth == 720
+        else:
+            assert depth == (552 if poll_us == 5000 else 624)
+            assert start - marker <= (58 if poll_us == 5000 else 60) * 48
     assert abs(interval - 12000) <= 24
     assert onset == fades == missed == short == zeros == 0
 
