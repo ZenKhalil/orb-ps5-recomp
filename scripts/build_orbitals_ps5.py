@@ -691,7 +691,7 @@ static void audio_output_worker(void* unused){""",
     host_gain=swr_audio_gain(samples,frames,host_gain);
   }""",
         "static int host_stop,worker_running;":
-            'static int host_stop,worker_running;\n#include "orbitals_audio_sources.h"',
+            'static int host_stop,worker_running;\nstatic void audio_poll_primary(void);\n#include "orbitals_audio_sources.h"',
         "swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);\n"
         "    unsigned queued=output_queue.count;":
             """
@@ -863,7 +863,7 @@ static void audio_output_worker(void* unused){""",
       q->start_limit=output_queue.count+1;
     }
     unsigned accepted=swr_aq_push(q,samples+done*2,frames-done);
-    if(accepted && !owner && primary_handoff) audio_refill_primary();
+    if(accepted && !owner && primary_handoff) audio_refill_primary(0);
    """,
         "\n  __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);":
             "\n  pm_lock(&queue_lock); primary_handoff=0; pm_unlock(&queue_lock);\n"
@@ -1010,32 +1010,41 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
 enum { HANDOFF_NONE, HANDOFF_NORMAL, HANDOFF_BRIDGE, HANDOFF_LATE, HANDOFF_WATCH };
 static int primary_handoff;
 static unsigned handoff_depth;
-static void audio_refill_primary(void){
+static void audio_refill_primary(int poll){
   /* A returning writer may be the last one before the worker wakes.
      Only a late worker can borrow multiple blocks. Recheck device space
      and source availability before each write and bound time under lock. */
   for(unsigned i=0;i<6;++i){
     SwrAudioQueue* q=&output_queue;
-    if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=SWR_AUDIO_FRAMES ||
+    if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=1 ||
        secondary_active() || !host_ready || audio_stopping()) return;
     /* A normal 0.5 ms sleep can cross a device read. Two completed reads
        indicate a late worker. Small writes refill more slowly, so wait for
        a third read on those streams unless recovery is already in progress.
        The worker resets the handoff when it reacquires the lock. */
     unsigned current=orbitals_audio_ps5_pcm_frames();
+    /* A poll can fall between submissions while the worker is asleep.
+       Keep an interpolation neighbour and only spend a partial block
+       when it can finish the next read. Bridges use their own overlap. */
+    unsigned n=SWR_AUDIO_FRAMES;
+    if(q->count<=n){
+      if(!poll || primary_handoff!=HANDOFF_NORMAL || current>=2u*ORB_AUDIO_GRAIN ||
+         current+q->count<=ORB_AUDIO_GRAIN) return;
+      n=q->count-1;
+    }
     unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
     if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
-    if(primary_handoff==HANDOFF_WATCH) return;
+    if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE)) return;
     unsigned target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
     if(current>=target*ORB_AUDIO_GRAIN || orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
     float pcm[SWR_AUDIO_FRAMES*2];
     i16 dst[SWR_AUDIO_FRAMES*2];
     SwrAudioQueue saved=*q;
     OrbitalsLimiter limiter=live_limiter;
-    swr_aq_render(q,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);
-    audio_convert(pcm,SWR_AUDIO_FRAMES,dst);
-    orbitals_limit_padding(&live_limiter,SWR_AUDIO_FRAMES,0);
-    if(orbitals_audio_ps5_write_s16(dst,SWR_AUDIO_FRAMES)){
+    swr_aq_render(q,pcm,n,g_opt_audio_slowdown);
+    audio_convert(pcm,n,dst);
+    orbitals_limit_padding(&live_limiter,n,0);
+    if(orbitals_audio_ps5_write_s16(dst,n)){
       /* Only the reader can free space after the check above. If a backend
          refuses the write, restore the playback cursor and filter history.
          The running render never changes the shared buffer size or targets. */
@@ -1046,6 +1055,10 @@ static void audio_refill_primary(void){
     }
     if(primary_handoff!=HANDOFF_LATE) return;
   }
+}
+
+static void audio_poll_primary(void){
+  if(primary_handoff) audio_refill_primary(1);
 }
 
 enum { RECOVERY_NEW, RECOVERY_NORMAL, RECOVERY_LATE, RECOVERY_PARTIAL, RECOVERY_TIMED, RECOVERY_BRIDGE, RECOVERY_RESTART };

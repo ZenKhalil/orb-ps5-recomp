@@ -43,6 +43,7 @@ int orbitals_audio_threaded(void) {
    this check and submission, and it can only increase it. */
 unsigned orbitals_audio_room(const void *owner, unsigned limit) {
     pm_lock(&queue_lock);
+    if (!owner) audio_poll_primary();
     SwrAudioQueue *q = source_queue(owner);
     unsigned capacity = q ? q->capacity : 0;
     /* During a long stall, allow one reserve beyond the catch-up

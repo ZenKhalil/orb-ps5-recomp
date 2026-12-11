@@ -638,12 +638,26 @@ def test_handoff_preserves_the_limiter_and_never_advances_an_effect(device_clock
     subprocess.run([device_clock, "handoff"], check=True, timeout=10)
 
 
-@pytest.mark.parametrize("packet,grains", [(768, 6), (960, 4), (1536, 4), (1536, 5)])
-def test_writer_refills_while_output_worker_misses_a_read(device_clock, packet, grains):
+@pytest.mark.parametrize("packet,grains,warmup,worker,ppm,seed", [
+    (768, 6, 90, 35, 0, 101297),
+    (960, 4, 90, 35, 0, 101297),
+    (1536, 4, 90, 35, 0, 101297),
+    (1536, 5, 90, 35, 0, 101297),
+    # No submission arrives in time. The mixer's next poll must use
+    # either a complete block or the partial block still in the queue.
+    (640, 3, 150, 21, -79, 733489070),
+    (640, 3, 150, 35, 0, 101297),
+    (640, 4, 150, 35, 0, 101297),
+    (640, 5, 150, 35, 0, 101297),
+    (640, 6, 150, 35, 0, 101297),
+    (768, 7, 90, 33, 222, 413416815),
+])
+def test_writer_refills_while_output_worker_misses_a_read(
+        device_clock, packet, grains, warmup, worker, ppm, seed):
     # The device reads 256 frames at a time. Delay the worker for 35 ms
     # with less than this many reads left and no complete mixer packet.
-    args = [35, 0, packet, 14, 101297, 0, 128, 90*48000-4800,
-            3, 3, "auto", 2500, 0, 0, packet, 90, 1, 0, "retries"]
+    args = [worker, ppm, packet, 14, seed, 0, warmup+38, warmup*48000-4800,
+            3, 3, "auto", 2500, 0, 0, packet, warmup, 1, 0, "retries"]
     env = {**os.environ, "STALL_BEFORE_READ": str(grains), "CHECK_AUDIO_DEADLINES": "1"}
     raw = subprocess.check_output([device_clock, *map(str, args)], env=env, text=True, timeout=15)
     length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
