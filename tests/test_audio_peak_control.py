@@ -67,6 +67,17 @@ int main(int argc,char **argv){
             data[2*i]=ch[0]; data[2*i+1]=ch[1];
             orbitals_smx_add_surround(ch,6,data+2*i,data+2*i+1);
         }
+    }else if(mode==10 || mode==11){
+        /* A pair of close peaks, then four more in the same burst.
+           Leave one channel steady to measure the linked gain. */
+        data[2*at+1]=-1.75f;
+        data[2*(at+8)+1]=-1.75f;
+        for(unsigned j=1;j<=4;j++) data[2*(at+8+160*j)+1]=-1.75f;
+        if(mode==11) for(unsigned i=0;i<6400;i++){
+            float left=data[2*i]; data[2*i]=data[2*i+1]; data[2*i+1]=left;
+        }
+    }else if(mode==12){
+        for(unsigned i=at;i<6400;i+=160) data[2*i+1]=-1.75f;
     }else if(mode>=5){
         /* A sustained loud mix followed by a louder, one-sided burst.
            Move the first onset inside and outside the lookahead window. */
@@ -182,3 +193,28 @@ def test_overlapping_peaks_keep_click_energy_low(peak_probe, offset):
         power = sum(abs(sum(x * w for x, w in zip(block, row))) ** 2 for row in bins)
         rms = math.sqrt(2 * power / scale) / 32768
         assert rms < 0.0015
+
+
+@pytest.mark.parametrize("offset", [0, 1, 47, 120, 239])
+def test_peak_train_does_not_repeatedly_duck_the_other_channel(peak_probe, offset):
+    pcm = capture(peak_probe, offset, mode=10)
+    assert pcm == capture(peak_probe, offset, 17, mode=10)
+    swapped = capture(peak_probe, offset, mode=11)
+    assert pcm[::2] == swapped[1::2] and pcm[1::2] == swapped[::2]
+    assert max(map(abs, pcm)) <= 29_491
+    left = pcm[::2]
+    first = 720 + offset + 48
+    last = first + 8 + 4*160
+    assert max(left[first+8:last+1]) < 8192
+    assert left[last+40*48] > 11_500
+    assert all(a <= b for a, b in zip(left[last:], left[last+1:]))
+
+
+def test_sustained_peaks_do_not_pin_the_limiter(peak_probe):
+    pcm = capture(peak_probe, 0, mode=12)
+    assert pcm == capture(peak_probe, 0, 17, mode=12)
+    left = pcm[::2]
+    first = 720 + 48
+    assert max(left[first+160:first+1600]) < 8192
+    assert max(left[first+4800:first+5280]) > 8192
+    assert max(map(abs, pcm)) <= 29_491

@@ -12,7 +12,7 @@ typedef struct {
     float attack[ORBITALS_LOOKAHEAD];
     double sum;
     float gain;
-    unsigned cursor, filled, lowest, quiet;
+    unsigned cursor, filled, lowest, quiet, hold, burst, sustained;
     int empty_window;
 } OrbitalsLimiter;
 
@@ -42,8 +42,24 @@ static inline void orbitals_limit(OrbitalsLimiter *s, const float *in, float *ou
                below the knee, let quieter material return to unity sooner. */
             if (s->ceiling[at] < 1.f) s->quiet = 0;
             else if (s->quiet < 4320) ++s->quiet;
-            float release = s->quiet >= 4320 ? 1920.f : 4800.f; /* 40 or 100 ms */
-            float released = s->gain + (1.f - s->gain) / release;
+            /* A second limiting peak within 5 ms starts a burst. Keep
+               both channels at the same gain between close peaks, then
+               use a 60 ms release constant until 50 ms after the peak.
+               A sustained but quieter signal must not renew the hold. */
+            if (s->ceiling[at] < 1.f && s->ceiling[at] <= s->gain) {
+                if (s->hold || s->burst) s->burst = 2400;
+                s->hold = 240;
+            }
+            /* A continuous overload needs the ordinary release. Repeated
+               peaks must not hold the gain down indefinitely. */
+            if (!s->burst) s->sustained = 0;
+            else if (s->sustained < 4320) ++s->sustained;
+            int short_burst = s->burst && s->sustained < 4320;
+            float release = s->quiet >= 4320 ? 1920.f : (short_burst ? 2880.f : 4800.f);
+            float released = s->gain;
+            if (!s->hold || !short_burst) released += (1.f - s->gain) / release;
+            if (s->hold) --s->hold;
+            if (s->burst) --s->burst;
             float attack = fmaxf(0.f, (float)(s->sum / ORBITALS_LOOKAHEAD));
             s->gain = fminf(s->ceiling[at], fminf(attack, released));
             out[2*i] = s->pcm[at][0] * s->gain;
