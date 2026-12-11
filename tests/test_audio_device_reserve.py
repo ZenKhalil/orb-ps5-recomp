@@ -38,6 +38,7 @@ def device_clock(tmp_path_factory):
 volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
+static unsigned stall_before_read, injected;
 static unsigned busy_log, log_calls;
 static unsigned peak_depth, stall_ms, duration, recovery;
 static int ppm;
@@ -175,6 +176,14 @@ static void drain(void){
 
 void plat_sleep_ns(i64 ns){
     u64 wake=now+ns;
+    /* Delay the worker at a real read boundary while the writer keeps running. */
+    if(stall_before_read && !injected && ns==500000 && now>=warmup*1000000000ull &&
+       next_drain<=wake && output_queue.primed && output_queue.count<=SWR_AUDIO_FRAMES &&
+       orbitals_audio_ps5_pcm_frames()<stall_before_read*ORB_AUDIO_GRAIN){
+        injected=1;
+        wake+=35000000ull;
+        next_stall=wake+100000000ull;
+    }
     /* The producer and device keep running while the worker is delayed. */
     if(stall_ms && wake>=next_stall && next_stall<(packet ? duration-recovery : 18)*1000000000ull){
         if(packet){
@@ -577,7 +586,10 @@ int main(int argc,char **argv){
     AudOut port={0};
     if(pthread_mutex_init(&g_aout_lk.l,NULL)) return 52;
     if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
+    const char *phase=getenv("STALL_BEFORE_READ");
+    if(phase) stall_before_read=atoi(phase);
     audio_output_worker(NULL);
+    if(stall_before_read && !injected) return 86;
     if(primary_handoff) return 83;
     if(getenv("CHECK_AUDIO_DEADLINES") && orbitals_take_emergency_frames()) return 84;
     if(getenv("REPORT_AUDIO_REPAIR"))
@@ -624,6 +636,35 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
 
 def test_handoff_preserves_the_limiter_and_never_advances_an_effect(device_clock):
     subprocess.run([device_clock, "handoff"], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("packet,grains", [(768, 6), (960, 4), (1536, 4), (1536, 5)])
+def test_writer_refills_while_output_worker_misses_a_read(device_clock, packet, grains):
+    # The device reads 256 frames at a time. Delay the worker for 35 ms
+    # with less than this many reads left and no complete mixer packet.
+    args = [35, 0, packet, 14, 101297, 0, 128, 90*48000-4800,
+            3, 3, "auto", 2500, 0, 0, packet, 90, 1, 0, "retries"]
+    env = {**os.environ, "STALL_BEFORE_READ": str(grains), "CHECK_AUDIO_DEADLINES": "1"}
+    raw = subprocess.check_output([device_clock, *map(str, args)], env=env, text=True, timeout=15)
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("ppm,worker,seed,warmup", [
+    (82, 27, 1329480218, 128),
+    (68, 35, 4617562, 126),
+])
+def test_narrow_packet_handoff_preserves_the_next_word(device_clock, ppm, worker, seed, warmup):
+    # Waiting one read too few can drain the mixer before its next packet.
+    # Waiting too long during recovery can leave the device without PCM.
+    args = [worker, ppm, 648, 14, seed, 0, 189, warmup*48000-4800,
+            3, 3, "auto", 2500, 0, 0, 648, warmup, 1, 0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
 
 
 @pytest.mark.parametrize("packet,worker,ppm,seed,warmup,poll", [

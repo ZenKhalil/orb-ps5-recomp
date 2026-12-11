@@ -744,7 +744,9 @@ static void audio_output_worker(void* unused){""",
           continue;
         }
         if((extend && recovery==RECOVERY_PARTIAL) || (bridge && !fast)) short_refill=1;
-        primary_handoff=bridge ? 2 : extend;
+        handoff_depth=real;
+        primary_handoff=bridge ? HANDOFF_BRIDGE : extend ? HANDOFF_NORMAL :
+                        solo ? HANDOFF_WATCH : HANDOFF_NONE;
         pm_unlock(&queue_lock);
         plat_sleep_ns(500000);
         continue;
@@ -1005,27 +1007,44 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
    for a single primary stream. queue_lock serializes the handoff and is
    released before the worker writes or sleeps. A refill uses its existing
    deadline and never opens a port, locks the host or waits for space. */
+enum { HANDOFF_NONE, HANDOFF_NORMAL, HANDOFF_BRIDGE, HANDOFF_LATE, HANDOFF_WATCH };
 static int primary_handoff;
+static unsigned handoff_depth;
 static void audio_refill_primary(void){
-  SwrAudioQueue* q=&output_queue;
-  if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=SWR_AUDIO_FRAMES ||
-     secondary_active() || !host_ready || audio_stopping() ||
-     orbitals_audio_ps5_pcm_frames()>=(primary_handoff==2 ? 4u : 2u)*ORB_AUDIO_GRAIN ||
-     orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
-  float pcm[SWR_AUDIO_FRAMES*2];
-  i16 dst[SWR_AUDIO_FRAMES*2];
-  SwrAudioQueue saved=*q;
-  OrbitalsLimiter limiter=live_limiter;
-  swr_aq_render(q,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);
-  audio_convert(pcm,SWR_AUDIO_FRAMES,dst);
-  orbitals_limit_padding(&live_limiter,SWR_AUDIO_FRAMES,0);
-  if(orbitals_audio_ps5_write_s16(dst,SWR_AUDIO_FRAMES)){
-    /* Only the reader can free space after the check above. If a backend
-       refuses the write, restore the playback cursor and filter history.
-       The running render never changes the shared buffer size or targets. */
-    memcpy(q,&saved,offsetof(SwrAudioQueue,buffer_frames));
-    live_limiter=limiter;
-    primary_handoff=0;
+  /* A returning writer may be the last one before the worker wakes.
+     Only a late worker can borrow multiple blocks. Recheck device space
+     and source availability before each write and bound time under lock. */
+  for(unsigned i=0;i<6;++i){
+    SwrAudioQueue* q=&output_queue;
+    if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=SWR_AUDIO_FRAMES ||
+       secondary_active() || !host_ready || audio_stopping()) return;
+    /* A normal 0.5 ms sleep can cross a device read. Two completed reads
+       indicate a late worker. Small writes refill more slowly, so wait for
+       a third read on those streams unless recovery is already in progress.
+       The worker resets the handoff when it reacquires the lock. */
+    unsigned current=orbitals_audio_ps5_pcm_frames();
+    unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
+    if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
+    if(primary_handoff==HANDOFF_WATCH) return;
+    unsigned target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
+    if(current>=target*ORB_AUDIO_GRAIN || orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
+    float pcm[SWR_AUDIO_FRAMES*2];
+    i16 dst[SWR_AUDIO_FRAMES*2];
+    SwrAudioQueue saved=*q;
+    OrbitalsLimiter limiter=live_limiter;
+    swr_aq_render(q,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);
+    audio_convert(pcm,SWR_AUDIO_FRAMES,dst);
+    orbitals_limit_padding(&live_limiter,SWR_AUDIO_FRAMES,0);
+    if(orbitals_audio_ps5_write_s16(dst,SWR_AUDIO_FRAMES)){
+      /* Only the reader can free space after the check above. If a backend
+         refuses the write, restore the playback cursor and filter history.
+         The running render never changes the shared buffer size or targets. */
+      memcpy(q,&saved,offsetof(SwrAudioQueue,buffer_frames));
+      live_limiter=limiter;
+      primary_handoff=HANDOFF_NONE;
+      return;
+    }
+    if(primary_handoff!=HANDOFF_LATE) return;
   }
 }
 
