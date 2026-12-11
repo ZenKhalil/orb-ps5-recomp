@@ -70,6 +70,7 @@ void orbitals_audio_ps5_close(void) {}
 int orbitals_audio_ps5_open(void) { return 1; }
 int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
+int orbitals_audio_ps5_write_bridge(const int16_t *p,uint32_t n) { abort(); }
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
 uint32_t orbitals_audio_ps5_pcm_frames(void) { return 0; }
 u64 plat_ns(void) { return 0; }
@@ -281,6 +282,44 @@ static int delayed_mixer_lock(unsigned delay) {
     return 0;
 }
 
+static int held_tick(unsigned ticks, int secondary) {
+    SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=641,.format=5,
+                 .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1,.separate=secondary};
+    pthread_mutex_init(&g_smx_lk.l,NULL);
+    g_smx=&s;
+    output_queue.buffer_frames=4800;
+    SmxStream *owner=secondary ? &s : NULL;
+    SwrAudioQueue *q=source_queue(owner);
+    /* Finish an 80-frame startup fragment and read 400 of the next
+       640 frames. The queued output cannot accept another whole tick. */
+    fill_stream(&s,80,.125f,0);
+    now=5000000;
+    smx_tick();
+    fill_stream(&s,640,.25f,0);
+    now+=5000000;
+    smx_tick();
+    if(s.consumed!=480 || s.late_frames) return 36;
+    unsigned count=q->count;
+    q->count+=orbitals_audio_room(owner,4800)-177;
+    now+=5000000;
+    smx_tick();
+    if(s.consumed!=480 || s.late_frames!=240) return 37;
+    q->count=count;
+    now+=5000000;
+    smx_tick();
+    if(s.consumed!=720 || s.late_frames!=240) return 38;
+    /* Count the 100 ms window from that last successful read. */
+    for(unsigned i=1;i<ticks;i++){ now+=5000000; smx_tick(); }
+    fill_stream(&s,640,.25f,0);
+    now+=5000000;
+    smx_tick();
+    if(s.consumed!=720+(ticks<=20 ? 640 : 240)) return 39;
+    if(q->accepted!=s.consumed || q->skipped) return 40;
+    while(audio_sources) free_source(&audio_sources);
+    swr_aq_free(&output_queue);
+    return 0;
+}
+
 static int refill_window(unsigned offset) {
     SmxStream s={.opened=1,.buf=8192,.data=12544,.cap=513,.format=5,
                  .rate=48000,.bps=4,.channels=2,.stride=8,.gain=1};
@@ -387,6 +426,7 @@ int main(int argc,char **argv) {
     worker_running=1;
     assert(swr_aq_init(&output_queue,48000));
     swr_audio_set_low_latency(low);
+    if(warmup==13) return held_tick(atoi(argv[4]),reverse);
     if(warmup==12) return delayed_mixer_lock(atoi(argv[4]));
     if(warmup==11) return refill_window(atoi(argv[4]));
     if(warmup==10) return late_wake(reverse,atoi(argv[4]),atoi(argv[5]));
@@ -529,6 +569,12 @@ def test_partial_port_buffer_does_not_insert_silence(outputs, low_latency, parti
     assert played == 59 * 240 + partial
     assert queued == played
     assert gaps == 0
+
+
+@pytest.mark.parametrize("secondary", [0, 1])
+@pytest.mark.parametrize("ticks", [18, 19, 20, 21])
+def test_refill_window_includes_the_final_tick_after_backpressure(outputs, secondary, ticks):
+    subprocess.run([outputs, "1", str(secondary), "13", str(ticks)], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("delay", [2499999, 2500000, 2500001, 7500000])

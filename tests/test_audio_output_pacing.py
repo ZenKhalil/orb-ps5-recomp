@@ -301,6 +301,29 @@ int main(void) {
     /* A deferred partial read may borrow one tail. Keep physical space
        distinct from playable duration across both cursor and ring wrap. */
     static int16_t data[2*ORB_AUDIO_RING_CAP];
+    /* A drain between the handoff and its late write leaves only 44
+       frames. The first read after publication must see the repair,
+       including when the original reserve had no deferred credit. */
+    for (int prior=0; prior<=1; ++prior) {
+        forget_audio();
+        g_rd=g_wr=ORB_AUDIO_CURSOR_MASK-1360;
+        for (unsigned i=0; i<1324; ++i) {
+            data[2*i]=7000; data[2*i+1]=-3500;
+        }
+        assert(!orbitals_audio_ps5_write_s16(data,1324));
+        for (int j=0; j<4; ++j) ring_drain(out,256);
+        assert(orbitals_audio_ps5_pcm_frames()==300);
+        if (prior) assert(orbitals_audio_ps5_defer(ORB_AUDIO_BRIDGE));
+        ring_drain(out,256);
+        assert(orbitals_audio_ps5_pcm_frames()==44);
+        assert(!orbitals_audio_ps5_write_bridge(data,80));
+        ring_drain(out,256);
+        assert(!memcmp(out,data,256*4));
+        assert(!(atomic_load(&g_wr)&ORB_AUDIO_BRIDGE_BIT));
+        assert(ring_deferred(atomic_load(&g_rd))==132);
+        assert(orbitals_take_emergency_frames()==132);
+        assert(!orbitals_take_device_short_frames());
+    }
     for (unsigned gap=1; gap<=240; ++gap) {
         forget_audio();
         g_rd=g_wr=ORB_AUDIO_CURSOR_MASK-1200;

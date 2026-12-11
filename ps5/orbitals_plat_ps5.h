@@ -94,6 +94,7 @@ enum { ORB_AUDIO_BRIDGE = 0u };
 int orbitals_audio_ps5_open(void);
 void orbitals_audio_ps5_close(void);
 int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames);
+int orbitals_audio_ps5_write_bridge(const int16_t *stereo_s16, uint32_t frames);
 int orbitals_audio_ps5_defer(uint32_t minimum);
 int orbitals_audio_ps5_pad(uint32_t frames);
 int orbitals_audio_ps5_reclaim(uint32_t frames);

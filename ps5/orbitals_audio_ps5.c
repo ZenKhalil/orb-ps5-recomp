@@ -532,7 +532,7 @@ int orbitals_audio_ps5_reclaim(uint32_t frames) {
         &g_padding, &pending, pending - frames, memory_order_acq_rel, memory_order_acquire);
 }
 
-int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
+static int ring_write(const int16_t *stereo_s16, uint32_t frames, int bridge) {
     if (!stereo_s16 || frames == 0u) return 0;
     uint64_t state = atomic_load_explicit(&g_wr, memory_order_relaxed);
     uint64_t wr = ring_cursor(state);
@@ -552,13 +552,31 @@ int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
        Only this producer advances the PCM cursor or creates a new tail. */
     for (;;) {
         uint32_t credit = ring_deferred(state);
-        if (!credit) {
+        if (!credit && !bridge) {
             atomic_store_explicit(&g_wr, ring_cursor(wr + frames), memory_order_release);
             break;
         }
         uint64_t next = ring_state(wr + frames, credit > frames ? credit - frames : 0);
+        /* A read may have drained the old prefix while we copied the
+           partial block. Publish its one-read repair with the samples
+           so the device never sees a newly unprotected short packet. */
+        if (bridge && !atomic_load_explicit(&g_padding, memory_order_acquire)) {
+            uint32_t real = ring_real(state) + frames;
+            if (real < 7u * ORB_AUDIO_GRAIN)
+                next = ring_state(wr + frames, 7u * ORB_AUDIO_GRAIN - real) | ORB_AUDIO_BRIDGE_BIT;
+        }
         if (atomic_compare_exchange_strong_explicit(&g_wr, &state,
                 next, memory_order_acq_rel, memory_order_acquire)) break;
+        /* A concurrent emergency read has already spent this repair. */
+        bridge = 0;
     }
     return 0;
+}
+
+int orbitals_audio_ps5_write_s16(const int16_t *stereo_s16, uint32_t frames) {
+    return ring_write(stereo_s16, frames, 0);
+}
+
+int orbitals_audio_ps5_write_bridge(const int16_t *stereo_s16, uint32_t frames) {
+    return ring_write(stereo_s16, frames, 1);
 }

@@ -38,7 +38,7 @@ def device_clock(tmp_path_factory):
 volatile int g_quit;
 static u64 now, next_write=5000000, next_drain, next_stall=1000000000;
 static unsigned grains, stalls, first_prime, missed, late_missed, late_zeros;
-static unsigned stall_before_read, injected;
+static unsigned stall_before_read, injected, resume_seed;
 static unsigned busy_log, log_calls;
 static unsigned peak_depth, stall_ms, duration, recovery;
 static int ppm;
@@ -76,6 +76,12 @@ static void produce(void){
     if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
         (tick%20>=gap && (secondary<2 || tick%200>=19))) && sent<due &&
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
+        /* Keep the first forced stall identical while varying the
+           supply and worker delays after the first returning write. */
+        if(resume_seed && injected && !output_queue.primed){
+            seed=resume_seed;
+            resume_seed=0;
+        }
         previous_event=events;
         unsigned w=gr32(stream.buf+4100);
         unsigned written=prefill && !sent ? (stream.cap-1)/packet*packet : packet;
@@ -231,6 +237,54 @@ void plat_sleep_ns(i64 ns){
 }
 
 int main(int argc,char **argv){
+    if(argc==3 && !strcmp(argv[1],"rescue")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 90;
+        host_ready=worker_running=1;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(1024);
+        q->primed=1;
+        q->envelope=1.f;
+        q->previous[0]=q->previous[1]=.25f;
+        float pcm[960*2];
+        for(unsigned i=0;i<960*2;++i) pcm[i]=.25f;
+        int16_t initial[512]={0}, out[512];
+        /* Eight 240-frame writes, then eight normal mixer and device
+           cycles, leave exactly seven 256-frame reads in the ring. */
+        for(int i=0;i<8;++i)
+            if(orbitals_audio_ps5_write_s16(initial,240)) return 91;
+        for(int i=0;i<8;++i){
+            ring_drain(out,256);
+            if(orbitals_audio_ps5_write_s16(initial,240)) return 92;
+        }
+        handoff_depth=orbitals_audio_ps5_pcm_frames();
+        if(handoff_depth!=7*ORB_AUDIO_GRAIN) return 93;
+        primary_handoff=HANDOFF_RESERVE;
+        unsigned count=atoi(argv[2]);
+        if(count>960 || swr_aq_push(q,pcm,count)!=count) return 94;
+        for(int i=0;i<7;++i){
+            ring_drain(out,256);
+            orbitals_audio_room(NULL,4800);
+            if(i<6 && q->consumed) return 95;
+        }
+        /* A repeated poll must neither spend the same frames twice
+           nor leave the next device read sixteen samples short. */
+        unsigned frames=orbitals_audio_ps5_pcm_frames();
+        unsigned reads=count==960 ? 2 : 1;
+        if(frames!=(count==960 ? 3*SWR_AUDIO_FRAMES : ORB_AUDIO_GRAIN)) return 96;
+        orbitals_audio_room(NULL,4800);
+        if(orbitals_audio_ps5_pcm_frames()!=frames) return 96;
+        if(q->count<241 || q->count+q->consumed!=count) return 97;
+        for(unsigned i=0;i<reads;++i){
+            ring_drain(out,256);
+            for(unsigned j=0;j<512;++j)
+                if(out[j]!=(!i && j<2*ORBITALS_LOOKAHEAD ? 0 : 8192)) return 98;
+        }
+        if(orbitals_take_device_short_frames() || orbitals_take_emergency_frames()) return 99;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"handoff")){
         SwrAudioQueue *q=&output_queue;
         if(!swr_aq_init(q,48000)) return 75;
@@ -588,7 +642,10 @@ int main(int argc,char **argv){
     if(argc>=7){ busy_log=atoi(argv[6]); g_aouts=&port; }
     const char *phase=getenv("STALL_BEFORE_READ");
     if(phase) stall_before_read=atoi(phase);
+    const char *resume=getenv("AUDIO_RESUME_SEED");
+    if(resume) resume_seed=(unsigned)strtoul(resume,NULL,10);
     audio_output_worker(NULL);
+    if(resume_seed) return 87;
     if(stall_before_read && !injected) return 86;
     if(primary_handoff) return 83;
     if(getenv("CHECK_AUDIO_DEADLINES") && orbitals_take_emergency_frames()) return 84;
@@ -634,6 +691,33 @@ def test_only_empty_frames_after_the_fade_can_be_replaced(device_clock):
     subprocess.run([device_clock, "padding"], check=True, timeout=10)
 
 
+@pytest.mark.parametrize("packet,worker_ms,ppm,poll_us,warmup", [
+    (512, 45, 0, 2500, 10),
+    (960, 65, 500, 5000, 10),
+    (1024, 100, 700, 2500, 10),
+    (1536, 45, 0, 5000, 380),
+    (1024, 100, 700, 2500, 380),
+    (1024, 100, 700, 5000, 380),
+])
+def test_mixer_covers_worker_pauses_longer_than_the_device_queue(
+        device_clock, packet, worker_ms, ppm, poll_us, warmup):
+    # The writer keeps supplying real samples while the worker misses
+    # more than the 40 ms normally held in the device.
+    duration = 40 if warmup == 10 else 418
+    args = [worker_ms, ppm, packet, 0, 733489070, 0, duration, 0, 0, 3, "auto",
+            poll_us, 0, 0, packet, warmup, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=20,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    breaks, step, _, onset, _, fades, stalls, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert stalls > 0
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("count", [512, 600, 960])
+def test_rescue_completes_reads_without_spending_the_mixer_reserve(device_clock, count):
+    subprocess.run([device_clock, "rescue", str(count)], check=True, timeout=10)
+
+
 def test_handoff_preserves_the_limiter_and_never_advances_an_effect(device_clock):
     subprocess.run([device_clock, "handoff"], check=True, timeout=10)
 
@@ -650,6 +734,7 @@ def test_handoff_preserves_the_limiter_and_never_advances_an_effect(device_clock
     (640, 4, 150, 35, 0, 101297),
     (640, 5, 150, 35, 0, 101297),
     (640, 6, 150, 35, 0, 101297),
+    (640, 7, 150, 35, 0, 101297),
     (768, 7, 90, 33, 222, 413416815),
 ])
 def test_writer_refills_while_output_worker_misses_a_read(
@@ -663,6 +748,52 @@ def test_writer_refills_while_output_worker_misses_a_read(
     length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
     assert abs(length - 12000) <= 24
     assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("grains", range(3, 8))
+def test_late_bridge_poll_keeps_the_last_partial_block(device_clock, grains):
+    # The first pause outlasts the remaining real samples. Keep the
+    # existing one-read repair, and verify the marker across the pause.
+    args = [33, 222, 1280, 14, 413416815, 0, 128, 90*48000-4800,
+            3, 3, "auto", 2500, 0, 0, 1280, 90, 1, 0, "retries"]
+    env = {**os.environ, "STALL_BEFORE_READ": str(grains), "REPORT_AUDIO_REPAIR": "1"}
+    raw = subprocess.check_output([device_clock, *map(str, args)], env=env, text=True, timeout=15)
+    repair, length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert 0 < repair <= 2*256
+    assert abs(length - 12000) <= 24
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("grains,resume_seed,max_silence", [
+    (5, 0, 66), (6, 0, 80),
+    (5, 2300165825, 66), (6, 3005964003, 80),
+])
+def test_empty_bridge_resumes_once_when_small_writes_return(device_clock, grains, resume_seed, max_silence):
+    # The guest runs out of samples and blocks writes even after the
+    # device has drained. Measure recovery from this forced interruption.
+    args = [21, -79, 512, 14, 733489070, 0, 188, 150*48000-4800,
+            3, 3, "auto", 5000, 0, 0, 512, 150, 1]
+    env = {**os.environ, "STALL_BEFORE_READ": str(grains), "REPORT_AUDIO_REPAIR": "1"}
+    env["AUDIO_RESUME_SEED"] = str(resume_seed)
+    raw = subprocess.check_output([device_clock, *map(str, args)], env=env, text=True, timeout=15)
+    repair, length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert breaks <= 1 and step <= 35 and repair <= 2*256
+    assert onset == missed == short == 0
+    assert zeros <= max_silence*48 and fades <= max_silence*48+4*256
+
+
+def test_partial_refill_without_an_empty_device_keeps_its_lead(device_clock):
+    # There is no spent bridge to credit. Starting a block early turns
+    # a single slow write into two interruptions on the regular clock.
+    args = [10, 266, 512, 14, 996631912, 0, 112, 60*48000-4800,
+            3, 3, "auto", 5000, 0, 0, 512, 60, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=15,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    length, breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert abs(length - 12000) <= 24
+    assert onset == missed == short == 0
+    assert breaks <= 1 and step <= 35 and zeros <= 81*48 and fades <= 91*48
 
 
 @pytest.mark.parametrize("ppm,worker,seed,warmup", [
@@ -755,6 +886,8 @@ def test_late_primary_without_extra_read_slots(device_clock, packet, worker, ppm
     (1536, 28, 404, 1282837795, 64, 124, 2500, False, 2880),
     (1024, 24, -212, 1659908973, 210, 256, 5000, False, 6240),
     (1024, 35, 0, 101297, 150, 188, 5000, False, 6000),
+    (1280, 21, -79, 733489070, 315, 353, 5000, False, 5450),
+    (1024, 32, -243, 2096603335, 270, 330, 2500, False, 4240),
     (960, 17, 247, 2088920205, 120, 180, 2500, True, 4561),
 ])
 def test_large_write_resumes_once_after_starvation(
@@ -774,6 +907,8 @@ def test_large_write_resumes_once_after_starvation(
 
 
 @pytest.mark.parametrize("packet,worker,ppm,seed,warmup,duration,retries,ms", [
+    (640, 28, -62, 718516651, 190, 250, False, 128),
+    (640, 35, -157, 129128259, 270, 330, False, 137),
     (768, 21, -79, 733489070, 220, 258, True, 113),
     (768, 35, 202, 1913664407, 120, 180, False, 107),
     (960, 17, 247, 2088920205, 120, 180, True, 94),

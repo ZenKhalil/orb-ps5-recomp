@@ -645,8 +645,9 @@ g_logf=fopen(p,"w");
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
             "  unsigned refills=0, restart_mark=0, padding=0, silent=0;\n"
-            "  int recovery=RECOVERY_NEW, short_refill=0, reduced=0, trimmed=0, can_pad=0;\n"
-            "  u64 read_until=0, poll_until=0, busy_until=0;",
+            "  int recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
+            "  u64 handoff_start=0, handoff_until=0;\n"
+            "  u64 read_until=0, poll_until=0, busy_until=0, rescue_until=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
@@ -671,7 +672,18 @@ static void audio_output_worker(void* unused){""",
        padding with the next full packet without advancing the clock.
        Allow four frames at 1.015x plus the interpolation neighbour. */
     if(!refill && host_ready && !starved && primary_only && queued>=SWR_AUDIO_FRAMES+5 &&
-       orbitals_audio_ps5_reclaim(SWR_AUDIO_FRAMES)) refill=1;""",
+       orbitals_audio_ps5_reclaim(SWR_AUDIO_FRAMES)) refill=1;
+    /* Publish the handoff after writing and reclaiming padding. The
+       worker takes back the ring under queue_lock before rendering. */
+    if(buffered && primary_only && host_ready && !priming){
+      pm_lock(&queue_lock);
+      unsigned available=orbitals_audio_ps5_pcm_frames();
+      if(output_queue.auto_reserve && available>=7u*ORB_AUDIO_GRAIN){
+        handoff_depth=available;
+        primary_handoff=HANDOFF_RESERVE;
+      }
+      pm_unlock(&queue_lock);
+    }""",
         "    next+=5000000ull;": """    if(buffered && refill && ++refills>=8) refill=0;
     if(!refill){ next+=5000000ull; refills=0; }""",
         "    now=plat_ns(); if(!queued && now>next+100000000ull) next=now;":
@@ -696,12 +708,17 @@ static void audio_output_worker(void* unused){""",
         "    unsigned queued=output_queue.count;":
             """
     int primary_only=!secondary_active();
+    int late_handoff=primary_handoff==HANDOFF_LATE;
+    if(primary_handoff==HANDOFF_RESCUE) rescue_until=now+5000000ull;
     primary_handoff=0;
     if(output_queue.steady_ticks>=1000 && output_queue.count>SWR_AUDIO_FRAMES){
       recovery=RECOVERY_NEW;
       short_refill=0;
     }
     if(!primary_only || !output_queue.auto_reserve) short_refill=0;
+    /* Keep the handoff through repeated shortages, until the same
+       stable playback or stream change that ends short-refill mode. */
+    if(!short_refill) drained_bridge=0;
     if(!primary_only || !output_queue.primed || !output_queue.auto_reserve || output_queue.envelope!=1.f){
       if(recovery!=RECOVERY_RESTART) recovery=RECOVERY_NEW;
     }
@@ -718,10 +735,24 @@ static void audio_output_worker(void* unused){""",
       /* A second shortage after a restart may be a partial packet.
          Keep the mixer handoff active while a full device read remains. */
       int returning=solo && recovery==RECOVERY_RESTART &&
-                    (large || (fast && output_queue.auto_reserve<=170u*48));
+                    (large || (fast && output_queue.auto_reserve<=170u*48) ||
+                     (drained_bridge && !fast && output_queue.auto_reserve>210u*48 &&
+                      real>=ORB_AUDIO_GRAIN));
       int extend=bridge || returning ||
                  (solo && (recovery==RECOVERY_LATE || recovery==RECOVERY_PARTIAL || recovery==RECOVERY_TIMED));
       unsigned minimum=bridge ? ORB_AUDIO_BRIDGE : (extend ? 1u : 2u)*ORB_AUDIO_GRAIN;
+      /* The poll can finish a partial block while the worker is asleep.
+         Count completed reads from the old depth plus that write. The
+         first read may be immediate. Allow 5.25 ms per 5.33 ms period
+         and leave room for the next sleep. Never renew on an empty poll. */
+      if(late_handoff && extend && !bridge && real && real<ORB_AUDIO_GRAIN &&
+         handoff_depth>real){
+        unsigned drained=handoff_depth-real;
+        if(drained%ORB_AUDIO_GRAIN==0)
+          handoff_until=handoff_start+drained/ORB_AUDIO_GRAIN*5250000ull;
+      }
+      if(extend && !bridge && real && real<ORB_AUDIO_GRAIN &&
+         now+500000ull<handoff_until) minimum=1;
       if(extend && recovery==RECOVERY_TIMED && retry){
         /* We saw a full read in the ring. After it drains, use only
            4.5 ms of the 5.33 ms device period, measured from the last
@@ -729,7 +760,12 @@ static void audio_output_worker(void* unused){""",
         if(real>=ORB_AUDIO_GRAIN) read_until=now+4500000ull;
         if(real<ORB_AUDIO_GRAIN && now<read_until) minimum=1;
       }
+      /* Catch-up can consume several mixer ticks in one worker turn.
+         For one tick after a rescue, count the partial block too. Six
+         complete device reads still cover a late mixer poll. */
       if(real>=7u*ORB_AUDIO_GRAIN ||
+         (solo && now<rescue_until && real>=6u*ORB_AUDIO_GRAIN &&
+          real+output_queue.count>=7u*ORB_AUDIO_GRAIN) ||
          (solo && large && output_queue.since_push<3*SWR_AUDIO_FRAMES && real>=5u*ORB_AUDIO_GRAIN) ||
          (solo && (extend || (retry && output_queue.since_push>=3*SWR_AUDIO_FRAMES)) &&
           orbitals_audio_ps5_defer(minimum))){
@@ -744,6 +780,7 @@ static void audio_output_worker(void* unused){""",
           continue;
         }
         if((extend && recovery==RECOVERY_PARTIAL) || (bridge && !fast)) short_refill=1;
+        handoff_start=now;
         handoff_depth=real;
         primary_handoff=bridge ? HANDOFF_BRIDGE : extend ? HANDOFF_NORMAL :
                         solo ? HANDOFF_WATCH : HANDOFF_NONE;
@@ -751,7 +788,12 @@ static void audio_output_worker(void* unused){""",
         plat_sleep_ns(500000);
         continue;
       }
+      /* An exhausted bridge has spent the device lead. An ordinary
+         partial write may still need that lead for a second stall. */
+      if(bridge && !fast && !real && short_refill && output_queue.auto_reserve>210u*48)
+        drained_bridge=1;
     }
+    handoff_until=0;
     int starved=primary_only && mixer_starved();
     if(starved) empty_until=now+400000000ull;
     int reserve=primary_only && !output_queue.since_push && now<empty_until && now<late_until &&
@@ -779,6 +821,15 @@ static void audio_output_worker(void* unused){""",
       unsigned refill=(large && reduced ? 21u : 24u)*SWR_AUDIO_FRAMES;
       if(fast && delivered>=2u && output_queue.count>=refill)
         output_queue.start_limit=1;
+      /* For writes just below three ticks, a returning burst may
+         refill the mixer without using any between-poll slots. Keep
+         a full 100 ms of real samples and credit at most four ticks
+         against the normal reserve. Never count outstanding debt. */
+      else if(fast && output_queue.auto_reserve>170u*48 && output_queue.auto_reserve<=210u*48 &&
+              output_queue.count>=20*SWR_AUDIO_FRAMES &&
+              output_queue.count+orbitals_audio_ps5_queued_bytes()/4>=
+              output_queue.auto_reserve-4*SWR_AUDIO_FRAMES)
+        output_queue.start_limit=1;
       else if(large || (fast && output_queue.auto_reserve<=170u*48)){
         /* Start from the observed packet size. Leave two extra blocks on
            a coarse clock. Between-poll bursts can disappear immediately,
@@ -790,11 +841,26 @@ static void audio_output_worker(void* unused){""",
         else if(!delivered) goal-=2*SWR_AUDIO_FRAMES;
         else if(delivered==1 && goal==ORBITALS_DEFAULT_BUFFER) goal-=SWR_AUDIO_FRAMES;
         else if(goal<ORBITALS_DEFAULT_BUFFER) goal+=SWR_AUDIO_FRAMES;
-        unsigned lead=output_queue.count+orbitals_audio_ps5_queued_bytes()/4+
-                      __atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED);
+        unsigned debt=__atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED);
+        unsigned lead=output_queue.count+orbitals_audio_ps5_queued_bytes()/4+debt;
         if(lead>=goal) output_queue.start_limit=1;
+        /* At the default reserve, finish the wait within this block
+           when ordinary writes alone have covered the full backlog.
+           Keep the existing deadline for bursts and smaller reserves. */
+        else if(output_queue.auto_reserve==ORBITALS_DEFAULT_BUFFER && !debt && !delivered &&
+                output_queue.waiting && goal-lead<SWR_AUDIO_FRAMES){
+          unsigned cutoff=output_queue.waiting+(goal-lead);
+          if(cutoff<output_queue.start_limit) output_queue.start_limit=cutoff;
+        }
       }
     }
+    /* Require 40 ms of returning PCM before crediting the spent device
+       reserve. Backlog measures elapsed time and cannot replace PCM. */
+    if(!playing && drained_bridge && output_queue.start_limit &&
+       output_queue.auto_reserve>210u*48 && output_queue.count>=8*SWR_AUDIO_FRAMES &&
+       output_queue.count+orbitals_audio_ps5_queued_bytes()/4+
+       __atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED)>=output_queue.auto_reserve-8*SWR_AUDIO_FRAMES)
+      output_queue.start_limit=1;
     /* Once a partial refill has spent the device reserve, avoid waiting
        for it twice. Count at most 80 ms of returning audio or 80 ms
        actually queued. The initial start and other streams are unchanged. */
@@ -1003,11 +1069,12 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
     q->prime=q->prime_timeout=target;
   }
 }
-/* The worker lends the write side of the ring only while it is waiting
-   for a single primary stream. queue_lock serializes the handoff and is
+/* The worker can lend the ring to the primary stream after a completed
+   write or while waiting for input. queue_lock serializes the handoff and is
    released before the worker writes or sleeps. A refill uses its existing
    deadline and never opens a port, locks the host or waits for space. */
-enum { HANDOFF_NONE, HANDOFF_NORMAL, HANDOFF_BRIDGE, HANDOFF_LATE, HANDOFF_WATCH };
+enum { HANDOFF_NONE, HANDOFF_NORMAL, HANDOFF_BRIDGE, HANDOFF_LATE, HANDOFF_WATCH,
+       HANDOFF_RESERVE, HANDOFF_RESCUE };
 static int primary_handoff;
 static unsigned handoff_depth;
 static void audio_refill_primary(int poll){
@@ -1025,17 +1092,39 @@ static void audio_refill_primary(int poll){
     unsigned current=orbitals_audio_ps5_pcm_frames();
     /* A poll can fall between submissions while the worker is asleep.
        Keep an interpolation neighbour and only spend a partial block
-       when it can finish the next read. Bridges use their own overlap. */
+       when it can finish the next read. A large packet may also reach
+       this point while its last samples are protecting a bridge. */
+    int bridge_partial=primary_handoff==HANDOFF_BRIDGE &&
+                       q->auto_reserve<=ORBITALS_DEFAULT_BUFFER && q->count<=SWR_AUDIO_FRAMES;
     unsigned n=SWR_AUDIO_FRAMES;
     if(q->count<=n){
-      if(!poll || primary_handoff!=HANDOFF_NORMAL || current>=2u*ORB_AUDIO_GRAIN ||
+      if(!poll || (primary_handoff!=HANDOFF_NORMAL && !bridge_partial) || current>=2u*ORB_AUDIO_GRAIN ||
          current+q->count<=ORB_AUDIO_GRAIN) return;
       n=q->count-1;
     }
-    unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
-    if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
-    if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE)) return;
-    unsigned target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
+    unsigned target;
+    if(primary_handoff==HANDOFF_RESERVE || primary_handoff==HANDOFF_RESCUE){
+      /* A worker can stall after a successful write. Wait for seven
+         complete reads and less than one left. Refill in whole mixer
+         ticks until two reads are covered or the reserve is reached. */
+      if(primary_handoff==HANDOFF_RESERVE &&
+         (current>=ORB_AUDIO_GRAIN || handoff_depth<current+7u*ORB_AUDIO_GRAIN)) return;
+      target=2u;
+      /* The 240-frame mixer tick and 256-frame device read can leave
+         a short tail. Complete one read while keeping a mixer tick
+         plus the maximum four frames of drift and its neighbour. */
+      if(q->count<=2u*SWR_AUDIO_FRAMES){
+        if(current>=ORB_AUDIO_GRAIN || current+n<ORB_AUDIO_GRAIN) return;
+        n=ORB_AUDIO_GRAIN-current;
+        if(q->count<=SWR_AUDIO_FRAMES+n+4u) return;
+      }
+      primary_handoff=HANDOFF_RESCUE;
+    }else{
+      unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
+      if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
+      if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE)) return;
+      target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
+    }
     if(current>=target*ORB_AUDIO_GRAIN || orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
     float pcm[SWR_AUDIO_FRAMES*2];
     i16 dst[SWR_AUDIO_FRAMES*2];
@@ -1044,7 +1133,9 @@ static void audio_refill_primary(int poll){
     swr_aq_render(q,pcm,n,g_opt_audio_slowdown);
     audio_convert(pcm,n,dst);
     orbitals_limit_padding(&live_limiter,n,0);
-    if(orbitals_audio_ps5_write_s16(dst,n)){
+    int failed=bridge_partial ? orbitals_audio_ps5_write_bridge(dst,n) :
+                                orbitals_audio_ps5_write_s16(dst,n);
+    if(failed){
       /* Only the reader can free space after the check above. If a backend
          refuses the write, restore the playback cursor and filter history.
          The running render never changes the shared buffer size or targets. */
@@ -1053,7 +1144,10 @@ static void audio_refill_primary(int poll){
       primary_handoff=HANDOFF_NONE;
       return;
     }
-    if(primary_handoff!=HANDOFF_LATE) return;
+    /* Only late polls use the old depth to estimate a read deadline.
+       Omitting full writes from this count can only shorten it. */
+    if(primary_handoff==HANDOFF_LATE && n<SWR_AUDIO_FRAMES) handoff_depth+=n;
+    if(primary_handoff!=HANDOFF_LATE && primary_handoff!=HANDOFF_RESCUE) return;
   }
 }
 
@@ -1749,9 +1843,12 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 no
       s->late_frames+=frames-got;
       if(s->late_frames>max_late) s->late_frames=max_late;
     }
-    /* A late poll can cover several old deadlines. Start the next
-       refill window when the writer actually handed us this packet. */
-    if(got && (!s->late_frames || got!=frames)){
+    /* Start the refill window at delivery, including when a full
+       queue held back just the final tick of a larger write. Ordinary
+       tick-sized writes must not preserve stale debt forever. */
+    int finished_packet=mode==SMX_BUFFERED && s->rate==48000 &&
+                        s->previous_write>frames && s->consumed==s->observed_end;
+    if(got && (!s->late_frames || got!=frames || finished_packet)){
       u64 received=mode==SMX_BUFFERED && now>deadline ? now : deadline;
       s->refill_until=received+history*5000000ull;
     }
