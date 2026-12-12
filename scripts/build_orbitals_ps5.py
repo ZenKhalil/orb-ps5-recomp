@@ -646,7 +646,7 @@ static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
             "  unsigned refills=0, restart_mark=0, padding=0, silent=0;\n"
             "  int recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
-            "  u64 handoff_start=0, handoff_until=0;\n"
+            "  u64 restart_by=0, debt_until=0, handoff_start=0, handoff_until=0;\n"
             "  u64 read_until=0, poll_until=0, busy_until=0, rescue_until=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
@@ -765,9 +765,20 @@ static void audio_output_worker(void* unused){""",
       /* Catch-up can consume several mixer ticks in one worker turn.
          For one tick after a rescue, count the partial block too. Six
          complete device reads still cover a late mixer poll. */
-      /* In sync mode both streams can wait together while three complete
-         device reads remain. Never hand off the primary alone on this path. */
-      if((buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
+      /* A small writer can owe nearly the full startup reserve after
+         consecutive late refills. Only borrow device time after a 60 ms
+         shortage with half a block still playable. Keep the opportunity
+         open over the 400 ms stall window, including partial refills.
+         Leave an extra device read if the worker has been late. */
+      int deep_stall=buffer_mode==BUFFER_AUTO && output_queue.auto_reserve>210u*48 &&
+                     output_queue.buffer_frames==output_queue.auto_reserve &&
+                     __atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED)>=
+                       output_queue.auto_reserve-2*SWR_AUDIO_FRAMES;
+      if(deep_stall && output_queue.since_push>=2*output_queue.reserve &&
+         output_queue.count>=SWR_AUDIO_FRAMES/2 && now>=debt_until)
+        debt_until=now+400000000ull;
+      if((deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
+         (buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
          real>=7u*ORB_AUDIO_GRAIN ||
          (solo && now<rescue_until && real>=6u*ORB_AUDIO_GRAIN &&
           real+output_queue.count>=7u*ORB_AUDIO_GRAIN) ||
@@ -816,6 +827,12 @@ static void audio_output_worker(void* unused){""",
     audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
     int playing=output_queue.primed;
+    /* Count a long wait for the first returning packet against the
+       restart interval. Keep at least 40 ms of real audio before using
+       this shortcut, even when the 90 ms deadline has passed. */
+    if(!playing && restart_by && output_queue.start_limit && now>=restart_by &&
+       output_queue.count>=8*SWR_AUDIO_FRAMES)
+      output_queue.start_limit=1;
     /* In sync mode a completed fade must not add another full startup
        wait to a word. Allow three mixer ticks from the first return. */
     if(buffer_mode==BUFFER_SYNC && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
@@ -894,6 +911,7 @@ static void audio_output_worker(void* unused){""",
     __atomic_store_n(&audio_depth,depth,__ATOMIC_RELAXED);
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
     if(playing && !output_queue.primed){
+      restart_by=now<debt_until ? now+90000000ull : 0;
       if(short_refill && output_queue.start_limit>16*SWR_AUDIO_FRAMES)
         output_queue.start_limit=16*SWR_AUDIO_FRAMES;
       if(primary_only && output_queue.auto_reserve && output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER &&

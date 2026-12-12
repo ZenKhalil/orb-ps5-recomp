@@ -1848,3 +1848,34 @@ def test_pitch_through_mixer_limiter_and_device(device_clock, tmp_path, packet, 
     assert 799 <= len(crossings) <= 801
     assert all(239 <= b - a <= 241 for a, b in zip(crossings, crossings[1:]))
     assert 27000 < max(map(abs, pcm[1::2])) <= 29491
+
+
+@pytest.mark.parametrize("worker,ppm,seed,secondary", [
+    (0, -500, 7, 2), (35, 250, 733489070, 2), (35, 250, 733489070, 3),
+])
+def test_auto_spends_device_lead_before_fading_during_deep_debt(
+        device_clock, worker, ppm, seed, secondary):
+    # At a 5 ms poll cadence, successive 95 ms pauses with smaller
+    # gaps between them can leave the 512-frame writer 310 ms behind.
+    args = [worker, ppm, 512, 14, seed, 0, 60, 0, secondary, 3,
+            "auto", 5000, 0, 0, 512, 2, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10,
+                                  env={**os.environ, "CHECK_AUDIO_DEADLINES": "1"})
+    breaks, step, _, onset, depth, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert depth == 290 * 48
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+
+
+@pytest.mark.parametrize("secondary", [2, 3])
+@pytest.mark.parametrize("worker,seed,limit", [(20, 103, 5758), (35, 86, 7791)])
+def test_auto_deep_stall_preserves_the_next_read_and_limits_refill(
+        device_clock, worker, seed, limit, secondary):
+    # Spending too much device time lost a read when the worker slept.
+    # Counting the restart only from returning PCM prolonged the fade.
+    args = [worker, 250, 512, 14, seed, 0, 60, 0, secondary, 3,
+            "auto", 5000, 0, 0, 512, 2, 1]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    breaks, step, _, onset, _, fades, _, _, missed, short, zeros, _, _ = map(int, raw.split())
+    assert missed == short == onset == 0
+    assert breaks <= 1 and step <= 35
+    assert zeros <= fades <= limit
