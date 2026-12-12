@@ -300,8 +300,8 @@ g_logf=fopen(p,"w");
         if aq_h.count(old) != 1:
             raise ValueError(f"Expected one playback ring anchor: {old}")
         aq_h = aq_h.replace(old, new, 1)
-    # Keep the guest timeline intact, including exact zero samples between
-    # words. Only discard excess startup padding on the legacy renderer path.
+    # The legacy renderer can discard excess startup padding. Live playback
+    # uses a separate check under queue_lock with all active sources visible.
     silence = "while(q->count>2*q->reserve &&"
     if aq_h.count(silence) != 1:
         raise ValueError("Expected one audio queue startup padding check")
@@ -730,6 +730,8 @@ static void audio_output_worker(void* unused){""",
       int retry=fast && __atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED);
       if(solo && recovery==RECOVERY_NEW && real<7u*ORB_AUDIO_GRAIN)
         recovery=audio_recovery_mode(&output_queue,real,fast,retry,now>=busy_until);
+      if(buffer_mode==BUFFER_SYNC && solo && real>=ORB_AUDIO_GRAIN && recovery==RECOVERY_NORMAL)
+        recovery=RECOVERY_LATE;
       int bridge=solo && recovery==RECOVERY_BRIDGE;
       int large=output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER;
       /* A second shortage after a restart may be a partial packet.
@@ -763,7 +765,10 @@ static void audio_output_worker(void* unused){""",
       /* Catch-up can consume several mixer ticks in one worker turn.
          For one tick after a rescue, count the partial block too. Six
          complete device reads still cover a late mixer poll. */
-      if(real>=7u*ORB_AUDIO_GRAIN ||
+      /* In sync mode both streams can wait together while three complete
+         device reads remain. Never hand off the primary alone on this path. */
+      if((buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
+         real>=7u*ORB_AUDIO_GRAIN ||
          (solo && now<rescue_until && real>=6u*ORB_AUDIO_GRAIN &&
           real+output_queue.count>=7u*ORB_AUDIO_GRAIN) ||
          (solo && large && output_queue.since_push<3*SWR_AUDIO_FRAMES && real>=5u*ORB_AUDIO_GRAIN) ||
@@ -811,6 +816,11 @@ static void audio_output_worker(void* unused){""",
     audio_adjust_reserve(&output_queue,now-last_render,primary_only);
     last_render=now;
     int playing=output_queue.primed;
+    /* In sync mode a completed fade must not add another full startup
+       wait to a word. Allow three mixer ticks from the first return. */
+    if(buffer_mode==BUFFER_SYNC && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
+      output_queue.start_limit=3*SWR_AUDIO_FRAMES;
+    if(primary_only) audio_trim_excess_silence(&output_queue);
     /* Small writes need proof of catch-up. A fast clock can lose the
        extra read slots immediately after a successful delivery. */
     if(!playing && primary_only && output_queue.auto_reserve && output_queue.start_limit &&
@@ -878,6 +888,10 @@ static void audio_output_worker(void* unused){""",
       if(now<poll_until){ pm_unlock(&queue_lock); plat_sleep_ns(500000); continue; }
     }
     poll_until=0;
+    /* Snapshot the primary and device queues together. The watchdog can
+       distinguish queued delay from late supply without taking audio locks. */
+    u64 depth=((u64)output_queue.count<<32) | orbitals_audio_ps5_pcm_frames();
+    __atomic_store_n(&audio_depth,depth,__ATOMIC_RELAXED);
     unsigned queued=render_sources(pcm,g_opt_audio_slowdown);
     if(playing && !output_queue.primed){
       if(short_refill && output_queue.start_limit>16*SWR_AUDIO_FRAMES)
@@ -957,7 +971,8 @@ static void audio_output_worker(void* unused){""",
             """static int audio_trace;
 /* Apply at startup. A live INI reload must not change existing timelines. */
 enum { ORBITALS_DEFAULT_BUFFER = 160*48, ORBITALS_STABLE_BUFFER = 170*48 };
-enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE };
+enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE, BUFFER_SYNC };
+enum { ORBITALS_SYNC_BUFFER = 95*48 };
 static unsigned requested_buffer=ORBITALS_DEFAULT_BUFFER;
 static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
 static int requested_dialogue=1;
@@ -1007,8 +1022,10 @@ void orbitals_audio_buffer_option(const char* value){
   long ms=strtol(value,&end,10);
   int fixed=!*end && ms>=40 && ms<=300;
   int mode=fixed || !strcmp(value,"0") ? BUFFER_FIXED :
-           !strcmp(value,"stable") ? BUFFER_STABLE : BUFFER_AUTO;
+           !strcmp(value,"stable") ? BUFFER_STABLE :
+           !strcmp(value,"sync") ? BUFFER_SYNC : BUFFER_AUTO;
   unsigned frames=mode==BUFFER_FIXED ? (unsigned)ms*48u :
+                  mode==BUFFER_SYNC ? ORBITALS_SYNC_BUFFER :
                   mode==BUFFER_STABLE ? ORBITALS_STABLE_BUFFER : ORBITALS_DEFAULT_BUFFER;
   __atomic_store_n(&requested_mode,mode,__ATOMIC_RELAXED);
   __atomic_store_n(&requested_buffer,frames,__ATOMIC_RELAXED);
@@ -1026,6 +1043,9 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
   pm_lock(&queue_lock);
   if(output_queue.buffer_frames && output_queue.catchup_margin){
     output_queue.auto_reserve=stable ? 0 : frames;
+    /* Keep the write-size classification for late packet recovery even
+       when the user has selected a shorter lip-sync target. */
+    if(buffer_mode==BUFFER_SYNC) frames=ORBITALS_SYNC_BUFFER;
     /* Concurrent sources cannot borrow one another's ready samples.
        Smaller writes need more recovery time after a missed deadline. */
     paired_floor=(packet_frames<3*SWR_AUDIO_FRAMES ? 165u :
@@ -1038,11 +1058,40 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
   pm_unlock(&queue_lock);
 }
 
+/* Only the worker may retire surplus silence, never a speculative device
+   write. Leave at least 100 ms of uninterrupted silence before the next
+   sound and do not change the relative time of independent sources. */
+static void audio_trim_excess_silence(SwrAudioQueue* q){
+  const unsigned block=SWR_AUDIO_FRAMES, quiet=20*block;
+  if(!q->auto_reserve || !q->primed || q->envelope!=1.f || q->fade.remaining ||
+     q->stall_frames || q->previous[0]!=0.f || q->previous[1]!=0.f ||
+     q->count<quiet+block) return;
+  /* During clean single-stream playback, pay down the startup reserve
+     in silent blocks instead of spending minutes correcting clock drift.
+     After a stall, trim only a backlog above the restored target. */
+  int steady=buffer_mode==BUFFER_AUTO && q->steady_ticks>=1000 &&
+             q->buffer_frames>=quiet+block && q->count+2*block>=q->buffer_frames;
+  if(!steady && q->count<q->buffer_frames+3*block) return;
+  unsigned pos=q->head;
+  for(unsigned i=0;i<quiet+block;i++){
+    if(q->pcm[2*pos]!=0.f || q->pcm[2*pos+1]!=0.f) return;
+    if(++pos==q->capacity) pos=0;
+  }
+  for(unsigned i=0;i<block;i++) swr_aq_pop(q);
+  q->skipped+=block;
+  if(steady){
+    unsigned target=q->buffer_frames-block;
+    __atomic_store_n(&q->buffer_frames,target,__ATOMIC_RELAXED);
+    q->prime=q->prime_timeout=target;
+  }
+}
+
 /* Called under queue_lock. Release spare delay only after five seconds
    of uninterrupted supply. Move the target with the real queue depth
    so catch-up stays within the existing 0.1% clock correction. */
 static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
   if(!q->auto_reserve || !q->catchup_margin) return;
+  if(buffer_mode==BUFFER_SYNC) return;
   unsigned target=q->buffer_frames;
   if(primary_only) q->paired_ticks=0;
   else if(q->paired_ticks<200) ++q->paired_ticks;
@@ -1205,6 +1254,12 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
   return RECOVERY_NORMAL;
 }
 static u64 audio_worker_late_ns, audio_rebuffers;
+static u64 audio_depth;
+void orbitals_audio_depth_ms(unsigned* mixer,unsigned* device){
+  u64 depth=__atomic_load_n(&audio_depth,__ATOMIC_RELAXED);
+  *mixer=(unsigned)(depth>>32)/48;
+  *device=(unsigned)depth/48;
+}
 u64 orbitals_take_rebuffers(void){
   return __atomic_exchange_n(&audio_rebuffers,0,__ATOMIC_RELAXED);
 }
@@ -1282,7 +1337,7 @@ static void audio_output_worker(void* unused){""",
     )
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
-        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
+        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, sync = shorter delay, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
         '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )

@@ -20,27 +20,29 @@
 
 ### Audio settings
 
-The defaults also apply to existing installs. To change them, edit `/data/orbitals-ps5/Orbitals.ini` and restart the game.
+Start with `auto`. If dialogue trails the picture during action, try `sync`. In `/data/orbitals-ps5/Orbitals.ini`, change the existing `audio_buffer_ms` line or add it beside `audio_slowdown`, then restart the game. Replacing the package preserves your writable settings.
 
 | Setting | What it does |
 | --- | --- |
 | `audio_buffer_ms=auto` | Starts with 150–290 ms in the mixer, depending on how much audio the game supplies per write. After five seconds of steady playback with one stream, the mixer gradually reduces the reserve toward 15 ms. With writes of at least 20 ms and a 5 ms polling interval, it can reach 11.5 ms. The output device adds about 40 ms. Late writes or a delayed worker restore the higher target. |
+| `audio_buffer_ms=sync` | Targets 95 ms in the mixer plus about 40 ms at the device. After the primary stream runs dry, it waits up to 15 ms for more audio once samples return. This mode can cut out more often when the game misses repeated mixer polls. Switch back to `auto` if that happens. |
 | `audio_buffer_ms=stable` | Use this instead of `auto` if sound repeatedly cuts out during heavy action. The mixer reserves 170 ms for large writes, 210 ms for medium writes and 290 ms for small writes. Speech and effects can arrive later than the picture. |
 | `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
 
 When two streams play together, automatic mode keeps more audio ready so a late write on one stream is less likely to put it out of sync with the other. The mixer targets 130–165 ms during sustained overlap and can keep the full startup reserve if it runs less often. Short effects can join without making the first stream wait.
 
-Automatic mode limits playback speed adjustments to 0.1%. It can take several minutes to change the reserve, so voices can lag behind the picture. If a sudden stall exhausts the available audio, playback may pause briefly while the queue refills. Use `stable` to keep the larger reserve.
+Auto and Sync limit playback speed adjustments to 0.1%. To catch up after a backlog, a single stream can shorten long stretches of digital silence in 5 ms steps. The mixer checks both channels and leaves at least 100 ms of silence before the next sound. Auto can also release startup delay this way after five seconds of steady playback. Continuous music or background noise prevents this shortcut. If a sudden stall exhausts the available audio, playback may pause briefly while the queue refills. Use `stable` to keep the larger reserve.
 
 For a shorter delay from startup, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
-The local log at `/data/orbitals-ps5/logs/orbitals_ps5.log` includes audio counters alongside FPS. `primary_empty_run` is the longest streak of 5 ms mixer ticks with no new frames from an active primary stream despite space in the output queue. `retry_frames` counts primary frames recovered between ticks. `rebuffers` counts how often the primary queue finished fading out and had to refill. A game pause or a stream ending can also cause these events. The counters contain no recorded sound.
+The local log at `/data/orbitals-ps5/logs/orbitals_ps5.log` includes audio counters alongside FPS. `primary_empty_run` is the longest streak of 5 ms mixer ticks with no new frames from an active primary stream despite space in the output queue. `retry_frames` counts primary frames recovered between ticks. `rebuffers` counts how often the primary queue finished fading out and had to refill. A game pause or a stream ending can also cause these events. `mixer_ms` and `device_ms` show the primary mixer and device queue lengths at a recent worker tick. They exclude time spent generating the sound and any TV or receiver delay. The counters contain no recorded sound.
 
 ### Why Locked `30 FPS` + 2× Frame Generation (`60 FG2X`) Is Enforced
 
 - *Orbitals* is an Unreal Engine 5 title designed around a 30 FPS simulation rate on Switch 2.
 - Unlocking the UE5 simulation to `ue_fps=60` without Frame Generation pushes PS5's Zen 2 CPU past its single-thread budget during heavy gameplay and 2P split-screen, starving Wwise audio and dropping frames.
 - Keeping the simulation locked at **`ue_fps=30`** (`TARGET FPS (LOCKED)` in Control Deck) with native Vulkan **2× Optical-Flow Frame Generation (`ps5_framegen=1`)** targets **`60.0 FG2X` HDMI output** in both **1080p** and **1440p** (and experimental **`4K / 2160p`** at ~42–52 FG2X in heavy scenes).
+- When a real frame has already waited two display refreshes and at least two more frames are queued, the presenter skips optical flow for that frame. It restarts interpolation with fresh history after the backlog clears.
 - Resolution changes auto-save to `/data/orbitals-ps5/Orbitals.ini`; `540P–1080P` apply live, while **`1440P EXP (RESTART)`** / **`4K EXP (RESTART)`** take effect on restart (reflected immediately in both the **MINI** and **COMPACT** HUDs, with `*` while a restart is pending).
 
 ---

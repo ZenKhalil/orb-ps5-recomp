@@ -54,6 +54,8 @@ static unsigned events, previous_event, poll_us=5000, onset_zeros, faded;
 static unsigned skip_percent, skip_until, mid_buffer, jitter=8213;
 static u8 memory[131072];
 static int prefill, allow_retries;
+static FILE *tone;
+static int quiet_intro;
 static unsigned next_packet;
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
@@ -90,6 +92,12 @@ static void produce(void){
                Keep the negative marker baseline on its free channel. */
             float pair[]={.25f,secondary && secondary!=3 ? 0.f : -.25f};
             if(marker && sent+i>=marker && sent+i<marker+12000) pair[1]=.25f;
+            if(quiet_intro && sent+i<6*48000) pair[0]=pair[1]=0;
+            if(tone){
+                /* A voiced 200 Hz reference with repeated broadband attacks. */
+                pair[0]=.25f*sinf(6.28318530718f*((sent+i)%240)/240.f);
+                pair[1]=((sent+i)%960<8) ? -2.f : 0.f;
+            }
             memcpy(GP(stream.data+w*8),pair,sizeof pair);
             w=(w+1)%stream.cap;
         }
@@ -143,6 +151,8 @@ static void drain(void){
        (output_queue.rate<.99899 || output_queue.rate>1.00101)) exit(46);
     unsigned before=ring_avail();
     ring_drain(pcm,256);
+    if(tone && next_drain>=3000000000ull && next_drain<7000000000ull)
+        if(fwrite(pcm,sizeof pcm,1,tone)!=1) exit(94);
     if(marker) for(unsigned i=0;i<256;i++){
         if(!begin && pcm[2*i+1]>4096) begin=grains*256+i;
         if(begin && !end && pcm[2*i+1]<-4096) end=grains*256+i;
@@ -237,6 +247,29 @@ void plat_sleep_ns(i64 ns){
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"trim")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,12000)) return 95;
+        q->count=10000; q->head=11000; q->primed=1; q->envelope=1.f;
+        q->buffer_frames=q->auto_reserve=160*48;
+        q->phase=.75; q->rate=1;
+        for(int ch=0;ch<2;ch++){
+            unsigned at=2*((q->head+5039)%q->capacity)+ch;
+            q->pcm[at]=1e-8f;
+            audio_trim_excess_silence(q);
+            if(q->skipped) return 96;
+            q->pcm[at]=0;
+        }
+        q->stall_frames=10;
+        audio_trim_excess_silence(q);
+        if(q->skipped) return 97;
+        q->stall_frames=0;
+        for(int i=0;i<20;i++) audio_trim_excess_silence(q);
+        if(q->skipped!=7*240 || q->count!=8320 || q->head!=680 ||
+           q->phase!=.75 || q->rate!=1 || q->consumed!=q->skipped) return 98;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==3 && !strcmp(argv[1],"rescue")){
         SwrAudioQueue *q=&output_queue;
         if(!swr_aq_init(q,48000)) return 90;
@@ -589,6 +622,11 @@ int main(int argc,char **argv){
         swr_aq_free(&output_queue);
         return 0;
     }
+    quiet_intro=getenv("QUIET_INTRO")!=NULL;
+    if(getenv("TONE_FILE")){
+        tone=fopen(getenv("TONE_FILE"),"wb");
+        if(!tone) return 99;
+    }
     duration=argc>=8 ? atoi(argv[7]) : (argc>=5 ? 60 : 20);
     if(argc>=9) marker=atoi(argv[8]);
     if(argc>=10) secondary=atoi(argv[9]);
@@ -645,6 +683,11 @@ int main(int argc,char **argv){
     const char *resume=getenv("AUDIO_RESUME_SEED");
     if(resume) resume_seed=(unsigned)strtoul(resume,NULL,10);
     audio_output_worker(NULL);
+    if(buffer_mode==BUFFER_SYNC && packet && duration>=10){
+        unsigned mixer,device;
+        orbitals_audio_depth_ms(&mixer,&device);
+        if(!mixer || mixer>1000 || !device || device>50) return 101;
+    }
     if(resume_seed) return 87;
     if(stall_before_read && !injected) return 86;
     if(primary_handoff) return 83;
@@ -669,7 +712,9 @@ int main(int argc,char **argv){
     if(count_breaks) printf("%u %u ",breaks,max_step);
     if(skip_until) printf("%u ",mid_buffer);
     if(argc>=12) printf("%u %u %u %u ",begin, onset_zeros, output_queue.buffer_frames, faded);
-    if(packet && (stream.consumed!=duration*48000ull || output_queue.skipped ||
+    if(tone && fclose(tone)) return 100;
+    if(quiet_intro) printf("%llu ",(unsigned long long)output_queue.skipped);
+    if(packet && (stream.consumed!=duration*48000ull || (!quiet_intro && output_queue.skipped) ||
                   output_queue.consumed+output_queue.count!=output_queue.accepted ||
                   output_queue.accepted!=stream.consumed)) return 3;
     printf("%u %u %u %u %u %u %u\n",stalls,first_prime,missed,late_missed,
@@ -1752,3 +1797,54 @@ def test_audio_trace_requires_explicit_opt_in(device_clock, value):
 
 def test_audio_stats_separate_late_empty_and_blocked_ticks(device_clock):
     subprocess.run([device_clock, "stats"], check=True, timeout=5)
+
+
+def test_backlog_trim_checks_both_channels_across_wrap(device_clock):
+    subprocess.run([device_clock, "trim"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+def test_long_quiet_intro_releases_startup_lead(device_clock, packet):
+    marker = 7 * 48000
+    args = [0, 0, packet, 0, 7, 0, 12, marker, 0, 3, "auto", 2500]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10,
+                                  env={**os.environ, "QUIET_INTRO": "1"})
+    length, start, _, _, _, skipped, _, _, missed, short, *_ = map(int, raw.split())
+    assert skipped > 0 and skipped % 240 == 0
+    assert 0 < start - marker < 155 * 48
+    assert abs(length - 12000) <= 24
+    assert missed == short == 0
+
+
+@pytest.mark.parametrize("packet", [512, 768, 1024, 1536])
+@pytest.mark.parametrize("secondary", [2, 3])
+@pytest.mark.parametrize("worker,ppm,seed", [(35, 0, 101297), (27, 250, 733489070), (33, -500, 7)])
+def test_sync_with_repeated_stalls_and_mixer_retries(device_clock, packet, secondary, worker, ppm, seed):
+    marker = 15 * 48000 if secondary == 3 else 0
+    args = [worker, ppm, packet, 14, seed, 0, 24, marker, secondary, 3,
+            "sync", 2500, 0, 0, packet, 2, 1, 0, "retries"]
+    raw = subprocess.check_output([device_clock, *map(str, args)], text=True, timeout=10)
+    fields = list(map(int, raw.split()))
+    if marker:
+        assert abs(fields.pop(0) - 12000) <= 24
+    breaks, step, start, onset, depth, fades, _, _, missed, short, zeros, _, _ = fields
+    assert breaks == step == onset == fades == missed == short == zeros == 0
+    assert depth == 95 * 48
+    if marker:
+        assert 0 < start / (1 + ppm / 1e6) - marker <= 155 * 48
+
+
+@pytest.mark.parametrize("mode", ["auto", "sync"])
+@pytest.mark.parametrize("packet", [512, 1024, 1536])
+def test_pitch_through_mixer_limiter_and_device(device_clock, tmp_path, packet, mode):
+    path = tmp_path / "device.pcm"
+    args = [35, 0, packet, 14, 101297, 0, 12, 0, 3, 3,
+            mode, 2500, 0, 0, packet, 2, 1, 0, "retries"]
+    subprocess.run([device_clock, *map(str, args)], check=True, timeout=10,
+                   env={**os.environ, "TONE_FILE": str(path)})
+    pcm = memoryview(path.read_bytes()).cast("h")
+    voice = pcm[::2]
+    crossings = [i for i in range(1, len(voice)) if voice[i-1] <= 0 < voice[i]]
+    assert 799 <= len(crossings) <= 801
+    assert all(239 <= b - a <= 241 for a, b in zip(crossings, crossings[1:]))
+    assert 27000 < max(map(abs, pcm[1::2])) <= 29491
