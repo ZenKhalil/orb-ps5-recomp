@@ -41,7 +41,7 @@ enum { NFR=4, VK_NULL_HANDLE=0, VK_SUCCESS=0, VK_NOT_READY=1, VK_TIMEOUT=2,
        VK_SUBOPTIMAL_KHR=3, VK_ERROR_OUT_OF_DATE_KHR=-1, VK_ERROR_DEVICE_LOST=-4 };
 typedef int VkResult, VkDescriptorSet;
 typedef struct { int used; } frame_t;
-typedef struct { uint64_t serial, t_enq; double period; } pq_item;
+typedef struct { uint64_t serial, t_enq; double period; int backlogged; } pq_item;
 static struct {
     int stale, resize_seen, sc, fi, fg_pend_ds, fg_pend_hud;
     uint64_t acq_ns, fg_last_p1_ns, fg_last_enqueue_ns, fg_credit_ns;

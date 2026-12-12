@@ -26,7 +26,7 @@ def cadence(tmp_path_factory):
 #include <stdio.h>
 typedef int VkDescriptorSet;
 #define VK_NULL_HANDLE 0
-typedef struct { uint64_t serial, t_enq; double period; } pq_item;
+typedef struct { uint64_t serial, t_enq; double period; int backlogged; } pq_item;
 static struct {
     uint64_t fg_last_p1_ns, fg_last_enqueue_ns, fg_credit_ns;
     int stale;
@@ -46,6 +46,18 @@ static int record(const pq_item *it){
 
 int main(int argc, char **argv){
     hz=atoi(argv[1]);
+    if(argc==4){
+        uint64_t age=atoll(argv[2]);
+        pq_item item={1,1000000000ull,1./30,0};
+        for(int i=0;i<6;i++){
+            item.t_enq+=33333333;
+            now=item.t_enq+age;
+            item.backlogged=i==2 || i==3;
+            printf("%d ",record(&item));
+        }
+        printf("%d\n",copies);
+        return 0;
+    }
     if(argc==3){
         /* Three queued frames can leave the presenter 90 ms behind. */
         pq_item item={1,1000000000ull,33333333./1e9};
@@ -128,3 +140,12 @@ def test_hitch_invalidates_history_and_recovers(cadence, fps):
 def test_queued_source_hitch_starts_new_history(cadence, hz, gap, expected):
     result = subprocess.check_output([cadence, str(hz), str(gap)], text=True)
     assert tuple(map(int, result.split())) == (expected, 2)
+
+
+@pytest.mark.parametrize("hz", [60, 120])
+@pytest.mark.parametrize("late", [False, True])
+def test_skip_optical_flow_only_for_late_backlogged_frames(cadence, hz, late):
+    age = 2 * (1_000_000_000 // hz) - (0 if late else 1)
+    raw = subprocess.check_output([cadence, str(hz), str(age), "backlog"], text=True)
+    expected = [1, 2, 0, 0, 1, 2, 4] if late else [1, 2, 2, 2, 2, 2, 6]
+    assert list(map(int, raw.split())) == expected

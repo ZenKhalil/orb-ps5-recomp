@@ -2269,6 +2269,9 @@ free_stage:
             "    /* Budget one refresh for every real frame. Use enqueue time so a busy\n"
             "       presenter cannot mistake its own backpressure for a slower source. */\n"
             "    uint64_t fg_slot_ = fg_want_ ? 1000000000ull / fg_hz_ : 0;\n"
+            "    /* Prefer a real frame when two more are queued and this one has\n"
+            "       already waited two refreshes. Reseed after the backlog drains. */\n"
+            "    if (fg_want_ && it->backlogged && fg_now_ >= it->t_enq && fg_now_ - it->t_enq >= 2 * fg_slot_) fg_want_ = 0;\n"
             "    uint64_t fg_prev_ = g_p.fg_last_enqueue_ns;\n"
             "    /* Queued frames can hide an enqueue gap from the present clock.\n"
             "       Seed fresh history immediately instead of interpolating across it. */\n"
@@ -2331,6 +2334,13 @@ free_stage:
             "    vkCmdEndRendering(f->cb);",
             1,
         )
+        # Take the backlog snapshot while the queue lock still protects both cursors.
+        item = "uint64_t t_enq, frame;"
+        dequeue = "pq_item it = g_p.q[g_p.read % PQ]; uint64_t n = ++g_p.read;"
+        if text.count(item) != 1 or text.count(dequeue) != 1:
+            raise ValueError("Expected one present queue item and dequeue")
+        text = text.replace(item, item + " int backlogged;", 1)
+        text = text.replace(dequeue, dequeue + "\n        it.backlogged = g_p.in - n >= 2;", 1)
         # The game and splash both retry a stale swapchain once. A timed-out
         # acquisition returns the same status but does not need a rebuild.
         for old, new in (
