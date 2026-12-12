@@ -88,7 +88,16 @@ jobs:
           gh release download "$BASELINE" -p "$zip" -D inputs
           cd inputs
           echo "8c73348a961cc3ae41b4bfba3487769262dd6af752a616355aec09bf61ed8ebe  $zip" | sha256sum -c -
-          unzip -j "$zip" 'PS5 Orbitals Builder/project/wsl-rootfs.tar' 'PS5 Orbitals Builder/project/wsl-rootfs.tar.sha256' 'PS5 Orbitals Builder/project/wsl-rootfs-packages.txt' 'PS5 Orbitals Builder/project/ps5-kit-v1.tar.zst'
+          python - "$zip" <<'PYTHON'
+          import shutil
+          import sys
+          import zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for name in ("wsl-rootfs.tar", "wsl-rootfs.tar.sha256",
+                           "wsl-rootfs-packages.txt", "ps5-kit-v1.tar.zst"):
+                  with archive.open("PS5 Orbitals Builder/project/" + name) as src, open(name, "wb") as dst:
+                      shutil.copyfileobj(src, dst, length=1024 * 1024)
+          PYTHON
           rm "$zip"
       - name: Build and verify the Windows ZIP
         run: |
@@ -97,7 +106,7 @@ jobs:
           python scripts/make_windows_builder.py --rootfs inputs/wsl-rootfs.tar --rootfs-sha256 inputs/wsl-rootfs.tar.sha256 --package-manifest inputs/wsl-rootfs-packages.txt --sdk-archive inputs/ps5-kit-v1.tar.zst
           cd out
           sha256sum -c *.sha256
-          unzip -q *.zip -d smoke
+          python -m zipfile -e *.zip smoke
           cd 'smoke/PS5 Orbitals Builder'
           ./runtime/python.exe -c 'import os, builder; from PyQt6.QtWidgets import QApplication; assert builder.__version__ == os.environ["VERSION"]; app = QApplication(["preview", "-platform", "offscreen"])'
           ./runtime/python.exe -c 'import subprocess; subprocess.run(["./PS5 Orbitals Builder.exe", "--help"], check=True, timeout=30)'
