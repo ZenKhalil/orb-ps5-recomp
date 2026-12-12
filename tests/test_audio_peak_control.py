@@ -79,6 +79,9 @@ int main(int argc,char **argv){
         }
     }else if(mode==12){
         for(unsigned i=at;i<6400;i+=160) data[2*i+1]=-1.75f;
+    }else if(mode>=13){
+        /* An effect repeated every 10-25 ms over a steady reference. */
+        for(unsigned i=at;i<at+3601;i+=(mode-11)*240) data[2*i+1]=-2.f;
     }else if(mode>=5){
         /* A sustained loud mix followed by a louder, one-sided burst.
            Move the first onset inside and outside the lookahead window. */
@@ -219,3 +222,17 @@ def test_sustained_peaks_do_not_pin_the_limiter(peak_probe):
     assert max(left[first+160:first+1600]) < 8192
     assert max(left[first+4800:first+5280]) > 8192
     assert max(map(abs, pcm)) <= 29_491
+
+
+@pytest.mark.parametrize("spacing", [480, 720, 960, 1200])
+def test_spaced_effects_do_not_pump_between_hits(peak_probe, spacing):
+    mode = 11 + spacing // 240
+    pcm = capture(peak_probe, 239, mode=mode)
+    assert pcm == capture(peak_probe, 239, 17, mode)
+    first = 720 + 239 + 48
+    last = first + (3600 // spacing) * spacing
+    left = pcm[::2]
+    between = left[first + spacing:last + 1]
+    assert max(between) - min(between) <= 2
+    assert max(map(abs, pcm)) <= 29491
+    assert left[-1] > left[last] + 800

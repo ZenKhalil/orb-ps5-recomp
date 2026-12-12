@@ -13,6 +13,7 @@ typedef struct {
     double sum;
     float gain;
     unsigned cursor, filled, lowest, quiet, hold, burst, sustained;
+    unsigned peak_age, train_hold;
     int empty_window;
 } OrbitalsLimiter;
 
@@ -47,8 +48,17 @@ static inline void orbitals_limit(OrbitalsLimiter *s, const float *in, float *ou
                use a 60 ms release constant until 50 ms after the peak.
                A sustained but quieter signal must not renew the hold. */
             if (s->ceiling[at] < 1.f && s->ceiling[at] <= s->gain) {
+                /* A train of separate attacks can outlast the 5 ms hold.
+                   Match the measured spacing, capped at 25 ms. Count
+                   limiting peaks only, leaving sustained tones and
+                   isolated transients on the normal release curve. */
+                if (s->peak_age > 240 && s->peak_age <= 1200)
+                    s->train_hold = s->peak_age;
+                s->peak_age = 1;
                 if (s->hold || s->burst) s->burst = 2400;
                 s->hold = 240;
+            } else if (s->peak_age && s->peak_age <= 1200) {
+                ++s->peak_age;
             }
             /* A continuous overload needs the ordinary release. Repeated
                peaks must not hold the gain down indefinitely. */
@@ -57,7 +67,8 @@ static inline void orbitals_limit(OrbitalsLimiter *s, const float *in, float *ou
             int short_burst = s->burst && s->sustained < 4320;
             float release = s->quiet >= 4320 ? 1920.f : (short_burst ? 2880.f : 4800.f);
             float released = s->gain;
-            if (!s->hold || !short_burst) released += (1.f - s->gain) / release;
+            if (s->train_hold) --s->train_hold;
+            else if (!s->hold || !short_burst) released += (1.f - s->gain) / release;
             if (s->hold) --s->hold;
             if (s->burst) --s->burst;
             float attack = fmaxf(0.f, (float)(s->sum / ORBITALS_LOOKAHEAD));
