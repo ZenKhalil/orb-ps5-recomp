@@ -69,6 +69,7 @@ void plat_sleep_ns(i64 ns) { exit(90); } /* No polling for room on the mixer thr
 void orbitals_audio_ps5_close(void) {}
 int orbitals_audio_ps5_open(void) { return 1; }
 int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
+int orbitals_audio_ps5_defer(uint32_t minimum) { return 0; }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
 int orbitals_audio_ps5_write_bridge(const int16_t *p,uint32_t n) { abort(); }
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
