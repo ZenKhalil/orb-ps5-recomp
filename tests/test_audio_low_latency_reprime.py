@@ -22,6 +22,7 @@ def burst_probe(tmp_path_factory):
 #include <stdio.h>
 #include "audio_queue.h"
 static SwrAudioQueue output_queue;
+static uint64_t audio_small_writer;
 #define pm_lock(x) ((void)0)
 #define pm_unlock(x) ((void)0)
 #include "mode.inc"
