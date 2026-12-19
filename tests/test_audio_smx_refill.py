@@ -58,7 +58,7 @@ void orbitals_audio_note_backlog(unsigned frames) {}
 void orbitals_audio_note_retry_poll(void) {}
 void orbitals_audio_note_retry(void) { abort(); }
 void orbitals_audio_note_offer(void) { abort(); }
-void orbitals_audio_note_writer(void) { abort(); }
+void orbitals_audio_note_writer(unsigned packet) { (void)packet; abort(); }
 unsigned orbitals_audio_room(const void *o, unsigned n) { abort(); }
 void orbitals_audio_submit_source(const void *o, const float *p, unsigned n, u64 end) { abort(); }
 

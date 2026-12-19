@@ -608,6 +608,7 @@ g_logf=fopen(p,"w");
         "  if(on && output_queue.buffer_frames && !output_queue.catchup_margin && !output_queue.primed)\n"
         "    output_queue.waiting=0;\n"
         "  if(!on) output_queue.auto_reserve=output_queue.steady_ticks=output_queue.paired_ticks=0;\n"
+        "  __atomic_store_n(&audio_small_writer,0,__ATOMIC_RELAXED);\n"
         "  output_queue.catchup_margin=on ? 480u : 0u;\n"
         "  if(on && output_queue.buffer_frames)\n"
         "    output_queue.prime=output_queue.prime_timeout=output_queue.buffer_frames;",
@@ -634,7 +635,7 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_note_retry_poll(void);\n"
         "void orbitals_audio_note_retry(void);\n"
         "void orbitals_audio_note_offer(void);\n"
-        "void orbitals_audio_note_writer(void);\n"
+        "void orbitals_audio_note_writer(unsigned packet);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -1015,9 +1016,14 @@ static int requested_dialogue=1;
 static int audio_fast_poll;
 static unsigned paired_floor;
 static unsigned audio_extra_writes, audio_writer_returns;
-static u64 audio_last_writer;
-void orbitals_audio_note_writer(void){
-  __atomic_store_n(&audio_last_writer,plat_ns(),__ATOMIC_RELAXED);
+static u64 audio_last_writer, audio_small_writer;
+void orbitals_audio_note_writer(unsigned packet){
+  u64 now=plat_ns();
+  __atomic_store_n(&audio_last_writer,now,__ATOMIC_RELAXED);
+  /* Two matching writes establish the packet size. A prefilled ring
+     or a single short tail is not enough to reclassify the stream. */
+  int small=packet>2*SWR_AUDIO_FRAMES && packet<640;
+  __atomic_store_n(&audio_small_writer,small ? now : 0,__ATOMIC_RELAXED);
 }
 void orbitals_audio_note_offer(void){
   __atomic_fetch_add(&audio_writer_returns,1,__ATOMIC_RELAXED);
@@ -1101,6 +1107,16 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
   pm_unlock(&queue_lock);
 }
 
+/* Allow a 130 ms producer gap plus one mixer tick without repeatedly
+   restoring the 290 ms small-ring startup target. Keep the original
+   classification for missed-deadline recovery. */
+enum { ORBITALS_WRITER_RESERVE = 135*48 };
+static int audio_small_writer_active(const SwrAudioQueue* q){
+  if(buffer_mode!=BUFFER_AUTO || q->auto_reserve<=210u*48) return 0;
+  u64 writer=__atomic_load_n(&audio_small_writer,__ATOMIC_RELAXED);
+  return writer && plat_ns()<writer+150000000ull;
+}
+
 /* Only the worker may retire surplus silence, never a speculative device
    write. Leave at least 100 ms of uninterrupted silence before the next
    sound and do not change the relative time of independent sources. */
@@ -1112,7 +1128,7 @@ static void audio_trim_excess_silence(SwrAudioQueue* q){
   /* During clean single-stream playback, pay down the startup reserve
      in silent blocks instead of spending minutes correcting clock drift.
      After a stall, trim only a backlog above the restored target. */
-  int steady=buffer_mode==BUFFER_AUTO && q->steady_ticks>=1000 &&
+  int steady=buffer_mode==BUFFER_AUTO && q->steady_ticks>=1000 && !audio_small_writer_active(q) &&
              q->buffer_frames>=quiet+block && q->count+2*block>=q->buffer_frames;
   if(!steady && q->count<q->buffer_frames+3*block) return;
   unsigned pos=q->head;
@@ -1156,6 +1172,7 @@ static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
     if(target<floor && (primary_only || q->paired_ticks>=200)) target=floor;
     else if(target>floor) --target;
   }
+  if(primary_only && audio_small_writer_active(q)) target=ORBITALS_WRITER_RESERVE;
   if(target!=q->buffer_frames){
     __atomic_store_n(&q->buffer_frames,target,__ATOMIC_RELAXED);
     q->prime=q->prime_timeout=target;
@@ -2131,7 +2148,7 @@ int orbitals_smx_offer(uintptr_t event){
   if(s && !s->next && s->opened && !s->separate && (uintptr_t)s->data_ev==event &&
      s->rate==48000 && orbitals_audio_buffered()){
     s->wait_writer=1;
-    orbitals_audio_note_writer();
+    orbitals_audio_note_writer(s->retry_packet);
     u64 now=guest_ns();
     if(smx_small_debt(s) && now<=s->refill_until && now<=g_smx_deadline+100000000ull){
       u64 before=s->consumed;

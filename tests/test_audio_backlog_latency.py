@@ -32,6 +32,7 @@ def test_audio_backlog_latency(tmp_path):
 #include "audio_queue.h"
 
 static SwrAudioQueue output_queue;
+static uint64_t audio_small_writer;
 
 #define pm_lock(x) ((void)0)
 #define pm_unlock(x) ((void)0)
@@ -43,7 +44,9 @@ static unsigned simulate(int legacy, int jitter){
 
     assert(swr_aq_init(q,48000));
 
+    audio_small_writer=1;
     swr_audio_set_low_latency(1);
+    assert(!audio_small_writer);
 
     assert(q->reserve==1440);
     assert(q->prime==960);

@@ -633,6 +633,49 @@ int main(int argc,char **argv){
         stream.wait_writer=0;
         return smx_history(&stream)!=SMX_QUEUE_TICKS;
     }
+    if(argc==2 && !strcmp(argv[1],"writer-reserve")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 122;
+        now=1000000000;
+        q->buffer_frames=requested_buffer;
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(512);
+        if(q->auto_reserve!=290*48) return 123;
+        const unsigned packets[]={0,240,480,481,512,639,640,1024};
+        for(unsigned i=0;i<sizeof packets/sizeof packets[0];i++){
+            orbitals_audio_note_writer(packets[i]);
+            audio_adjust_reserve(q,5000000,1);
+            unsigned want=(i>=3 && i<=5 ? 135 : 290)*48;
+            if(q->buffer_frames!=want || q->prime!=want || q->prime_timeout!=want) return 124;
+        }
+        orbitals_audio_note_writer(512);
+        audio_adjust_reserve(q,5000000,0);
+        if(q->buffer_frames!=290*48) return 125;
+        now+=149999999;
+        audio_adjust_reserve(q,5000000,1);
+        if(q->buffer_frames!=135*48) return 126;
+        q->envelope=1.f; q->primed=1; q->steady_ticks=1000; q->count=q->buffer_frames;
+        audio_trim_excess_silence(q);
+        if(q->skipped || q->count!=135*48) return 127;
+        ++now;
+        audio_adjust_reserve(q,20000000,1);
+        if(q->buffer_frames!=290*48) return 128;
+        orbitals_audio_note_writer(512);
+        swr_audio_set_low_latency(0);
+        swr_audio_set_low_latency(1);
+        orbitals_audio_size_buffer(512);
+        if(audio_small_writer_active(q)) return 129;
+        orbitals_audio_note_writer(512);
+        buffer_mode=BUFFER_SYNC;
+        orbitals_audio_size_buffer(512);
+        audio_adjust_reserve(q,20000000,1);
+        if(q->buffer_frames!=ORBITALS_SYNC_BUFFER) return 130;
+        buffer_mode=BUFFER_AUTO;
+        orbitals_audio_size_buffer(640);
+        if(audio_small_writer_active(q)) return 131;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"writer-handoff")){
         if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 110;
         uintptr_t token=(uintptr_t)&data_ready;
@@ -2055,8 +2098,8 @@ def test_event_writer_under_action_load(device_clock, cost_us, drift):
     assert offered and empty and retry
     assert restarts == breaks == step == onset == fades == missed == short == zeros == 0
     assert abs(length - 12000) <= 12
-    assert depth <= 290 * 48
-    assert 0 < start / (1 + drift / 1e6) - marker < 355 * 48
+    assert depth == 135 * 48
+    assert 0 < start / (1 + drift / 1e6) - marker < 205 * 48
 
 
 @pytest.mark.parametrize("cost_us", [9750, 10200, 10600])
@@ -2083,20 +2126,26 @@ def test_center_pitch_and_effect_peaks_during_writer_handoffs(device_clock, tmp_
     assert all(4794 <= b - a <= 4806 for a, b in zip(attacks, attacks[1:]))
 
 
-@pytest.mark.parametrize("offset_us,late_us", [(35000, 34000), (45000, 21000)])
+def test_auto_reserve_tracks_only_recent_small_event_writers(device_clock):
+    subprocess.run([device_clock, "writer-reserve"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("dry_ticks,offset_us,late_us", [
+    (19, 35000, 34000), (19, 45000, 21000),
+    (26, 105000, 35000), (26, 125000, 35000),
+])
 @pytest.mark.parametrize("cost_us", [9750, 10200, 10600])
-def test_late_wake_during_a_long_writer_pause(device_clock, cost_us, offset_us, late_us):
-    # Let Auto settle before a 95 ms supply pause. The delay starts partway
+def test_late_wake_during_a_long_writer_pause(device_clock, cost_us, dry_ticks, offset_us, late_us):
+    # Let Auto settle before a 95 or 130 ms supply pause. The delay starts partway
     # through the pause, when the device has already spent some of its lead.
     args = [0, 0, 512, 1, 7, 0, 360, 180 * 48000, 0, 3, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
     env = dict(os.environ, PACKET_US=str(cost_us), TIMING_BINS="1",
                WAKE_OFFSET_US=str(offset_us), REPORT_AUDIO_REPAIR="1")
     raw = subprocess.check_output(
         [device_clock, *map(str, args)], text=True, timeout=30, env=env,
-        input="0 0\n" * 70 + f"19 {late_us}\n",
+        input="0 0\n" * 70 + f"{dry_ticks} {late_us}\n",
     )
     offered, restarts, _, _, repair, length, breaks, step, _, _, _, fades, _, _, missed, short, *_ = map(int, raw.split())
-    assert offered and restarts == breaks == 1
-    assert repair == missed == short == 0
-    assert step <= 35 and 0 < fades <= 110 * 48
+    assert offered
+    assert restarts == breaks == repair == missed == short == step == fades == 0
     assert abs(length - 12000) <= 12
