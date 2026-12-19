@@ -678,6 +678,29 @@ int main(int argc,char **argv){
         swr_aq_free(q);
         return 0;
     }
+    if(argc==2 && !strcmp(argv[1],"input-stats")){
+        float pcm[512*2]={0};
+        u64 gap,writes,busy;
+        u32 size,capacity;
+        stream.cap=513;
+        packet=512;
+        worker_running=1;
+        output_queue.buffer_frames=4800;
+        publish_packet();
+        if(smx_pull_timed(&stream,pcm,240,5000000)!=240 ||
+           smx_pull_timed(&stream,pcm,272,10000000)!=272) return 130;
+        orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
+        if(gap || writes!=1 || busy || size || capacity!=512) return 131;
+        publish_packet();
+        if(smx_pull_timed(&stream,pcm,512,135000000)!=512) return 132;
+        stream.separate=1;
+        publish_packet();
+        if(smx_pull_timed(&stream,pcm,512,335000000)!=512) return 133;
+        orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
+        if(gap!=130000000 || writes!=1 || busy || size!=512 || capacity!=512) return 134;
+        orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
+        return gap || writes || busy || size || capacity;
+    }
     if(argc==2 && !strcmp(argv[1],"writer-handoff")){
         if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 110;
         uintptr_t token=(uintptr_t)&data_ready;
@@ -698,6 +721,10 @@ int main(int argc,char **argv){
         pthread_mutex_unlock(&g_smx_lk.l);
         stream.opened=0;
         if(orbitals_smx_offer(token)) return 113;
+        u64 gap,writes,busy;
+        u32 size,capacity;
+        orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
+        if(busy!=1 || writes) return 135;
         stream.opened=1;
         stream.refill_until--;
         if(orbitals_smx_offer(token)) return 114;
@@ -2200,3 +2227,7 @@ def test_writer_restart_survives_a_slow_device_clock(device_clock):
     assert restarts <= 1 and breaks <= 1 and step <= 40 and fades <= 105 * 48
     assert repair == missed == short == 0
     assert abs(length - 12000) <= 12
+
+
+def test_input_stats_count_new_primary_writes_across_reporting_intervals(device_clock):
+    subprocess.run([device_clock, "input-stats"], check=True, timeout=5)

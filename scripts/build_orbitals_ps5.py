@@ -1917,6 +1917,33 @@ static u32 svc_unmap_memory(u64 dst, u64 src, u64 size){
 enum { SMX_BURST_TICKS=3, SMX_SYNC_TICKS=11, SMX_QUEUE_TICKS=20, SMX_PACKET_MAX=1536 };
 enum SmxMode { SMX_SHARED, SMX_SYNC, SMX_BUFFERED };
 
+/* Time changes of the primary write cursor, not reads of the same
+   packet. Use the existing mixer clock. A delayed poll can also delay
+   observation, so report mixer lateness alongside the longest gap. */
+static u64 smx_input_gap, smx_writes, smx_busy_offers;
+static u32 smx_packet, smx_capacity;
+void orbitals_take_input_stats(u64* gap,u64* writes,u64* busy,u32* packet,u32* capacity){
+  *gap=__atomic_exchange_n(&smx_input_gap,0,__ATOMIC_RELAXED);
+  *writes=__atomic_exchange_n(&smx_writes,0,__ATOMIC_RELAXED);
+  *busy=__atomic_exchange_n(&smx_busy_offers,0,__ATOMIC_RELAXED);
+  *packet=__atomic_exchange_n(&smx_packet,0,__ATOMIC_RELAXED);
+  *capacity=__atomic_exchange_n(&smx_capacity,0,__ATOMIC_RELAXED);
+}
+static u32 smx_pull_timed(SmxStream* s,float* mix,u32 frames,u64 now){
+  u64 before=s->observed_end;
+  u32 got=smx_pull(s,mix,frames);
+  if(!s->separate && s->observed_end>before){
+    u64 last=s->last_input_ns;
+    if(last && now>last && now-last>__atomic_load_n(&smx_input_gap,__ATOMIC_RELAXED))
+      __atomic_store_n(&smx_input_gap,now-last,__ATOMIC_RELAXED);
+    s->last_input_ns=now;
+    __atomic_fetch_add(&smx_writes,1,__ATOMIC_RELAXED);
+    __atomic_store_n(&smx_packet,s->retry_packet,__ATOMIC_RELAXED);
+    __atomic_store_n(&smx_capacity,s->cap-1,__ATOMIC_RELAXED);
+  }
+  return got;
+}
+
 static u64 smx_available_output(const SmxStream* s, u32 filled){
   if(!s->rate || s->rate==48000 || s->rate>192000) return filled;
   filled+=s->held;
@@ -1992,7 +2019,7 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 no
   }
   /* A full output queue is a missed tick too. Don't move the guest cursor
      until space returns, and account for the missed time exactly once. */
-  u32 got=room<frames ? 0 : smx_pull(s,mix,requested);
+  u32 got=room<frames ? 0 : smx_pull_timed(s,mix,requested,now);
   if(room>=frames && got<(u64)frames+s->late_frames) smx_release_tail(s);
   if(mode!=SMX_SHARED){
     if(got>frames) s->late_frames-=got-frames;
@@ -2107,7 +2134,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     if(n>SMX_PACKET_MAX) n=SMX_PACKET_MAX;
     if(!n) continue;
     float pcm[SMX_PACKET_MAX*2]={0};
-    u32 got=smx_pull(s,pcm,n);
+    u32 got=smx_pull_timed(s,pcm,n,now);
     if(!got) continue;
     s->late_frames-=got;
     s->refill_until=(now>end ? now : end)+smx_history(s)*5000000ull;
@@ -2147,7 +2174,11 @@ static int smx_retry_small(void){
    without advancing the mixer deadline or taking a future tick. */
 int orbitals_smx_offer(uintptr_t event){
   extern u64 guest_ns(void);
-  if(!event || !orbitals_audio_threaded() || pthread_mutex_trylock(&g_smx_lk.l)) return 0;
+  if(!event || !orbitals_audio_threaded()) return 0;
+  if(pthread_mutex_trylock(&g_smx_lk.l)){
+    __atomic_fetch_add(&smx_busy_offers,1,__ATOMIC_RELAXED);
+    return 0;
+  }
   SmxStream* s=g_smx;
   int delivered=0;
   if(s && !s->next && s->opened && !s->separate && (uintptr_t)s->data_ev==event &&
@@ -2268,7 +2299,7 @@ int orbitals_smx_offer(uintptr_t event){
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
-        "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run; int wait_writer;"
+        "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run, last_input_ns; int wait_writer;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -2411,7 +2442,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
         "\n      s->packet_frames=s->sized_frames=s->previous_write=s->retry_packet=0;"
-        "\n      s->observed_end=s->empty_run=0; s->wait_writer=0;"
+        "\n      s->observed_end=s->empty_run=s->last_input_ns=0; s->wait_writer=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

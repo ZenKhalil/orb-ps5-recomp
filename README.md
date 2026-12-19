@@ -41,13 +41,17 @@ For the balance between voices, music and effects, use the game's volume setting
 
 After updating the Builder, rebuild and install the new package. Open `/data/orbitals-ps5/Orbitals.log` and check the `release ps5-builder-...` line near the top to verify which Builder produced the running executable. Source builds without a preview version report `ps5-source`.
 
-The PS5 writes timing counters alongside FPS in `/data/orbitals-ps5/logs/orbitals_ps5.log`. Use the last boot section. These counters contain no recorded sound.
+The PS5 writes timing counters alongside FPS in `/data/orbitals-ps5/logs/orbitals_ps5.log`. Use the last boot section. These counters contain no recorded sound. Peaks on the same line can occur at different times during the reporting interval.
 
 | Field | What it measures |
 |---|---|
 | `primary_frames`, `interval_ms` | Frames submitted by the primary mixer during the reporting interval. Continuous playback at 48 kHz needs about 48 frames per millisecond on average. A pause or an ending stream also reduces this count. |
 | `retry_frames`, `offer_frames` | Frames recovered between mixer ticks. The second count is the portion picked up when the game waits for its next audio event. |
 | `primary_empty_run`, `rebuffers` | Longest run of empty 5 ms primary mixer ticks with space available, and number of times playback faded out and had to refill. |
+| `input_gap_us`, `cursor_updates` | Longest gap between observed advances of the primary 48 kHz write cursor and number of advances seen. The gap appears when writing resumes. A late mixer poll can inflate it, so compare with `mix_late_us`. |
+| `packet_frames`, `ring_frames` | Most recently confirmed write size and ring capacity observed in this interval. Zero can mean no recent observation. |
+| `busy_offers` | Times the game tried to hand off audio while the mixer lock was busy. The next poll can still collect that audio. |
+| `codec_tasks`, `codec_batch_us` | Tasks in completed hardware codec batches and longest successful batch time, including the wait for the manager lock. Some game audio uses other paths. |
 | `worker_late_us`, `wake_late_us` | Peak worker deadline overrun and peak oversleep. The former can include deliberate waits for more samples. |
 | `mixer_ms`, `device_ms` | Recent queue depths. These exclude time spent generating sound and any TV or receiver delay. |
 
