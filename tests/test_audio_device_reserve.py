@@ -614,8 +614,8 @@ int main(int argc,char **argv){
         return 0;
     }
     if(argc==3 && !strcmp(argv[1],"expiry")){
-        /* An active event writer resumes within the observed 130 ms
-           drought. A true pause and an unrelated stream still expire. */
+        /* Keep credit across the recorded 130 ms gap and a 190 ms stress
+           pause. Check expiry and the separate larger packet limit. */
         stream.cap=513;
         stream.retry_packet=packet=512;
         stream.consumed=48000;
@@ -625,11 +625,13 @@ int main(int argc,char **argv){
         publish_packet();
         u64 at=5000000;
         if(smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536)!=240 ||
-           stream.refill_until!=at+150000000) return 119;
+           stream.refill_until!=at+200000000) return 119;
         stream.late_frames=512;
         at+=strtoull(argv[2],NULL,10);
         unsigned got=smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536);
-        if(got!=(at>155000000 ? 240 : 272)) return 120;
+        if(got!=(at>205000000 ? 240 : 272)) return 120;
+        stream.retry_packet=640;
+        if(smx_history(&stream)!=30) return 129;
         stream.wait_writer=0;
         return smx_history(&stream)!=SMX_QUEUE_TICKS;
     }
@@ -645,7 +647,7 @@ int main(int argc,char **argv){
         for(unsigned i=0;i<sizeof packets/sizeof packets[0];i++){
             orbitals_audio_note_writer(packets[i]);
             audio_adjust_reserve(q,5000000,1);
-            unsigned want=(i>=3 && i<=5 ? 135 : 290)*48;
+            unsigned want=(i>=3 && i<=5 ? 100 : 290)*48;
             if(q->buffer_frames!=want || q->prime!=want || q->prime_timeout!=want) return 124;
         }
         orbitals_audio_note_writer(512);
@@ -653,10 +655,10 @@ int main(int argc,char **argv){
         if(q->buffer_frames!=290*48) return 125;
         now+=149999999;
         audio_adjust_reserve(q,5000000,1);
-        if(q->buffer_frames!=135*48) return 126;
+        if(q->buffer_frames!=100*48) return 126;
         q->envelope=1.f; q->primed=1; q->steady_ticks=1000; q->count=q->buffer_frames;
         audio_trim_excess_silence(q);
-        if(q->skipped || q->count!=135*48) return 127;
+        if(q->skipped || q->count!=100*48) return 127;
         ++now;
         audio_adjust_reserve(q,20000000,1);
         if(q->buffer_frames!=290*48) return 128;
@@ -2072,7 +2074,7 @@ def test_wait_handoff_obeys_debt_deadline_and_stream_ownership(device_clock):
     subprocess.run([device_clock, "writer-handoff"], check=True, timeout=5)
 
 
-@pytest.mark.parametrize("delay_ns", [130000000, 150000000, 150000001])
+@pytest.mark.parametrize("delay_ns", [130000000, 150000000, 150000001, 190000000, 200000000, 200000001])
 def test_writer_credit_handles_a_long_dry_run_and_expires(device_clock, delay_ns):
     subprocess.run([device_clock, "expiry", str(delay_ns)], check=True, timeout=5)
 
@@ -2098,8 +2100,8 @@ def test_event_writer_under_action_load(device_clock, cost_us, drift):
     assert offered and empty and retry
     assert restarts == breaks == step == onset == fades == missed == short == zeros == 0
     assert abs(length - 12000) <= 12
-    assert depth == 135 * 48
-    assert 0 < start / (1 + drift / 1e6) - marker < 205 * 48
+    assert depth == 100 * 48
+    assert 0 < start / (1 + drift / 1e6) - marker < 170 * 48
 
 
 @pytest.mark.parametrize("cost_us", [9750, 10200, 10600])
@@ -2148,4 +2150,53 @@ def test_late_wake_during_a_long_writer_pause(device_clock, cost_us, dry_ticks, 
     offered, restarts, _, _, repair, length, breaks, step, _, _, _, fades, _, _, missed, short, *_ = map(int, raw.split())
     assert offered
     assert restarts == breaks == repair == missed == short == step == fades == 0
+    assert abs(length - 12000) <= 12
+
+
+@pytest.mark.parametrize("cost_us", [9750, 10200, 10500, 10600])
+@pytest.mark.parametrize("mode,dry_ticks,offset_us,late_us", [
+    ("auto", 0, 0, 190000), ("stable", 0, 0, 190000),
+    ("auto", 38, 135000, 34000), ("auto", 38, 145000, 21000),
+    ("stable", 38, 135000, 34000), ("stable", 38, 145000, 21000),
+    ("stable", 38, 135000, 190000),
+])
+def test_worker_and_writer_interruptions(device_clock, cost_us, mode, dry_ticks, offset_us, late_us):
+    # The worker can be asleep while the producer still supplies PCM.
+    # A missing producer instead spends both the mixer and device reserves.
+    args = [0, 0, 512, 1, 7, 0, 360, 180 * 48000, 0, 3, mode, 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost_us), TIMING_BINS="1",
+               WAKE_OFFSET_US=str(offset_us), REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=30, env=env,
+        input="0 0\n" * 70 + f"{dry_ticks} {late_us}\n",
+    )
+    offered, restarts, _, _, repair, length, breaks, step, _, _, _, fades, _, _, missed, short, zeros, *_ = map(int, raw.split())
+    # With a fast producer and no supply gap, the regular mixer can
+    # consume every packet without needing the event callback.
+    if dry_ticks:
+        assert offered
+    assert abs(length - 12000) <= 12
+    assert missed == short == 0
+    if mode == "auto" and dry_ticks:
+        # Auto cannot play 190 ms from a shorter queue. Bound the fade,
+        # check the ramp and reject a second dip as the stream recovers.
+        assert restarts <= 1 and breaks <= 1 and step <= 40
+        assert fades <= 110 * 48 and zeros <= 100 * 48 and repair <= 27 * 48
+    else:
+        assert restarts == breaks == step == repair == fades == zeros == 0
+
+
+def test_writer_restart_survives_a_slow_device_clock(device_clock):
+    # A worker waking 195 ms into the stall used to restart on a single
+    # packet, drain it and fade a second time before the next delivery.
+    args = [0, -500, 512, 1, 7, 0, 64, 32 * 48000, 0, 2, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US="9750", TIMING_BINS="1", WAKE_OFFSET_US="160000",
+               REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=15, env=env,
+        input="0 0\n" * 11 + "38 35000\n",
+    )
+    _, restarts, _, _, repair, length, breaks, step, _, _, _, fades, _, _, missed, short, *_ = map(int, raw.split())
+    assert restarts <= 1 and breaks <= 1 and step <= 40 and fades <= 105 * 48
+    assert repair == missed == short == 0
     assert abs(length - 12000) <= 12

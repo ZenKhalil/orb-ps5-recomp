@@ -684,7 +684,7 @@ static void audio_output_worker(void* unused){""",
     if(buffered && primary_only && host_ready && !priming){
       pm_lock(&queue_lock);
       unsigned available=orbitals_audio_ps5_pcm_frames();
-      if(output_queue.auto_reserve && available>=7u*ORB_AUDIO_GRAIN){
+      if((output_queue.auto_reserve || buffer_mode==BUFFER_STABLE) && available>=7u*ORB_AUDIO_GRAIN){
         handoff_depth=available;
         primary_handoff=HANDOFF_RESERVE;
       }
@@ -746,7 +746,9 @@ static void audio_output_worker(void* unused){""",
                     (large || (fast && output_queue.auto_reserve<=170u*48) ||
                      (drained_bridge && !fast && output_queue.auto_reserve>210u*48 &&
                       real>=ORB_AUDIO_GRAIN));
-      int extend=bridge || returning ||
+      /* A confirmed writer can finish the block on its next event.
+         Spend the last full device read before starting a fade. */
+      int extend=bridge || returning || (solo && audio_small_writer_active(&output_queue)) ||
                  (solo && (recovery==RECOVERY_LATE || recovery==RECOVERY_PARTIAL || recovery==RECOVERY_TIMED));
       unsigned minimum=bridge ? ORB_AUDIO_BRIDGE : (extend ? 1u : 2u)*ORB_AUDIO_GRAIN;
       /* The poll can finish a partial block while the worker is asleep.
@@ -849,13 +851,16 @@ static void audio_output_worker(void* unused){""",
     if(buffer_mode==BUFFER_SYNC && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
       output_queue.start_limit=3*SWR_AUDIO_FRAMES;
     if(primary_only) audio_trim_excess_silence(&output_queue);
-    /* When the writer itself has delivered two packets after a fade,
-       it need not wait through another half startup buffer. Require
-       30 ms of actual samples before resuming the primary stream. */
+    /* An established small writer can resume after a fresh delivery
+       and three complete mixer ticks. Other writers still need two
+       deliveries and 30 ms of real audio after a fade. */
     if(!playing && primary_only && buffer_mode==BUFFER_AUTO && output_queue.auto_reserve &&
-       output_queue.start_limit && output_queue.count>=6*SWR_AUDIO_FRAMES &&
-       __atomic_load_n(&audio_writer_returns,__ATOMIC_RELAXED)-offer_mark>=2u)
-      output_queue.start_limit=1;
+       output_queue.start_limit){
+      unsigned delivered=__atomic_load_n(&audio_writer_returns,__ATOMIC_RELAXED)-offer_mark;
+      if((delivered>=2 && output_queue.count>=6*SWR_AUDIO_FRAMES) ||
+         (delivered && output_queue.count>=3*SWR_AUDIO_FRAMES && audio_small_writer_active(&output_queue)))
+        output_queue.start_limit=1;
+    }
     /* Small writes need proof of catch-up. A fast clock can lose the
        extra read slots immediately after a successful delivery. */
     if(!playing && primary_only && output_queue.auto_reserve && output_queue.start_limit &&
@@ -1107,10 +1112,9 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
   pm_unlock(&queue_lock);
 }
 
-/* Allow a 130 ms producer gap plus one mixer tick without repeatedly
-   restoring the 290 ms small-ring startup target. Keep the original
-   classification for missed-deadline recovery. */
-enum { ORBITALS_WRITER_RESERVE = 135*48 };
+/* The device holds about 40 ms of PCM in addition to this reserve.
+   Keep the small-ring classification for missed-deadline recovery. */
+enum { ORBITALS_WRITER_RESERVE = 100*48 };
 static int audio_small_writer_active(const SwrAudioQueue* q){
   if(buffer_mode!=BUFFER_AUTO || q->auto_reserve<=210u*48) return 0;
   u64 writer=__atomic_load_n(&audio_small_writer,__ATOMIC_RELAXED);
@@ -1192,7 +1196,8 @@ static void audio_refill_primary(int poll){
      and source availability before each write and bound time under lock. */
   for(unsigned i=0;i<6;++i){
     SwrAudioQueue* q=&output_queue;
-    if(!q->primed || !q->auto_reserve || q->envelope!=1.f || q->count<=1 ||
+    if(!q->primed || (!q->auto_reserve && buffer_mode!=BUFFER_STABLE) ||
+       q->envelope!=1.f || q->count<=1 ||
        secondary_active() || !host_ready || audio_stopping()) return;
     /* A normal 0.5 ms sleep can cross a device read. Two completed reads
        indicate a late worker. Small writes refill more slowly, so wait for
@@ -1943,12 +1948,12 @@ static void smx_release_tail(SmxStream* s){
   s->consumed+=left;
 }
 
-/* The primary event writer can go quiet for 26 ticks in combat.
-   Keep the missed-frame credit for 150 ms on that path. No samples
-   are queued in advance and a longer pause still resets the debt. */
+/* Give an established small writer 200 ms to repay missed frames.
+   This bounds the age of the credit without queuing extra samples. */
 static u32 smx_history(const SmxStream* s){
-  return s->wait_writer && s->consumed>=48000 && s->retry_packet>2*SWR_AUDIO_FRAMES &&
-         s->retry_packet<=SMX_PACKET_MAX ? 30u : SMX_QUEUE_TICKS;
+  if(!s->wait_writer || s->consumed<48000 || s->retry_packet<=2*SWR_AUDIO_FRAMES ||
+     s->retry_packet>SMX_PACKET_MAX) return SMX_QUEUE_TICKS;
+  return s->retry_packet<640 ? 40u : 30u;
 }
 
 static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 now,
