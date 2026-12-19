@@ -205,9 +205,44 @@ static inline uint32_t hwcm_finalize(
     return 0;
 }
 
-static inline uint32_t hwcm_execute(
+static inline HwcCompletion hwcm_decode_one(
+    HwcManager *m,const HwcTask *t,HwcClock clock_ns,void *context)
+{
+    uint8_t *input=hwcm_input(m,t->io);
+
+    int16_t *output=(int16_t *)(
+        input+m->layout.input_stride);
+
+    uint32_t output_bytes=0;
+
+    uint64_t start=clock_ns?clock_ns(context):0;
+
+    uint32_t result=hwc_decode(
+        &m->instances[t->instance],
+        input,t->input_bytes,
+        output,m->layout.output_stride,
+        t->reset,&output_bytes);
+
+    uint64_t end=clock_ns?clock_ns(context):start;
+
+    int64_t duration=end>=start &&
+        end-start<=INT64_MAX
+        ? (int64_t)(end-start) : 0;
+
+    return hwc_completion(t,result,output_bytes,duration);
+}
+
+/* The caller owns publication and notifications. A helper may only
+   process a disjoint suffix of a previously validated batch. */
+typedef struct {
+    HwcCompletion *(*start)(void *,HwcManager *,const HwcTask *,size_t,HwcClock,void *);
+    void (*finish)(void *);
+    void *state;
+} HwcParallel;
+
+static inline uint32_t hwcm_run(
     HwcManager *m,const HwcTask *tasks,size_t count,
-    HwcNotify notify,HwcClock clock_ns,void *context)
+    HwcNotify notify,HwcClock clock_ns,void *context, HwcParallel *parallel)
 {
     uint32_t rc=hwcm_reclaim(m);
     if(rc) return rc;
@@ -239,34 +274,17 @@ static inline uint32_t hwcm_execute(
         m->seen[t->io]=1;
     }
 
+    HwcCompletion *suffix=parallel ? parallel->start(
+        parallel->state,m,tasks,count,clock_ns,context) : NULL;
+    size_t split=suffix ? count/2 : count;
     uint32_t capacity=m->layout.io_count+1;
 
     for(size_t i=0;i<count;i++){
         const HwcTask *t=&tasks[i];
 
-        uint8_t *input=hwcm_input(m,t->io);
-
-        int16_t *output=(int16_t *)(
-            input+m->layout.input_stride);
-
-        uint32_t output_bytes=0;
-
-        uint64_t start=clock_ns?clock_ns(context):0;
-
-        uint32_t result=hwc_decode(
-            &m->instances[t->instance],
-            input,t->input_bytes,
-            output,m->layout.output_stride,
-            t->reset,&output_bytes);
-
-        uint64_t end=clock_ns?clock_ns(context):start;
-
-        int64_t duration=end>=start &&
-            end-start<=INT64_MAX
-            ? (int64_t)(end-start) : 0;
-
-        HwcCompletion completion=hwc_completion(
-            t,result,output_bytes,duration);
+        if(i==split) parallel->finish(parallel->state);
+        HwcCompletion completion=i<split
+            ? hwcm_decode_one(m,t,clock_ns,context) : suffix[i-split];
 
         uint32_t current=m->producer;
         uint32_t next=(current+1)%capacity;
@@ -281,6 +299,7 @@ static inline uint32_t hwcm_execute(
         if(!__atomic_compare_exchange_n(
             hwcm_producer(m),&expected,next,0,
             __ATOMIC_RELEASE,__ATOMIC_RELAXED)){
+            if(suffix && i<split) parallel->finish(parallel->state);
             m->faulted=1;
             if(notify) notify(context);
             return HWC_INVALID_STATE;
@@ -299,6 +318,13 @@ static inline uint32_t hwcm_execute(
     }
 
     return 0;
+}
+
+static inline uint32_t hwcm_execute(
+    HwcManager *m,const HwcTask *tasks,size_t count,
+    HwcNotify notify,HwcClock clock_ns,void *context)
+{
+    return hwcm_run(m,tasks,count,notify,clock_ns,context,NULL);
 }
 
 #endif

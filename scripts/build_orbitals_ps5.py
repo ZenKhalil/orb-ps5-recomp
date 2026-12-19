@@ -627,6 +627,7 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_flush_source(const void* owner);\n"
         "void orbitals_audio_restart_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
+        "int orbitals_audio_can_stage(void);\n"
         "int orbitals_audio_buffered(void);\n"
         "void orbitals_audio_buffer_option(const char* value);\n"
         "void orbitals_audio_size_buffer(unsigned packet_frames);\n"
@@ -651,7 +652,7 @@ g_logf=fopen(p,"w");
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
             "  unsigned refills=0, restart_mark=0, offer_mark=0, padding=0, silent=0;\n"
-            "  int recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
+            "  int long_gap=0, recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
             "  u64 restart_by=0, debt_until=0, handoff_start=0, handoff_until=0;\n"
             "  u64 read_until=0, poll_until=0, busy_until=0, rescue_until=0;",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
@@ -681,10 +682,13 @@ static void audio_output_worker(void* unused){""",
        orbitals_audio_ps5_reclaim(SWR_AUDIO_FRAMES)) refill=1;
     /* Publish the handoff after writing and reclaiming padding. The
        worker takes back the ring under queue_lock before rendering. */
-    if(buffered && primary_only && host_ready && !priming){
+    if(buffered && primary_only && host_ready){
       pm_lock(&queue_lock);
+      if(buffer_mode==BUFFER_AUTO && output_queue.auto_reserve>210u*48 &&
+         __atomic_load_n(&audio_small_writer,__ATOMIC_RELAXED) &&
+         (output_queue.primed || output_queue.start_limit)) safety_polls=3;
       unsigned available=orbitals_audio_ps5_pcm_frames();
-      if((output_queue.auto_reserve || buffer_mode==BUFFER_STABLE) && available>=7u*ORB_AUDIO_GRAIN){
+      if(!priming && (output_queue.auto_reserve || buffer_mode==BUFFER_STABLE) && available>=7u*ORB_AUDIO_GRAIN){
         handoff_depth=available;
         primary_handoff=HANDOFF_RESERVE;
       }
@@ -716,7 +720,9 @@ static void audio_output_worker(void* unused){""",
     int primary_only=!secondary_active();
     int late_handoff=primary_handoff==HANDOFF_LATE;
     if(primary_handoff==HANDOFF_RESCUE) rescue_until=now+5000000ull;
-    primary_handoff=0;
+    primary_handoff=0; safety_polls=0;
+    if(!primary_only || !output_queue.primed ||
+       __atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED)<20*SWR_AUDIO_FRAMES) long_gap=0;
     if(output_queue.steady_ticks>=1000 && output_queue.count>SWR_AUDIO_FRAMES){
       recovery=RECOVERY_NEW;
       short_refill=0;
@@ -751,6 +757,22 @@ static void audio_output_worker(void* unused){""",
       int extend=bridge || returning || (solo && audio_small_writer_active(&output_queue)) ||
                  (solo && (recovery==RECOVERY_LATE || recovery==RECOVERY_PARTIAL || recovery==RECOVERY_TIMED));
       unsigned minimum=bridge ? ORB_AUDIO_BRIDGE : (extend ? 1u : 2u)*ORB_AUDIO_GRAIN;
+      /* A full read takes 5.33 ms. A partial tail after that read
+         can still receive a packet before the next drain. Leave over
+         one millisecond for wake jitter. Never renew from a partial. */
+      if(solo && !bridge && audio_small_writer_active(&output_queue)){
+        u64 last=__atomic_load_n(&audio_last_writer,__ATOMIC_RELAXED);
+        /* Keep protecting partial reads until the writer repays the
+           backlog from a sustained gap. Isolated late ticks do not qualify. */
+        if(last && now>=last+60000000ull) long_gap=1;
+        if(real>=ORB_AUDIO_GRAIN && long_gap)
+          read_until=now+4000000ull;
+        /* A late wake may have missed the last full observation.
+           Count the samples we can publish immediately as well. */
+        if(real && real<ORB_AUDIO_GRAIN &&
+           (now<read_until || (long_gap && real+output_queue.count>ORB_AUDIO_GRAIN)))
+          minimum=1;
+      }
       /* The poll can finish a partial block while the worker is asleep.
          Count completed reads from the old depth plus that write. The
          first read may be immediate. Allow 5.25 ms per 5.33 ms period
@@ -809,6 +831,7 @@ static void audio_output_worker(void* unused){""",
           continue;
         }
         if((extend && recovery==RECOVERY_PARTIAL) || (bridge && !fast)) short_refill=1;
+        if(solo && audio_small_writer_active(&output_queue)) safety_polls=3;
         handoff_start=now;
         handoff_depth=real;
         primary_handoff=bridge ? HANDOFF_BRIDGE : extend ? HANDOFF_NORMAL :
@@ -852,13 +875,13 @@ static void audio_output_worker(void* unused){""",
       output_queue.start_limit=3*SWR_AUDIO_FRAMES;
     if(primary_only) audio_trim_excess_silence(&output_queue);
     /* An established small writer can resume after a fresh delivery
-       and three complete mixer ticks. Other writers still need two
+       and two complete mixer ticks. Other writers still need two
        deliveries and 30 ms of real audio after a fade. */
     if(!playing && primary_only && buffer_mode==BUFFER_AUTO && output_queue.auto_reserve &&
        output_queue.start_limit){
       unsigned delivered=__atomic_load_n(&audio_writer_returns,__ATOMIC_RELAXED)-offer_mark;
       if((delivered>=2 && output_queue.count>=6*SWR_AUDIO_FRAMES) ||
-         (delivered && output_queue.count>=3*SWR_AUDIO_FRAMES && audio_small_writer_active(&output_queue)))
+         (delivered && output_queue.count>=2*SWR_AUDIO_FRAMES && audio_small_writer_active(&output_queue)))
         output_queue.start_limit=1;
     }
     /* Small writes need proof of catch-up. A fast clock can lose the
@@ -988,7 +1011,7 @@ static void audio_output_worker(void* unused){""",
     if(accepted && !owner && primary_handoff) audio_refill_primary(0);
    """,
         "\n  __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);":
-            "\n  pm_lock(&queue_lock); primary_handoff=0; pm_unlock(&queue_lock);\n"
+            "\n  pm_lock(&queue_lock); primary_handoff=0; safety_polls=0; pm_unlock(&queue_lock);\n"
             "  __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);",
         "void swr_audio_destroy(SvcObj* o){":
             "void swr_audio_destroy(SvcObj* o){ orbitals_audio_detach(o);",
@@ -1063,6 +1086,13 @@ void orbitals_audio_note_poll(u64 now){
     consecutive=0;
   }
   last=now;
+}
+int orbitals_audio_can_stage(void){
+  pm_lock(&queue_lock);
+  int ok=buffer_mode==BUFFER_AUTO && output_queue.primed &&
+         output_queue.buffer_frames && !secondary_active();
+  pm_unlock(&queue_lock);
+  return ok;
 }
 int orbitals_audio_buffered(void){
   return __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED)!=0;
@@ -1212,8 +1242,13 @@ static void audio_refill_primary(int poll){
                        q->auto_reserve<=ORBITALS_DEFAULT_BUFFER && q->count<=SWR_AUDIO_FRAMES;
     unsigned n=SWR_AUDIO_FRAMES;
     if(q->count<=n){
-      if(!poll || (primary_handoff!=HANDOFF_NORMAL && !bridge_partial) || current>=2u*ORB_AUDIO_GRAIN ||
-         current+q->count<=ORB_AUDIO_GRAIN) return;
+      /* A 512-frame delivery can arrive as two ticks and a 32-frame
+         tail. Use the tail on submission or a late poll if it can
+         finish a physical read. Keep one interpolation neighbour. */
+      int packet_tail=(primary_handoff==HANDOFF_NORMAL || primary_handoff==HANDOFF_LATE) &&
+                      audio_small_writer_active(q);
+      if(!packet_tail && (!poll || (primary_handoff!=HANDOFF_NORMAL && !bridge_partial))) return;
+      if(current>=2u*ORB_AUDIO_GRAIN || current+q->count<=ORB_AUDIO_GRAIN) return;
       n=q->count-1;
     }
     unsigned target;
@@ -1236,7 +1271,9 @@ static void audio_refill_primary(int poll){
     }else{
       unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
       if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
-      if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE)) return;
+      int finish_read=primary_handoff==HANDOFF_NORMAL && current<ORB_AUDIO_GRAIN &&
+                      audio_small_writer_active(q);
+      if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE && !finish_read)) return;
       target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
     }
     if(current>=target*ORB_AUDIO_GRAIN || orbitals_audio_ps5_queued_bytes()>7u*ORB_AUDIO_GRAIN*4u) return;
@@ -1265,8 +1302,14 @@ static void audio_refill_primary(int poll){
   }
 }
 
+/* Only the clock may renew a short safety tail while the output
+   worker has relinquished the device. Bound this to one late wake. */
+static unsigned safety_polls;
 static void audio_poll_primary(void){
   if(primary_handoff) audio_refill_primary(1);
+  if(safety_polls && host_ready && orbitals_audio_ps5_queued_bytes()<8u*ORB_AUDIO_GRAIN &&
+     !secondary_active() && orbitals_audio_ps5_defer(ORB_AUDIO_SAFETY))
+    --safety_polls;
 }
 
 enum { RECOVERY_NEW, RECOVERY_NORMAL, RECOVERY_LATE, RECOVERY_PARTIAL, RECOVERY_TIMED, RECOVERY_BRIDGE, RECOVERY_RESTART };
@@ -1996,6 +2039,19 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 no
     s->late_frames=0;
     s->refill_until=0;
   }
+  /* The writer can reuse its ring while the remaining samples wait for
+     their original deadlines. Drain that prefix before touching new PCM. */
+  u32 pending=0;
+  if(s->staged && room>=frames){
+    pending=s->staged<frames ? s->staged : frames;
+    for(u32 j=0;j<pending*2;j++) mix[j]+=s->pending[s->staged_pos*2+j];
+    s->staged-=pending;
+    s->staged_pos+=pending;
+    if(pending==frames){
+      s->refill_until=deadline+history*5000000ull;
+      return pending;
+    }
+  }
   u32 requested=frames;
   if(room>frames && s->late_frames && s->cap){
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
@@ -2019,7 +2075,7 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 no
   }
   /* A full output queue is a missed tick too. Don't move the guest cursor
      until space returns, and account for the missed time exactly once. */
-  u32 got=room<frames ? 0 : smx_pull_timed(s,mix,requested,now);
+  u32 got=room<frames ? 0 : pending+smx_pull_timed(s,mix+2*pending,requested-pending,now);
   if(room>=frames && got<(u64)frames+s->late_frames) smx_release_tail(s);
   if(mode!=SMX_SHARED){
     if(got>frames) s->late_frames-=got-frames;
@@ -2122,7 +2178,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     if(small_only && !smx_small_debt(s)) continue;
     /* A late tick can put expiry between two regular deadlines. The
        intervening poll can still take a packet before credit expires. */
-    if(!s->opened || !s->cap || !s->late_frames || s->rate!=48000 ||
+    if(s->staged || !s->opened || !s->cap || !s->late_frames || s->rate!=48000 ||
        (s->refill_until<end && s->refill_until<now)) continue;
     u32 r=gr32(s->buf+68), w=gr32(s->buf+4100);
     if(r>=s->cap || w>=s->cap || r==w) continue;
@@ -2186,7 +2242,27 @@ int orbitals_smx_offer(uintptr_t event){
     s->wait_writer=1;
     orbitals_audio_note_writer(s->retry_packet);
     u64 now=guest_ns();
-    if(smx_small_debt(s) && now<=s->refill_until && now<=g_smx_deadline+100000000ull){
+    /* Two 240-frame reads leave a 32-frame tail on a full 512-frame
+       ring. Waiting for the third poll stalls production of the next
+       block. For an established writer, move just this packet out of
+       the guest ring. Only overdue frames may enter playback now. */
+    if(!s->staged && s->retry_packet==512 && s->cap==513 && s->consumed>=48000 &&
+       s->late_frames<512 && now<=s->refill_until && now<=g_smx_deadline &&
+       gr32(s->buf+68)==(gr32(s->buf+4100)+1)%s->cap &&
+       orbitals_audio_can_stage() &&
+       orbitals_audio_room(NULL,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES)>=512){
+      memset(s->pending,0,sizeof s->pending);
+      u32 got=smx_pull_timed(s,s->pending,512,now);
+      if(got){
+        s->refill_until=g_smx_deadline+smx_history(s)*5000000ull;
+        u32 due=got<s->late_frames ? got : s->late_frames;
+        s->staged_pos=due;
+        s->staged=got-due;
+        s->late_frames-=due;
+        smx_submit(NULL,s->pending,due,g_smx_deadline);
+        smx_signal_data(s->data_ev);
+      }
+    }else if(!s->staged && smx_small_debt(s) && now<=s->refill_until && now<=g_smx_deadline+100000000ull){
       u64 before=s->consumed;
       delivered=smx_drain_late(g_smx_deadline,now,1);
       if(delivered){
@@ -2300,6 +2376,7 @@ int orbitals_smx_offer(uintptr_t event){
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
         "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run, last_input_ns; int wait_writer;"
+        "\n  u32 staged, staged_pos; float pending[512*2];"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -2442,7 +2519,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
         "\n      s->packet_frames=s->sized_frames=s->previous_write=s->retry_packet=0;"
-        "\n      s->observed_end=s->empty_run=s->last_input_ns=0; s->wait_writer=0;"
+        "\n      s->observed_end=s->empty_run=s->last_input_ns=0; s->wait_writer=0; s->staged=s->staged_pos=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

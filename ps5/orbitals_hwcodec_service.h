@@ -3,7 +3,7 @@
 #define ORBITALS_HWCODEC_SERVICE_H
 
 #include <pthread.h>
-#include "orbitals_hwcodec_manager.h"
+#include "orbitals_hwcodec_worker.h"
 
 #define HWCS_INVALID_HANDLE (153u | (1536u << 9))
 #define HWCS_CURRENT_PROCESS 0xffff8001u
@@ -12,6 +12,7 @@ extern KObj* h_get_type_ref(u32 handle,int type);
 
 typedef struct {
     HwcManager manager;
+    HwcParallel *parallel;
     HwcTask *tasks;
     pthread_mutex_t lock;
     KTmem *transfer;
@@ -27,6 +28,10 @@ static uint64_t hwcs_tasks, hwcs_peak_ns;
 void orbitals_take_codec_stats(uint64_t *tasks,uint64_t *peak_ns){
     *tasks=__atomic_exchange_n(&hwcs_tasks,0,__ATOMIC_RELAXED);
     *peak_ns=__atomic_exchange_n(&hwcs_peak_ns,0,__ATOMIC_RELAXED);
+}
+
+uint64_t orbitals_take_helper_tasks(void){
+    return __atomic_exchange_n(&hwcw_tasks,0,__ATOMIC_RELAXED);
 }
 
 static uint8_t hwcs_tags[65536];
@@ -194,6 +199,7 @@ static uint64_t hwcs_clock(void *context){
 static void hwcs_destroy(SvcObj *object){
     HwcService *s=object->data;
 
+    hwcw_close(s->parallel);
     hwcm_close(&s->manager);
     free(s->tasks);
 
@@ -256,9 +262,9 @@ static int hwcs_manager_call(SvcObj *object,IpcCtx *c){
                lock protects this storage through the last completion. */
             if(size) memcpy(s->tasks,GP(address),(size_t)size);
 
-            rc=hwcm_execute(
+            rc=hwcm_run(
                 &s->manager,s->tasks,size/sizeof(HwcTask),
-                hwcs_notify,hwcs_clock,s);
+                hwcs_notify,hwcs_clock,s,s->parallel);
 
             if(!rc && size){
                 uint64_t elapsed=plat_ns()-start;
@@ -398,6 +404,8 @@ static int hwcs_client_call(SvcObj *object,IpcCtx *c){
                 return (int)rc;
             }
 
+            if(layout.io_count>=HWC_MIN_BATCH && layout.instance_count>=2)
+                s->parallel=hwcw_open();
             s->event=kevent_new("hardware audio codec",0);
             kobj_ref(&s->event->o);
 

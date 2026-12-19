@@ -701,6 +701,44 @@ int main(int argc,char **argv){
         orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
         return gap || writes || busy || size || capacity;
     }
+    if(argc==2 && !strcmp(argv[1],"stage-packet")){
+        if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 140;
+        worker_running=1;
+        output_queue.buffer_frames=4800;
+        swr_audio_set_low_latency(1);
+        output_queue.primed=1;
+        stream.cap=513;
+        packet=stream.retry_packet=512;
+        stream.data_ev=&data_ready;
+        g_smx=&stream;
+        g_smx_deadline=stream.refill_until=next_write;
+        stream.consumed=stream.observed_end=sent=48000;
+        stream.late_frames=32;
+        marker=sent+512;
+        publish_packet();
+        orbitals_smx_offer((uintptr_t)&data_ready);
+        if(stream.staged!=480 || output_queue.count!=32 || stream.late_frames ||
+           stream.consumed!=sent || events!=1) return 141;
+        /* Overwrite the ring before the next tick. No future samples
+           may precede the old tail, even if a tick has no room. */
+        publish_packet();
+        orbitals_smx_offer((uintptr_t)&data_ready);
+        if(stream.staged!=480 || stream.consumed!=48512) return 142;
+        float pcm[1536*2]={0};
+        if(smx_refill(&stream,pcm,240,next_write,next_write,SMX_BUFFERED,0) ||
+           stream.staged!=480 || stream.late_frames!=240) return 143;
+        for(int i=0;i<2;i++){
+            next_write+=5000000;
+            if(smx_refill(&stream,pcm+480*i,240,next_write,next_write,SMX_BUFFERED,240)!=240) return 144;
+        }
+        next_write+=5000000;
+        if(smx_refill(&stream,pcm+960,240,next_write,next_write,SMX_BUFFERED,512)!=480 ||
+           stream.staged || stream.late_frames) return 145;
+        for(int i=0;i<960;i++) if(pcm[2*i+1]!=(i<480 ? -.25f : .25f)) return 146;
+        swr_aq_free(&output_queue);
+        pthread_mutex_destroy(&g_smx_lk.l);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"writer-handoff")){
         if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 110;
         uintptr_t token=(uintptr_t)&data_ready;
@@ -2231,3 +2269,38 @@ def test_writer_restart_survives_a_slow_device_clock(device_clock):
 
 def test_input_stats_count_new_primary_writes_across_reporting_intervals(device_clock):
     subprocess.run([device_clock, "input-stats"], check=True, timeout=5)
+
+def test_writer_reuses_one_packet_without_advancing_playback(device_clock):
+    subprocess.run([device_clock, "stage-packet"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("offset_us,late_us", [(160000, 43000), (145000, 39000)])
+def test_device_reads_during_overlapping_writer_and_worker_stalls(device_clock, offset_us, late_us):
+    args = [0, 0, 512, 1, 7, 0, 64, 32 * 48000, 0, 2, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US="9750", TIMING_BINS="1", WAKE_OFFSET_US=str(offset_us),
+               REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=15, env=env,
+        input="0 0\n" * 11 + f"38 {late_us}\n",
+    )
+    fields = list(map(int, raw.split()))
+    assert fields[14] == fields[15] == 0
+    assert abs(fields[5] - 12000) <= 12
+    assert fields[11] <= 105 * 48
+
+
+@pytest.mark.parametrize("cost,drift,gap,offset,wake", [
+    (10600, 0, 28, 155000, 35000),
+    (10200, -500, 29, 145000, 37000),
+])
+def test_writer_tail_completes_read_during_late_wake(device_clock, cost, drift, gap, offset, wake):
+    args = [0, drift, 512, 1, 7, 0, 64, 32 * 48000, 0, 2, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost), TIMING_BINS="1", WAKE_OFFSET_US=str(offset),
+               REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=15, env=env,
+        input="0 0\n" * 11 + f"{gap} {wake}\n",
+    )
+    fields = list(map(int, raw.split()))
+    assert fields[6] == fields[11] == fields[14] == fields[15] == 0
+    assert abs(fields[5] - 12000) <= 12

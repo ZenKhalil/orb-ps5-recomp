@@ -42,6 +42,7 @@ void orbitals_take_delivery_stats(uint64_t *supplied, uint64_t *offered) {
     *supplied = 240000;
     *offered = 1536;
 }
+uint64_t orbitals_take_helper_tasks(void) { return 100; }
 void orbitals_take_codec_stats(uint64_t *tasks, uint64_t *peak_ns) {
     *tasks = 280; *peak_ns = 10123999;
 }
@@ -86,7 +87,7 @@ void orbitals_ps5_klog(const char *message) {
         if (!strstr(message, reports ? "interval_ms=12150 " : "interval_ms=5100 ")) abort();
         if (!strstr(message, "primary_frames=240000 offer_frames=1536 wake_late_us=600 "
                              "input_gap_us=130000 cursor_updates=468 busy_offers=3 packet_frames=512 ring_frames=1536 "
-                             "codec_tasks=280 codec_batch_us=10123\n")) abort();
+                             "codec_tasks=280 codec_batch_us=10123 helper_tasks=100\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }

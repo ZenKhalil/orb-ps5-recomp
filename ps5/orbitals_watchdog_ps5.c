@@ -27,6 +27,7 @@ extern void orbitals_audio_depth_ms(unsigned *mixer, unsigned *device);
 extern uint64_t orbitals_take_worker_lateness(void);
 extern uint64_t orbitals_take_wake_lateness(void);
 extern void orbitals_take_delivery_stats(uint64_t *supplied, uint64_t *offered);
+extern uint64_t orbitals_take_helper_tasks(void);
 extern void orbitals_take_codec_stats(uint64_t *tasks, uint64_t *peak_ns);
 extern void orbitals_take_input_stats(uint64_t *gap, uint64_t *writes, uint64_t *busy,
                                       uint32_t *packet, uint32_t *capacity);
@@ -107,7 +108,7 @@ static void *watchdog_main(void *arg) {
                     " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu emergency_frames=%llu mixer_ms=%u device_ms=%u"
                     " interval_ms=%llu primary_frames=%llu offer_frames=%llu wake_late_us=%llu"
                     " input_gap_us=%llu cursor_updates=%llu busy_offers=%llu packet_frames=%u ring_frames=%u"
-                    " codec_tasks=%llu codec_batch_us=%llu\n",
+                    " codec_tasks=%llu codec_batch_us=%llu helper_tasks=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -125,7 +126,8 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)offered, (unsigned long long)(orbitals_take_wake_lateness() / 1000),
                     (unsigned long long)(gap / 1000), (unsigned long long)writes,
                     (unsigned long long)busy, packet, capacity,
-                    (unsigned long long)tasks, (unsigned long long)(codec_ns / 1000)
+                    (unsigned long long)tasks, (unsigned long long)(codec_ns / 1000),
+                    (unsigned long long)orbitals_take_helper_tasks()
                 );
                 orbitals_ps5_klog(buf);
             }

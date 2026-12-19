@@ -112,6 +112,15 @@ int orbitals_audio_ps5_defer(uint32_t minimum) {
     uint64_t state = atomic_load_explicit(&g_wr, memory_order_acquire);
     uint32_t real = ring_real(state);
     if (atomic_load_explicit(&g_padding, memory_order_acquire)) return 0;
+    /* The mixer still polls during a late worker wake. Protect two
+       imminent reads without queueing silence ahead of returning PCM.
+       This tail uses the device fade only, never waveform repetition. */
+    if (minimum == ORB_AUDIO_SAFETY) {
+        if (real + ring_deferred(state) >= 2u * ORB_AUDIO_GRAIN) return 0;
+        uint64_t next = ring_state(state, 3u * ORB_AUDIO_GRAIN - real);
+        return atomic_compare_exchange_strong_explicit(
+            &g_wr, &state, next, memory_order_acq_rel, memory_order_acquire);
+    }
     /* A partial read may use the rest of its period. Never extend an
        empty ring by another period, even when the worker polls again. */
     if (!real) return minimum == ORB_AUDIO_BRIDGE && ring_deferred(state) >= 6u * ORB_AUDIO_GRAIN;
