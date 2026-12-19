@@ -12,14 +12,22 @@ extern KObj* h_get_type_ref(u32 handle,int type);
 
 typedef struct {
     HwcManager manager;
+    HwcTask *tasks;
     pthread_mutex_t lock;
     KTmem *transfer;
     KEvent *event;
     u64 address,size;
     u16 tag;
     int lock_initialized;
-    unsigned logged_batches;
 } HwcService;
+
+/* Report from the watchdog instead of formatting logs while a
+   decoder owns its manager lock. More than one manager may run. */
+static uint64_t hwcs_tasks, hwcs_peak_ns;
+void orbitals_take_codec_stats(uint64_t *tasks,uint64_t *peak_ns){
+    *tasks=__atomic_exchange_n(&hwcs_tasks,0,__ATOMIC_RELAXED);
+    *peak_ns=__atomic_exchange_n(&hwcs_peak_ns,0,__ATOMIC_RELAXED);
+}
 
 static uint8_t hwcs_tags[65536];
 static uint32_t hwcs_next_tag;
@@ -187,6 +195,7 @@ static void hwcs_destroy(SvcObj *object){
     HwcService *s=object->data;
 
     hwcm_close(&s->manager);
+    free(s->tasks);
 
     if(s->event)
         kobj_unref(&s->event->o);
@@ -207,6 +216,7 @@ static int hwcs_manager_call(SvcObj *object,IpcCtx *c){
     uint32_t rc=HWC_INVALID_ARGUMENT;
     u64 address=0,size=0;
 
+    uint64_t start=c->cmd==10 ? plat_ns() : 0;
     pthread_mutex_lock(&s->lock);
 
     if(!hwcs_process_memory(s->address,s->size)){
@@ -242,30 +252,20 @@ static int hwcs_manager_call(SvcObj *object,IpcCtx *c){
                size/sizeof(HwcTask)>s->manager.layout.io_count)
                 break;
 
-            HwcTask *tasks=NULL;
-
-            if(size){
-                tasks=malloc((size_t)size);
-
-                if(!tasks){
-                    rc=HWC_ALLOC_FAILED;
-                    break;
-                }
-
-                memcpy(tasks,GP(address),(size_t)size);
-            }
+            /* Snapshot guest descriptors before decoding. The manager
+               lock protects this storage through the last completion. */
+            if(size) memcpy(s->tasks,GP(address),(size_t)size);
 
             rc=hwcm_execute(
-                &s->manager,tasks,size/sizeof(HwcTask),
+                &s->manager,s->tasks,size/sizeof(HwcTask),
                 hwcs_notify,hwcs_clock,s);
 
-            free(tasks);
-
-            if(!rc && size && s->logged_batches<3){
-                s->logged_batches++;
-
-                LOG("hwcodec: manager %u completed %u tasks\n",
-                    s->tag,(unsigned)(size/sizeof(HwcTask)));
+            if(!rc && size){
+                uint64_t elapsed=plat_ns()-start;
+                __atomic_fetch_add(&hwcs_tasks,size/sizeof(HwcTask),__ATOMIC_RELAXED);
+                uint64_t peak=__atomic_load_n(&hwcs_peak_ns,__ATOMIC_RELAXED);
+                while(elapsed>peak && !__atomic_compare_exchange_n(
+                    &hwcs_peak_ns,&peak,elapsed,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
             }
 
             break;
@@ -377,6 +377,13 @@ static int hwcs_client_call(SvcObj *object,IpcCtx *c){
             s->tag=hwcs_acquire_tag();
 
             if(!s->tag){
+                svcobj_unref(child);
+                return HWC_ALLOC_FAILED;
+            }
+
+            /* The validated layout caps this at 65,536 descriptors. */
+            s->tasks=malloc(layout.io_count*sizeof *s->tasks);
+            if(!s->tasks){
                 svcobj_unref(child);
                 return HWC_ALLOC_FAILED;
             }

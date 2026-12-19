@@ -141,7 +141,16 @@ static u32 ev_handle(KEvent *e){
 
 #include "ipc.c"
 #include "guest_range.inc"
+#include "orbitals_hwcodec_manager.h"
+static int fail_alloc;
+static unsigned allocations;
+static void *task_alloc(size_t bytes){
+    ++allocations;
+    return fail_alloc ? NULL : malloc(bytes);
+}
+#define malloc task_alloc
 #include "orbitals_hwcodec_service.h"
+#undef malloc
 
 typedef struct {
     u32 result,value,copy,child;
@@ -373,6 +382,14 @@ static void run_service(int domain_mode){
     assert(r.result==HWC_INVALID_ARGUMENT);
     assert(transfer->o.refs==1);
 
+    /* Failed scratch storage must release the borrowed transfer. */
+    fail_alloc=1;
+    r=request(
+        client,4,client_domain,10,
+        open_args,sizeof open_args,0,0,0,handles,2);
+    assert(r.result==HWC_ALLOC_FAILED && transfer->o.refs==1);
+    fail_alloc=0;
+
     /* Open the real codec manager. */
     r=request(
         client,4,client_domain,10,
@@ -438,7 +455,8 @@ static void run_service(int domain_mode){
     assert(opus_decode(
         ref,packet+8,size,expected,960,0)==960);
 
-    opus_decoder_destroy(ref);
+    unsigned before_batches=allocations;
+    fail_alloc=1;
 
     HwcTask task={
         .tag=tag,.instance=0,.io=0,
@@ -485,6 +503,29 @@ static void run_service(int domain_mode){
 
     __atomic_store_n(
         (u32*)(ring+0x44),1,__ATOMIC_RELEASE);
+
+    /* Rotate through the completion ring with fresh descriptors, then
+       verify the decoder history and every sample against libopus. */
+    for(unsigned i=1;i<=128;i++){
+        task.sequence=17+i;
+        memcpy(GP(0xa000),&task,sizeof task);
+        r=request(manager,4,manager_domain,10,NULL,0,
+                  2,0xa000,sizeof task,NULL,0);
+        assert(!r.result && allocations==before_batches);
+        unsigned slot=i%(layout.io_count+1);
+        memcpy(&completion,ring+0x80+slot*sizeof completion,sizeof completion);
+        assert(completion.sequence==task.sequence && !completion.result);
+        assert(opus_decode(ref,packet+8,size,expected,960,0)==960);
+        assert(!memcmp(GP(0x1000+1536),expected,sizeof expected));
+        __atomic_store_n((u32*)(ring+0x44),(i+1)%(layout.io_count+1),__ATOMIC_RELEASE);
+    }
+    fail_alloc=0;
+    opus_decoder_destroy(ref);
+    uint64_t tasks,peak;
+    orbitals_take_codec_stats(&tasks,&peak);
+    assert(tasks==129 && peak==3000);
+    orbitals_take_codec_stats(&tasks,&peak);
+    assert(!tasks && !peak);
 
     /* Guest mapping must still be writable. */
     writable=0;
