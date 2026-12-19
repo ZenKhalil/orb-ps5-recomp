@@ -61,6 +61,7 @@ static u64 ready_at, render_ns, writer_time;
 static unsigned offers;
 static int offer_now;
 static unsigned trace_rows, next_row, next_peak;
+static u64 wake_offset;
 static struct { unsigned empty_ticks, late_us; } trace[1024];
 
 u8 *g_mem=memory;
@@ -244,7 +245,7 @@ void plat_sleep_ns(i64 ns){
         wake+=35000000ull;
         next_stall=wake+100000000ull;
     }
-    if(next_peak<trace_rows && wake>=2000000000ull+next_peak*5000000000ull){
+    if(next_peak<trace_rows && wake>=2000000000ull+wake_offset+next_peak*5000000000ull){
         wake+=trace[next_peak++].late_us*1000ull;
     }
     /* The producer and device keep running while the worker is delayed. */
@@ -825,6 +826,7 @@ int main(int argc,char **argv){
         }
         render_ns=1000ull*atoi(getenv("PACKET_US"));
         offer_now=getenv("NO_OFFER")==NULL;
+        if(getenv("WAKE_OFFSET_US")) wake_offset=1000ull*atoi(getenv("WAKE_OFFSET_US"));
         if(getenv("TIMING_BINS")){
             while(trace_rows<1024 && scanf("%u %u",&trace[trace_rows].empty_ticks,
                                           &trace[trace_rows].late_us)==2) trace_rows++;
@@ -2099,3 +2101,22 @@ def test_center_pitch_and_effect_peaks_during_writer_handoffs(device_clock, tmp_
     attacks = [i for i in range(1, len(voice)) if pcm[2*i+1] < -25000 <= pcm[2*i-1]]
     assert 39 <= len(attacks) <= 41
     assert all(4794 <= b - a <= 4806 for a, b in zip(attacks, attacks[1:]))
+
+
+@pytest.mark.parametrize("offset_us,late_us", [(35000, 34000), (45000, 21000)])
+@pytest.mark.parametrize("cost_us", [9750, 10200, 10600])
+def test_late_wake_during_a_long_writer_pause(device_clock, cost_us, offset_us, late_us):
+    # Let Auto settle before a 95 ms supply pause. The delay starts partway
+    # through the pause, when the device has already spent some of its lead.
+    args = [0, 0, 512, 1, 7, 0, 360, 180 * 48000, 0, 3, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost_us), TIMING_BINS="1",
+               WAKE_OFFSET_US=str(offset_us), REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=30, env=env,
+        input="0 0\n" * 70 + f"19 {late_us}\n",
+    )
+    offered, restarts, _, _, repair, length, breaks, step, _, _, _, fades, _, _, missed, short, *_ = map(int, raw.split())
+    assert offered and restarts == breaks == 1
+    assert repair == missed == short == 0
+    assert step <= 35 and 0 < fades <= 110 * 48
+    assert abs(length - 12000) <= 12

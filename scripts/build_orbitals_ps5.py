@@ -782,14 +782,15 @@ static void audio_output_worker(void* unused){""",
       if(deep_stall && output_queue.since_push>=2*output_queue.reserve &&
          output_queue.count>=SWR_AUDIO_FRAMES/2 && now>=debt_until)
         debt_until=now+400000000ull;
-      /* A regular event writer can finish a short block during the next
-         read. Don't commit a fade while four device reads are ready. */
+      /* A recent writer can finish a partial block during the next read.
+         As after a rescue, keep six full device reads plus a seventh
+         across both queues in case the worker is delayed mid-pause. */
       u64 writer=__atomic_load_n(&audio_last_writer,__ATOMIC_RELAXED);
-      if((solo && writer && now<writer+100000000ull && real>=4u*ORB_AUDIO_GRAIN) ||
-         (deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
+      int recent_writer=writer && now<writer+100000000ull;
+      if((deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
          (buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
          real>=7u*ORB_AUDIO_GRAIN ||
-         (solo && now<rescue_until && real>=6u*ORB_AUDIO_GRAIN &&
+         (solo && (recent_writer || now<rescue_until) && real>=6u*ORB_AUDIO_GRAIN &&
           real+output_queue.count>=7u*ORB_AUDIO_GRAIN) ||
          (solo && large && output_queue.since_push<3*SWR_AUDIO_FRAMES && real>=5u*ORB_AUDIO_GRAIN) ||
          (solo && (extend || (retry && output_queue.since_push>=3*SWR_AUDIO_FRAMES)) &&
