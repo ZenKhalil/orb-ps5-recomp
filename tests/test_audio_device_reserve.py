@@ -375,26 +375,6 @@ int main(int argc,char **argv){
         swr_aq_free(q);
         return 0;
     }
-    if(argc==3 && !strcmp(argv[1],"expiry")){
-        /* An active event writer resumes within the observed 130 ms
-           drought. A true pause and an unrelated stream still expire. */
-        stream.cap=513;
-        stream.retry_packet=packet=512;
-        stream.consumed=48000;
-        stream.observed_end=48000;
-        stream.wait_writer=1;
-        float pcm[SMX_PACKET_MAX*2]={0};
-        publish_packet();
-        u64 at=5000000;
-        if(smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536)!=240 ||
-           stream.refill_until!=at+150000000) return 119;
-        stream.late_frames=512;
-        at+=strtoull(argv[2],NULL,10);
-        unsigned got=smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536);
-        if(got!=(at>155000000 ? 240 : 272)) return 120;
-        stream.wait_writer=0;
-        return smx_history(&stream)!=SMX_QUEUE_TICKS;
-    }
     if(argc==2 && !strcmp(argv[1],"handoff")){
         SwrAudioQueue *q=&output_queue;
         if(!swr_aq_init(q,48000)) return 75;
@@ -653,7 +633,7 @@ int main(int argc,char **argv){
         stream.wait_writer=0;
         return smx_history(&stream)!=SMX_QUEUE_TICKS;
     }
-    if(argc==2 && !strcmp(argv[1],"handoff")){
+    if(argc==2 && !strcmp(argv[1],"writer-handoff")){
         if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 110;
         uintptr_t token=(uintptr_t)&data_ready;
         worker_running=1;
@@ -2046,7 +2026,7 @@ def test_auto_deep_stall_preserves_the_next_read_and_limits_refill(
 
 
 def test_wait_handoff_obeys_debt_deadline_and_stream_ownership(device_clock):
-    subprocess.run([device_clock, "handoff"], check=True, timeout=5)
+    subprocess.run([device_clock, "writer-handoff"], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("delay_ns", [130000000, 150000000, 150000001])
