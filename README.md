@@ -20,11 +20,13 @@
 
 ### Audio settings
 
-Start with `auto`. If dialogue trails the picture during action, try `sync`. In `/data/orbitals-ps5/Orbitals.ini`, change the existing `audio_buffer_ms` line or add it beside `audio_slowdown`, then restart the game. Replacing the package preserves your writable settings.
+Start with `auto`. Try `direct` for responsive playback with a steady source, or `continuous` if repeated supply interruptions cut words short. In `/data/orbitals-ps5/Orbitals.ini`, change the existing `audio_buffer_ms` line or add it beside `audio_slowdown`, then restart the game. Replacing the package preserves your writable settings.
 
 | Setting | What it does |
 | --- | --- |
 | `audio_buffer_ms=auto` | When one 48 kHz stream repeatedly writes 481–639 frames per packet and waits on its mixer event, Auto targets 100 ms in the mixer. It uses audio already at the device to cover short interruptions. If the game stops sending audio for longer than both queues can cover, expect a brief fade. Other streams start at 150–290 ms and a steady single stream can gradually reduce this to 11.5–15 ms. The device adds about 40 ms. |
+| `audio_buffer_ms=direct` | Targets 9 ms in the mixer and 25 ms at the device. Host simulations with timely packets measured about 40 ms to the output marker. Repeated shortages can exhaust this small reserve. |
+| `audio_buffer_ms=continuous` | Reserves 240 ms in the mixer and about 40 ms at the device. This kept the original audio intact through the repeated 20–25 ms supply gaps in the stress test. Dialogue will trail the picture. |
 | `audio_buffer_ms=sync` | Targets 95 ms in the mixer plus about 40 ms at the device. After the primary stream runs dry, it waits up to 15 ms for more audio once samples return. This mode can cut out more often when the game misses repeated mixer polls. Switch back to `auto` if that happens. |
 | `audio_buffer_ms=stable` | Use this instead of `auto` if sound repeatedly cuts out during heavy action. The mixer reserves 170 ms for large writes, 210 ms for medium writes and 290 ms for small writes. With a single stream, the mixer can keep feeding the device if the output worker is late. Speech and effects can arrive later than the picture. |
 | `audio_dialogue_focus=1` | Keeps the center speaker at its usual level in the default surround mix. Reduces the other speakers by 3 dB and the low-frequency effects channel by 6 dB. Use `0` for the original balance. Voices, music and effects already mixed into stereo cannot be adjusted separately. |
@@ -33,7 +35,9 @@ When two streams play together, automatic mode keeps more audio ready so a late 
 
 Auto and Sync limit playback speed adjustments to 0.1%. To catch up after a backlog, a single stream can shorten long stretches of digital silence in 5 ms steps. The mixer checks both channels and leaves at least 100 ms of silence before the next sound. Auto can also release startup delay this way after five seconds of steady playback. Continuous music or background noise prevents this shortcut. If a sudden stall exhausts the available audio, playback may pause briefly while the queue refills. Use `stable` to keep the larger reserve.
 
-For a shorter delay from startup, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
+Direct and Continuous keep playback at the source rate when the clocks agree. They correct only for measured device clock drift, up to 0.1%. Queue depth never changes their playback speed. Neither mode can cover an unlimited source outage. The timing figures come from a simulated device and exclude TV or receiver delay.
+
+Any whole number from `40` to `300` selects a fixed mixer buffer. For example, `audio_buffer_ms=46` still leaves roughly 40 ms of additional device buffering. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
 For the balance between voices, music and effects, use the game's volume settings. Dialogue focus acts on speaker channels. A speaker channel can contain a mix of several sounds.
 

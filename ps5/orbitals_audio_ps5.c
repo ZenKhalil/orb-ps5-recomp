@@ -65,6 +65,12 @@ uint64_t orbitals_take_emergency_frames(void) {
 static _Atomic int g_stop = 0;
 static _Atomic int g_primed = 0;
 static _Atomic uint64_t g_short_frames = 0;
+/* Count device demand, including priming silence and short reads.
+   Queue depth and producer interruptions must not steer the clock. */
+static _Atomic uint64_t g_requested_frames;
+uint64_t orbitals_audio_ps5_requested_frames(void) {
+    return atomic_load_explicit(&g_requested_frames, memory_order_relaxed);
+}
 
 uint64_t orbitals_take_device_short_frames(void) {
     return atomic_exchange_explicit(&g_short_frames, 0, memory_order_relaxed);
@@ -320,6 +326,7 @@ static unsigned find_join(uint32_t start, uint32_t gap, uint32_t available) {
 }
 
 static void ring_drain(int16_t *out, uint32_t frames) {
+    atomic_fetch_add_explicit(&g_requested_frames, frames, memory_order_relaxed);
     uint64_t rd = atomic_load_explicit(&g_rd, memory_order_relaxed);
     uint32_t take, pad, hold, available, overlap = ring_deferred(rd);
     int bridge = 0;

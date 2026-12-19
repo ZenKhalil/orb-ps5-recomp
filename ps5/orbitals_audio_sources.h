@@ -173,6 +173,8 @@ static unsigned render_sources(float *pcm, int smooth) {
         q->auto_reserve = output_queue.auto_reserve;
         q->reserve = output_queue.reserve;
         q->catchup_margin = output_queue.catchup_margin;
+        q->native_rate = output_queue.native_rate;
+        q->clock_ratio = output_queue.clock_ratio;
         float block[SWR_AUDIO_FRAMES * 2];
         swr_aq_render(q, block, SWR_AUDIO_FRAMES, smooth);
         for (unsigned i = 0; i < SWR_AUDIO_FRAMES * 2; ++i) pcm[i] += block[i];

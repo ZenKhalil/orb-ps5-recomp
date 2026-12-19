@@ -31,6 +31,7 @@ void plat_sleep_ns(i64 n){ exit(2); }
 u64 plat_ns(void){ return 0; }
 int orbitals_audio_ps5_open(void){ return 1; }
 uint32_t orbitals_audio_ps5_queued_bytes(void){ return 0; }
+uint64_t orbitals_audio_ps5_requested_frames(void){ return 0; }
 uint32_t orbitals_audio_ps5_pcm_frames(void){ return 0; }
 int orbitals_audio_ps5_pad(uint32_t frames){ abort(); }
 int orbitals_audio_ps5_write_bridge(const int16_t *p,uint32_t n){ abort(); }

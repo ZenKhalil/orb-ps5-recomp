@@ -2304,3 +2304,65 @@ def test_writer_tail_completes_read_during_late_wake(device_clock, cost, drift, 
     fields = list(map(int, raw.split()))
     assert fields[6] == fields[11] == fields[14] == fields[15] == 0
     assert abs(fields[5] - 12000) <= 12
+
+
+@pytest.fixture(scope="module")
+def quarter_second_clock(device_clock):
+    """Reuse the device harness with interruptions every 250 ms."""
+    work = device_clock.parent
+    source = work / "quarter.c"
+    code = (work / "clock.c").read_text()
+    for cursor in ("next_peak", "next_row"):
+        original = f"{cursor}*5000000000ull"
+        assert code.count(original) == 1
+        code = code.replace(original, f"{cursor}*250000000ull")
+    # Check every physical read, including priming and all secondary sources.
+    source.write_text(code.replace("    unsigned before=ring_avail();", """
+    if(!audio_native_rate() || !output_queue.native_rate) exit(150);
+    if(!ppm && output_queue.rate!=1.) exit(151);
+    if(ppm && (output_queue.rate<.999 || output_queue.rate>1.001)) exit(152);
+    for(OrbitalsAudioSource *s=audio_sources;s;s=s->next)
+        if(!ppm && s->queue.rate!=1.) exit(153);
+    unsigned before=ring_avail();"""))
+    binary = work / "quarter"
+    strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    subprocess.run([shutil.which("cc"), "-std=gnu11", "-O2", "-fshort-wchar", "-pthread",
+                    "-ffunction-sections", "-fdata-sections", strip, "-I", work / "staged",
+                    "-I", Path(__file__).resolve().parents[1] / "ps5", "-I",
+                    DEFAULT_UPSTREAM / "runtime", source, "-lm", "-o", binary], check=True)
+    return binary
+
+
+def native_marker(clock, mode, cost, floor, ppm, wake, offset, packet):
+    marker = 32 * 48000
+    args = [0, ppm, packet, 1, 7, 0, 64, marker, 0, 4, mode, 2500, 0, 0, packet, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost), TIMING_BINS="1", WAKE_OFFSET_US=str(offset),
+               REPORT_AUDIO_REPAIR="1")
+    raw = subprocess.check_output([clock, *map(str, args)], text=True, timeout=30, env=env,
+                                  input="0 0\n"*80 + f"{floor//5} {wake}\n"*20)
+    (_, rebuffers, _, _, repair, length, dips, _, start, onset, _, faded,
+     _, _, missed, short, zeros, _, _) = map(int, raw.split())
+    # A clock running 500 ppm slow emits six fewer samples in 250 ms.
+    # Test elapsed voice time to within one physical sample.
+    assert abs(length - 12000 * (1 + ppm/1e6)) <= 1.00001
+    if not ppm:
+        assert length == 12000
+    assert rebuffers == repair == dips == onset == faded == missed == short == zeros == 0
+    return (start / (1 + ppm/1e6) - marker) / 48
+
+
+@pytest.mark.parametrize("packet", [512, 640, 768, 960, 1024, 1280, 1536])
+@pytest.mark.parametrize("cost,floor", [(9000, 25), (10600, 0)])
+@pytest.mark.parametrize("wake", [0, 30000])
+def test_direct_marker_at_device(quarter_second_clock, packet, cost, floor, wake):
+    delay = native_marker(quarter_second_clock, "direct", cost, floor, 0, wake, 0, packet)
+    assert 0 < delay <= 46
+
+
+@pytest.mark.parametrize("cost,floor", [(10500, 25), (10600, 20), (10600, 25)])
+@pytest.mark.parametrize("ppm", [-500, 0, 250])
+@pytest.mark.parametrize("wake", [0, 23000, 30000])
+@pytest.mark.parametrize("offset", [0, 10000])
+def test_continuous_repeated_supply_gaps(quarter_second_clock, cost, floor, ppm, wake, offset):
+    delay = native_marker(quarter_second_clock, "continuous", cost, floor, ppm, wake, offset, 512)
+    assert 0 < delay <= 300

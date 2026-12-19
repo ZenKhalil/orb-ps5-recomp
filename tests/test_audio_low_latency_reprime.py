@@ -23,6 +23,8 @@ def burst_probe(tmp_path_factory):
 #include "audio_queue.h"
 static SwrAudioQueue output_queue;
 static uint64_t audio_small_writer;
+/* These isolated queue tests exercise the original adaptive mode. */
+static int audio_native_rate(void){ return 0; }
 #define pm_lock(x) ((void)0)
 #define pm_unlock(x) ((void)0)
 #include "mode.inc"

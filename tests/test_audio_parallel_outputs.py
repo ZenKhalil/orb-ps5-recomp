@@ -72,6 +72,7 @@ int orbitals_audio_ps5_pad(uint32_t frames) { abort(); }
 int orbitals_audio_ps5_write_s16(const int16_t *samples,uint32_t frames) { return 0; }
 int orbitals_audio_ps5_write_bridge(const int16_t *p,uint32_t n) { abort(); }
 uint32_t orbitals_audio_ps5_queued_bytes(void) { return 0; }
+uint64_t orbitals_audio_ps5_requested_frames(void){ return 0; }
 uint32_t orbitals_audio_ps5_pcm_frames(void) { return 0; }
 u64 plat_ns(void) { return 0; }
 

@@ -369,7 +369,8 @@ g_logf=fopen(p,"w");
         "    double band=q->buffer_frames<=20*48 ? 120.0 : 240.0;\n"
         "    target=1.0+(error < -band ? -.001 : error > band ? .001 : error/(1000.0*band));\n"
         "  }\n"
-        "  if(!smooth) q->rate=target;",
+        "  if(q->native_rate) target=q->clock_ratio>0. ? q->clock_ratio : 1.;\n"
+        "  if(!smooth || q->native_rate) q->rate=target;",
         1,
     )
     # Catch-up can cross two source frames in one output frame. Keep the interpolation phase fractional.
@@ -383,7 +384,7 @@ g_logf=fopen(p,"w");
             "#define SWR_AUDIO_QUEUE_H\n\nenum { ORBITALS_STALL_WINDOW = 400 * 48 }; /* 400 ms at 48 kHz */",
         "  unsigned reserve,prime;":
             "  unsigned prime_timeout,catchup_margin,recovery_frames,since_push,stall_frames,empty_tail;\n"
-            "  unsigned buffer_frames,auto_reserve,steady_ticks,paired_ticks,start_limit;\n  unsigned reserve,prime;",
+            "  unsigned buffer_frames,auto_reserve,steady_ticks,paired_ticks,start_limit,native_rate;\n  double clock_ratio;\n  unsigned reserve,prime;",
         "      q->waiting++;":
             "      if(!q->buffer_frames || !q->catchup_margin || q->count) q->waiting++;",
         "q->accepted+=take; return take;": "q->accepted+=take; q->since_push=0; return take;",
@@ -610,6 +611,7 @@ g_logf=fopen(p,"w");
         "  if(!on) output_queue.auto_reserve=output_queue.steady_ticks=output_queue.paired_ticks=0;\n"
         "  __atomic_store_n(&audio_small_writer,0,__ATOMIC_RELAXED);\n"
         "  output_queue.catchup_margin=on ? 480u : 0u;\n"
+        "  output_queue.native_rate=audio_native_rate();\n"
         "  if(on && output_queue.buffer_frames)\n"
         "    output_queue.prime=output_queue.prime_timeout=output_queue.buffer_frames;",
         1,
@@ -651,6 +653,7 @@ g_logf=fopen(p,"w");
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
+            "  AudioDeviceClock device_clock={0};\n"
             "  unsigned refills=0, restart_mark=0, offer_mark=0, padding=0, silent=0;\n"
             "  int long_gap=0, recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
             "  u64 restart_by=0, debt_until=0, handoff_start=0, handoff_until=0;\n"
@@ -658,14 +661,14 @@ static void audio_output_worker(void* unused){""",
         "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);":
             "    buffer_mode=__atomic_load_n(&requested_mode,__ATOMIC_RELAXED);\n"
             "    output_queue.buffer_frames=__atomic_load_n(&requested_buffer,__ATOMIC_RELAXED);\n"
+            "    output_queue.native_rate=audio_native_rate();\n"
             "    __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);",
         "    host_write(pcm,SWR_AUDIO_FRAMES);": """    /* During the first 20 ms of a stall, set aside overdue worker ticks
        before borrowing from the mixer's 50 ms safety margin. */
     u64 owed=fresh_stall ? (now-next)/5000000ull : 0;
     unsigned target=reserve && queued>=(10+owed)*SWR_AUDIO_FRAMES ? 6*SWR_AUDIO_FRAMES : SWR_AUDIO_FRAMES;
-    /* In buffered mode keep one 40 ms hardware queue ahead of a late
-       worker, including during initial priming. Bound work per tick. */
-    if(buffered) target=8*SWR_AUDIO_FRAMES;
+    /* Apply the same device limit at startup and during playback. */
+    if(buffered) target=audio_device_target();
     int refill=host_ready && (queued>=2*SWR_AUDIO_FRAMES || (buffered && priming))
                && orbitals_audio_ps5_queued_bytes()<target*4u;
     host_write_packet(pcm,SWR_AUDIO_FRAMES,empty_tail);
@@ -688,7 +691,12 @@ static void audio_output_worker(void* unused){""",
          __atomic_load_n(&audio_small_writer,__ATOMIC_RELAXED) &&
          (output_queue.primed || output_queue.start_limit)) safety_polls=3;
       unsigned available=orbitals_audio_ps5_pcm_frames();
-      if(!priming && (output_queue.auto_reserve || buffer_mode==BUFFER_STABLE) && available>=7u*ORB_AUDIO_GRAIN){
+      /* A direct queue never reaches the usual seven-read watermark.
+         Lend the ring only after the worker finishes its own write. */
+      if(!priming && audio_native_rate()){
+        handoff_depth=available;
+        primary_handoff=HANDOFF_LATE;
+      }else if(!priming && (output_queue.auto_reserve || buffer_mode==BUFFER_STABLE) && available>=7u*ORB_AUDIO_GRAIN){
         handoff_depth=available;
         primary_handoff=HANDOFF_RESERVE;
       }
@@ -718,6 +726,7 @@ static void audio_output_worker(void* unused){""",
         "    unsigned queued=output_queue.count;":
             """
     int primary_only=!secondary_active();
+    if(audio_native_rate()) output_queue.clock_ratio=audio_clock_ratio(&device_clock,now);
     int late_handoff=primary_handoff==HANDOFF_LATE;
     if(primary_handoff==HANDOFF_RESCUE) rescue_until=now+5000000ull;
     primary_handoff=0; safety_polls=0;
@@ -742,7 +751,7 @@ static void audio_output_worker(void* unused){""",
       int retry=fast && __atomic_load_n(&audio_retry_window,__ATOMIC_RELAXED);
       if(solo && recovery==RECOVERY_NEW && real<7u*ORB_AUDIO_GRAIN)
         recovery=audio_recovery_mode(&output_queue,real,fast,retry,now>=busy_until);
-      if(buffer_mode==BUFFER_SYNC && solo && real>=ORB_AUDIO_GRAIN && recovery==RECOVERY_NORMAL)
+      if((buffer_mode==BUFFER_SYNC || audio_native_rate()) && solo && real>=ORB_AUDIO_GRAIN && recovery==RECOVERY_NORMAL)
         recovery=RECOVERY_LATE;
       int bridge=solo && recovery==RECOVERY_BRIDGE;
       int large=output_queue.auto_reserve<=ORBITALS_DEFAULT_BUFFER;
@@ -812,8 +821,9 @@ static void audio_output_worker(void* unused){""",
          across both queues in case the worker is delayed mid-pause. */
       u64 writer=__atomic_load_n(&audio_last_writer,__ATOMIC_RELAXED);
       int recent_writer=writer && now<writer+100000000ull;
-      if((deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
-         (buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
+      if((buffer_mode==BUFFER_DIRECT && solo && real>=ORB_AUDIO_GRAIN) ||
+         (deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
+         ((buffer_mode==BUFFER_SYNC || audio_native_rate()) && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
          real>=7u*ORB_AUDIO_GRAIN ||
          (solo && (recent_writer || now<rescue_until) && real>=6u*ORB_AUDIO_GRAIN &&
           real+output_queue.count>=7u*ORB_AUDIO_GRAIN) ||
@@ -834,7 +844,8 @@ static void audio_output_worker(void* unused){""",
         if(solo && audio_small_writer_active(&output_queue)) safety_polls=3;
         handoff_start=now;
         handoff_depth=real;
-        primary_handoff=bridge ? HANDOFF_BRIDGE : extend ? HANDOFF_NORMAL :
+        primary_handoff=buffer_mode==BUFFER_DIRECT && solo ? HANDOFF_LATE :
+                        bridge ? HANDOFF_BRIDGE : extend ? HANDOFF_NORMAL :
                         solo ? HANDOFF_WATCH : HANDOFF_NONE;
         pm_unlock(&queue_lock);
         plat_sleep_ns(500000);
@@ -871,9 +882,9 @@ static void audio_output_worker(void* unused){""",
       output_queue.start_limit=1;
     /* In sync mode a completed fade must not add another full startup
        wait to a word. Allow three mixer ticks from the first return. */
-    if(buffer_mode==BUFFER_SYNC && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
+    if((buffer_mode==BUFFER_SYNC || audio_native_rate()) && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
       output_queue.start_limit=3*SWR_AUDIO_FRAMES;
-    if(primary_only) audio_trim_excess_silence(&output_queue);
+    if(primary_only && !audio_native_rate()) audio_trim_excess_silence(&output_queue);
     /* An established small writer can resume after a fresh delivery
        and two complete mixer ticks. Other writers still need two
        deliveries and 30 ms of real audio after a fade. */
@@ -1036,10 +1047,56 @@ static void audio_output_worker(void* unused){""",
             """static int audio_trace;
 /* Apply at startup. A live INI reload must not change existing timelines. */
 enum { ORBITALS_DEFAULT_BUFFER = 160*48, ORBITALS_STABLE_BUFFER = 170*48 };
-enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE, BUFFER_SYNC };
-enum { ORBITALS_SYNC_BUFFER = 95*48 };
+enum { BUFFER_FIXED, BUFFER_AUTO, BUFFER_STABLE, BUFFER_SYNC, BUFFER_DIRECT, BUFFER_CONTINUOUS };
+enum { ORBITALS_SYNC_BUFFER = 95*48, ORBITALS_DIRECT_BUFFER = 9*48,
+       ORBITALS_CONTINUOUS_BUFFER = 240*48 };
 static unsigned requested_buffer=ORBITALS_DEFAULT_BUFFER;
 static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
+/* Neither mode uses queue depth to speed up or slow down speech. */
+static int audio_native_rate(void){
+  return buffer_mode==BUFFER_DIRECT || buffer_mode==BUFFER_CONTINUOUS;
+}
+/* Measure elapsed device time independently of packet arrivals. A
+   worker observation can fall anywhere within a 256-frame read. Use
+   the earliest phase in each second to reject late polls. Estimate
+   only sustained clock differences, never compensate supply stalls. */
+typedef struct {
+  u64 start, origin, window, samples;
+  double low, baseline, ratio;
+  int calibrated;
+} AudioDeviceClock;
+static double audio_clock_ratio(AudioDeviceClock* c,u64 now){
+  u64 frames=orbitals_audio_ps5_requested_frames();
+  if(!c->ratio || now<c->window || frames<c->samples){
+    *c=(AudioDeviceClock){.start=now,.window=now,.origin=frames,.samples=frames,
+                         .low=1e30,.ratio=1.};
+    return 1.;
+  }
+  if(frames==c->samples) return c->ratio;
+  c->samples=frames;
+  double expected=(double)(frames-c->origin)/48000.;
+  double elapsed=(double)(now-c->start)/1e9;
+  double phase=elapsed-expected;
+  if(now-c->window>=1000000000ull){
+    if(c->low<1e29){
+      if(!c->calibrated){
+        c->baseline=c->low;
+        c->calibrated=1;
+      }else if(elapsed>=5.){
+        double drift=c->low-c->baseline;
+        double ratio=1.+drift/(elapsed-1.);
+        if(fabs(drift)<.0015) c->ratio=1.;
+        else if(ratio>=.999 && ratio<=1.001) c->ratio=ratio;
+      }
+    }
+    c->window=now;
+    c->low=phase;
+  }else if(phase<c->low) c->low=phase;
+  return c->ratio;
+}
+static unsigned audio_device_target(void){
+  return (buffer_mode==BUFFER_DIRECT ? 5u : 8u)*SWR_AUDIO_FRAMES;
+}
 static int requested_dialogue=1;
 static int audio_fast_poll;
 static unsigned paired_floor;
@@ -1089,7 +1146,7 @@ void orbitals_audio_note_poll(u64 now){
 }
 int orbitals_audio_can_stage(void){
   pm_lock(&queue_lock);
-  int ok=buffer_mode==BUFFER_AUTO && output_queue.primed &&
+  int ok=(buffer_mode==BUFFER_AUTO || audio_native_rate()) && output_queue.primed &&
          output_queue.buffer_frames && !secondary_active();
   pm_unlock(&queue_lock);
   return ok;
@@ -1106,9 +1163,13 @@ void orbitals_audio_buffer_option(const char* value){
   long ms=strtol(value,&end,10);
   int fixed=!*end && ms>=40 && ms<=300;
   int mode=fixed || !strcmp(value,"0") ? BUFFER_FIXED :
+           !strcmp(value,"direct") ? BUFFER_DIRECT :
+           !strcmp(value,"continuous") ? BUFFER_CONTINUOUS :
            !strcmp(value,"stable") ? BUFFER_STABLE :
            !strcmp(value,"sync") ? BUFFER_SYNC : BUFFER_AUTO;
   unsigned frames=mode==BUFFER_FIXED ? (unsigned)ms*48u :
+                  mode==BUFFER_DIRECT ? ORBITALS_DIRECT_BUFFER :
+                  mode==BUFFER_CONTINUOUS ? ORBITALS_CONTINUOUS_BUFFER :
                   mode==BUFFER_SYNC ? ORBITALS_SYNC_BUFFER :
                   mode==BUFFER_STABLE ? ORBITALS_STABLE_BUFFER : ORBITALS_DEFAULT_BUFFER;
   __atomic_store_n(&requested_mode,mode,__ATOMIC_RELAXED);
@@ -1130,6 +1191,8 @@ void orbitals_audio_size_buffer(unsigned packet_frames){
     /* Keep the write-size classification for late packet recovery even
        when the user has selected a shorter lip-sync target. */
     if(buffer_mode==BUFFER_SYNC) frames=ORBITALS_SYNC_BUFFER;
+    if(buffer_mode==BUFFER_DIRECT) frames=ORBITALS_DIRECT_BUFFER;
+    if(buffer_mode==BUFFER_CONTINUOUS) frames=ORBITALS_CONTINUOUS_BUFFER;
     /* Concurrent sources cannot borrow one another's ready samples.
        Smaller writes need more recovery time after a missed deadline. */
     paired_floor=(packet_frames<3*SWR_AUDIO_FRAMES ? 165u :
@@ -1184,7 +1247,7 @@ static void audio_trim_excess_silence(SwrAudioQueue* q){
    so catch-up stays within the existing 0.1% clock correction. */
 static void audio_adjust_reserve(SwrAudioQueue* q,u64 elapsed,int primary_only){
   if(!q->auto_reserve || !q->catchup_margin) return;
-  if(buffer_mode==BUFFER_SYNC) return;
+  if(buffer_mode==BUFFER_SYNC || audio_native_rate()) return;
   unsigned target=q->buffer_frames;
   if(primary_only) q->paired_ticks=0;
   else if(q->paired_ticks<200) ++q->paired_ticks;
@@ -1234,6 +1297,9 @@ static void audio_refill_primary(int poll){
        a third read on those streams unless recovery is already in progress.
        The worker resets the handoff when it reacquires the lock. */
     unsigned current=orbitals_audio_ps5_pcm_frames();
+    /* The mixer may cover an imminent missed read while the worker
+       sleeps. Leave normal rendering to the worker above two reads. */
+    if(audio_native_rate() && current>=2u*ORB_AUDIO_GRAIN) return;
     /* A poll can fall between submissions while the worker is asleep.
        Keep an interpolation neighbour and only spend a partial block
        when it can finish the next read. A large packet may also reach
@@ -1246,7 +1312,7 @@ static void audio_refill_primary(int poll){
          tail. Use the tail on submission or a late poll if it can
          finish a physical read. Keep one interpolation neighbour. */
       int packet_tail=(primary_handoff==HANDOFF_NORMAL || primary_handoff==HANDOFF_LATE) &&
-                      audio_small_writer_active(q);
+                      (audio_native_rate() || audio_small_writer_active(q));
       if(!packet_tail && (!poll || (primary_handoff!=HANDOFF_NORMAL && !bridge_partial))) return;
       if(current>=2u*ORB_AUDIO_GRAIN || current+q->count<=ORB_AUDIO_GRAIN) return;
       n=q->count-1;
@@ -1272,7 +1338,7 @@ static void audio_refill_primary(int poll){
       unsigned reads=primary_handoff==HANDOFF_WATCH && q->auto_reserve>170u*48 ? 3u : 2u;
       if(handoff_depth>=current+reads*ORB_AUDIO_GRAIN) primary_handoff=HANDOFF_LATE;
       int finish_read=primary_handoff==HANDOFF_NORMAL && current<ORB_AUDIO_GRAIN &&
-                      audio_small_writer_active(q);
+                      (audio_native_rate() || audio_small_writer_active(q));
       if(primary_handoff==HANDOFF_WATCH || (poll && primary_handoff!=HANDOFF_LATE && !finish_read)) return;
       target=primary_handoff==HANDOFF_LATE ? 6u : primary_handoff==HANDOFF_BRIDGE ? 4u : 2u;
     }
@@ -1391,7 +1457,7 @@ static void audio_output_worker(void* unused){""",
             """    /* A full device ring can wait. Rendering before a free slot
        exists can fade a packet whose last samples arrive during the wait. */
     if(host_ready && orbitals_audio_buffered() &&
-       orbitals_audio_ps5_queued_bytes()>1920*4u){
+       orbitals_audio_ps5_queued_bytes()>audio_device_target()*4u){
       plat_sleep_ns(1000000); continue;
     }
     /* Immediate refills reuse a deadline. Time already spent rendering
@@ -1460,7 +1526,7 @@ static void audio_output_worker(void* unused){""",
     )
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
-        '{"audio_buffer_ms","auto","auto = adapt to mixer timing, sync = shorter delay, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
+        '{"audio_buffer_ms","auto","auto = adaptive, direct = short native-rate queue, continuous = deep native-rate queue, sync = shorter delay, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
         '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )

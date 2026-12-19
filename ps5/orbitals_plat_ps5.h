@@ -100,6 +100,7 @@ int orbitals_audio_ps5_pad(uint32_t frames);
 int orbitals_audio_ps5_reclaim(uint32_t frames);
 uint32_t orbitals_audio_ps5_queued_bytes(void);
 uint32_t orbitals_audio_ps5_pcm_frames(void);
+uint64_t orbitals_audio_ps5_requested_frames(void);
 
 #ifdef __cplusplus
 }
