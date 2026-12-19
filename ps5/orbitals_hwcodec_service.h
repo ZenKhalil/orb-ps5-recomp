@@ -405,7 +405,7 @@ static int hwcs_client_call(SvcObj *object,IpcCtx *c){
             }
 
             if(layout.io_count>=HWC_MIN_BATCH && layout.instance_count>=2)
-                s->parallel=hwcw_open();
+                s->parallel=hwcw_open(layout.io_count);
             s->event=kevent_new("hardware audio codec",0);
             kobj_ref(&s->event->o);
 

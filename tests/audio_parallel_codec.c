@@ -4,6 +4,37 @@
 #include <time.h>
 #include <opus/opus.h>
 #include <opus/opus_multistream.h>
+#include <pthread.h>
+static pthread_t caller;
+#ifdef HWC_STALL_TEST
+/* Suspend exactly one multistream helper inside Opus. A caller waiting
+   on it will trip the test timeout. No hooks in the production codec. */
+#include "orbitals_opus_abi.h"
+static pthread_mutex_t gate=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
+static int armed, parked, resume;
+static int stalled_decode(OpusMSDecoder *decoder,const unsigned char *data,
+                          opus_int32 len,opus_int16 *pcm,int frames,int fec){
+    if(!pthread_equal(caller,pthread_self())){
+        pthread_mutex_lock(&gate);
+        if(armed){
+            armed=0;
+            parked=1;
+            pthread_cond_broadcast(&changed);
+            while(!resume) pthread_cond_wait(&changed,&gate);
+        }
+        pthread_mutex_unlock(&gate);
+    }
+    return opus_multistream_decode(decoder,data,len,pcm,frames,fec);
+}
+#define opus_multistream_decode stalled_decode
+static void await_helper(void *context){
+    (void)context;
+    pthread_mutex_lock(&gate);
+    while(!parked) pthread_cond_wait(&changed,&gate);
+    pthread_mutex_unlock(&gate);
+}
+#endif
 #include "orbitals_hwcodec_worker.h"
 #include "orbitals_audio_limiter.h"
 
@@ -11,7 +42,6 @@ enum { N=128, STRIDE=1536+3840, RING=N*STRIDE, BYTES=RING+12288 };
 static _Alignas(64) uint8_t buffers[2][BYTES];
 static HwcManager managers[2];
 static unsigned notified;
-static pthread_t caller;
 static uint64_t stamp(void *unused){
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -75,7 +105,7 @@ static void fault_notify(void *context){
 }
 
 static void contention_and_faults(HwcParallel *worker,HwcTask *tasks){
-    HwcParallel *second=hwcw_open();
+    HwcParallel *second=hwcw_open(N);
     assert(second);
     for(unsigned i=0;i<N;i++){
         tasks[i].instance=i;
@@ -84,7 +114,7 @@ static void contention_and_faults(HwcParallel *worker,HwcTask *tasks){
         tasks[i].input_bytes=8+256*hwcm_input(managers,i)[2]+hwcm_input(managers,i)[3];
     }
     for(unsigned n=32;n<=N;n*=4){
-        Nested test={second,tasks,n==32?2:HWC_HELPERS,0};
+        Nested test={second,tasks,n==32?3:HWC_HELPERS,0};
         assert(!hwcm_run(managers,tasks,n,nested_notify,stamp,&test,worker));
         assert(test.entered==n && !hwcw_busy);
         __atomic_store_n(hwcm_consumer(managers),managers->producer,__ATOMIC_RELEASE);
@@ -100,11 +130,45 @@ static void contention_and_faults(HwcParallel *worker,HwcTask *tasks){
     hwcw_close(second);
 }
 
+#ifdef HWC_STALL_TEST
+static void check_late_helper(HwcTask *tasks){
+    HwcParallel *worker=hwcw_open(N);
+    assert(worker);
+    pthread_mutex_lock(&gate);
+    armed=1;
+    pthread_mutex_unlock(&gate);
+    for(unsigned i=0;i<N;i++) tasks[i].instance=i;
+    for(unsigned r=0;r<3;r++){
+        /* Reuse the same descriptors, slots and decoder states before
+           releasing the helper. Compare a subsequent packet after join. */
+        for(unsigned i=0;i<N;i++){
+            tasks[i].reset=r==0;
+            tasks[i].sequence=r*N+i;
+        }
+        assert(!hwcm_run(managers,tasks,N,NULL,NULL,NULL,NULL));
+        assert(!hwcm_run(managers+1,tasks,N,r?NULL:await_helper,NULL,NULL,worker));
+        if(r==1){
+            pthread_mutex_lock(&gate);
+            assert(parked);
+            resume=1;
+            pthread_cond_broadcast(&changed);
+            pthread_mutex_unlock(&gate);
+            hwcw_close(worker);
+            worker=NULL;
+        }
+        for(unsigned i=0;i<N;i++)
+            assert(!memcmp(hwcm_input(managers,i)+1536,hwcm_input(managers+1,i)+1536,3840));
+        for(unsigned k=0;k<2;k++)
+            __atomic_store_n(hwcm_consumer(managers+k),managers[k].producer,__ATOMIC_RELEASE);
+    }
+}
+#endif
+
 int main(int argc,char **argv){
     unsigned rounds=argc==2 ? atoi(argv[1]) : 12;
     caller=pthread_self();
-    HwcParallel *worker=hwcw_open(), *second=hwcw_open();
-    assert(worker && second && !hwcw_open());
+    HwcParallel *worker=hwcw_open(N), *second=hwcw_open(N);
+    assert(worker && second && !hwcw_open(N));
     hwcw_close(second);
     setup(0); setup(1);
     int err;
@@ -125,6 +189,9 @@ int main(int argc,char **argv){
         tasks[i]=(HwcTask){.tag=9,.io=i,.input_bytes=n+8,.notify=i%2};
     }
     opus_encoder_destroy(enc);
+#ifdef HWC_STALL_TEST
+    check_late_helper(tasks);
+#endif
     unsigned sizes[]={1,7,8,9,16,32,64,96,128};
     OrbitalsLimiter limiter={0};
     for(size_t z=0;z<sizeof sizes/sizeof *sizes;z++){

@@ -41,6 +41,7 @@ static int check_wrap(void) {
 
     for (unsigned fmt=1; fmt<=5; ++fmt)
     for (unsigned n=1; n<=8; ++n)
+    for (unsigned focus=0; focus<2; ++focus)
     for (unsigned ci=0; ci<5; ++ci) {
         unsigned cap=capacities[ci], bps=smx_bps(fmt);
         unsigned starts[]={0, cap/2, cap-1};
@@ -58,7 +59,7 @@ static int check_wrap(void) {
             SmxStream s = {
                 .opened=1, .buf=64, .data=4352,
                 .cap=cap, .format=fmt, .bps=bps,
-                .channels=n, .stride=n*bps, .gain=0.75f
+                .channels=n, .stride=n*bps, .gain=0.75f, .dialogue_focus=focus
             };
 
             gw32(s.buf+68, r);
@@ -70,6 +71,7 @@ static int check_wrap(void) {
 
                 if (fmt==5) {
                     float v=((int)((i*17+j*31)%201)-100)/100.f;
+                    if(i==2) v=j%2 ? NAN : INFINITY;
                     memcpy(p,&v,4);
                 } else {
                     for (unsigned k=0; k<bps; ++k)
@@ -92,6 +94,7 @@ static int check_wrap(void) {
                 for (unsigned j=0; j<n; ++j)
                     ch[j]=smx_sample(f+j*bps,fmt);
 
+                if(focus) orbitals_focus_surround(ch,n);
                 float l=ch[0], rr=n>1?ch[1]:ch[0];
 
                 if(n>2)

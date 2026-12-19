@@ -2484,9 +2484,29 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
 """
     pull_anchor = "static u32 smx_pull(SmxStream* s, float* mix, u32 frames){"
     assert svc_c.count(pull_anchor) == 1
-    svc_c = svc_c.replace(
-        pull_anchor, rate_helper + pull_anchor, 1
-    )
+    # Dispatch packed float streams once per pull. Use the same loop for
+    # every format so gain, focus, nonfinite handling and peak stay identical.
+    start = svc_c.index("  for(u32 i=0;i<take;i++){", svc_c.index(smx_cursor_after))
+    end = svc_c.index("  " + smx_commit_after, start)
+    loop = svc_c[start:end].replace("s->bps", "bps").replace("s->format", "format")
+    mix_frames = """
+static inline __attribute__((always_inline)) u32 smx_mix_frames(SmxStream* s,float* mix,const u8* base,
+                                 u32 cursor,u32 take,u32 n,u32 bps,u32 format){
+""" + loop + """  return cursor;
+}
+
+"""
+    dispatch = """  if(s->format==5 && s->bps==4 && n==2)
+    cursor=smx_mix_frames(s,mix,base,cursor,take,2,4,5);
+  else if(s->format==5 && s->bps==4 && n==6)
+    cursor=smx_mix_frames(s,mix,base,cursor,take,6,4,5);
+  else if(s->format==5 && s->bps==4 && n==8)
+    cursor=smx_mix_frames(s,mix,base,cursor,take,8,4,5);
+  else
+    cursor=smx_mix_frames(s,mix,base,cursor,take,n,s->bps,s->format);
+"""
+    svc_c = svc_c[:start] + dispatch + svc_c[end:]
+    svc_c = svc_c.replace(pull_anchor, rate_helper + mix_frames + pull_anchor, 1)
 
     filled_anchor = "  u32 filled= w>=r? w-r : w+s->cap-r;"
     assert svc_c.count(filled_anchor) == 1
