@@ -37,6 +37,11 @@ void orbitals_take_mixer_stats(uint64_t *late, uint64_t *empty) {
     *late = 7821999;
     *empty = 13;
 }
+uint64_t orbitals_take_wake_lateness(void) { return 600999; }
+void orbitals_take_delivery_stats(uint64_t *supplied, uint64_t *offered) {
+    *supplied = 240000;
+    *offered = 1536;
+}
 uint64_t orbitals_take_worker_lateness(void) { return 12345678; }
 void orbitals_take_supply_stats(uint64_t *longest, uint64_t *recovered) {
     *longest = 9;
@@ -70,7 +75,9 @@ void orbitals_ps5_klog(const char *message) {
     double fps;
     if (sscanf(message, "[orbitals-ps5] telemetry frames=%llu fps=%lf", &frames, &fps) == 2) {
         if (!strstr(message, " mix_late_us=7821 empty_ticks=13 worker_late_us=12345 short_frames=128"
-                             " primary_empty_run=9 retry_frames=512 rebuffers=2 emergency_frames=33 mixer_ms=120 device_ms=38\n")) abort();
+                             " primary_empty_run=9 retry_frames=512 rebuffers=2 emergency_frames=33 mixer_ms=120 device_ms=38 ")) abort();
+        if (!strstr(message, reports ? "interval_ms=12150 " : "interval_ms=5100 ")) abort();
+        if (!strstr(message, "primary_frames=240000 offer_frames=1536 wake_late_us=600\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }
@@ -88,3 +95,15 @@ int main(void) {
     first, second = (line.split() for line in lines)
     assert int(second[0]) - int(first[0]) >= 12 * 60
     assert [float(first[1]), float(second[1])] == [60.0, 60.0]
+
+def test_runtime_identifies_the_packaged_builder(tmp_path):
+    from scripts.build_orbitals_ps5 import runtime_release
+
+    version = tmp_path / "builder" / "preview-version.txt"
+    assert runtime_release(tmp_path) == "ps5-source"
+    version.parent.mkdir()
+    version.write_text("0.3.30\n")
+    assert runtime_release(tmp_path) == "ps5-builder-0.3.30"
+    version.write_text('0.3.30" -DOTHER')
+    with pytest.raises(ValueError):
+        runtime_release(tmp_path)

@@ -22,6 +22,7 @@ def smx_runner(tmp_path_factory):
     source.write_text(r"""
 #include <math.h>
 #include "rt.h"
+#include "audio.h"
 #include "orbitals_hud_ps5.h"
 #include "orbitals_smx_downmix.h"
 int orbitals_audio_threaded(void) { return 1; }

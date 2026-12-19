@@ -57,13 +57,57 @@ static int prefill, allow_retries;
 static FILE *tone;
 static int quiet_intro;
 static unsigned next_packet;
+static u64 ready_at, render_ns, writer_time;
+static unsigned offers;
+static int offer_now;
+static unsigned trace_rows, next_row, next_peak;
+static struct { unsigned empty_ticks, late_us; } trace[1024];
+
 u8 *g_mem=memory;
 static SmxStream stream={.opened=1,.buf=64,.data=4352,.format=5,
                           .rate=48000,.channels=2,.bps=4,.stride=8,.gain=1};
-u64 guest_ns(void){ return next_write; }
+u64 guest_ns(void){ return writer_time ? writer_time : next_write; }
 void kevent_signal(KEvent *e){ if(e==&data_ready) ++events; }
 void orbitals_hud_note_audio_underruns(uint64_t count){}
 static unsigned rng(void){ seed=1664525u*seed+1013904223u; return seed>>8; }
+
+static void publish_packet(void){
+    unsigned w=gr32(stream.buf+4100);
+    for(unsigned i=0;i<packet;i++){
+        if(tone){
+            /* Center reference, music on the right, and loud attacks in
+               the right surround. The left output isolates center gain. */
+            unsigned t=sent+i;
+            float voice=.3f*sinf(6.28318530718f*(t%240)/240.f);
+            float music=.15f*sinf(6.28318530718f*(t%480)/480.f);
+            float shot=t%4800<16 ? -4.f : 0.f;
+            float surround[]={0.f,music,voice,0.f,0.f,shot};
+            memcpy(GP(stream.data+w*24),surround,sizeof surround);
+        }else{
+            float pair[]={.25f, sent+i>=marker && sent+i<marker+12000 ? .25f : -.25f};
+            memcpy(GP(stream.data+w*8),pair,sizeof pair);
+        }
+        w=(w+1)%stream.cap;
+    }
+    sent+=packet;
+    gw32(stream.buf+4100,w);
+}
+
+/* This writer needs real processing time after the last packet clears.
+   During the busy segment only the game can schedule another completion. */
+static void schedule_writer(u64 at){
+    if(ready_at || sent>=duration*48000ull || sent!=stream.consumed) return;
+    u64 cost=at>=2000000000ull && at<(duration-recovery)*1000000000ull ? render_ns : 2000000ull;
+    /* The log supplies maxima, not packet timestamps. Put one dry
+       interval and one delayed worker wake in each five-second bin. */
+    if(next_row<trace_rows && at>=2000000000ull+next_row*5000000000ull){
+        u64 dry=trace[next_row++].empty_ticks*5000000ull;
+        if(dry>cost) cost=dry;
+    }
+    u64 ready=at+cost;
+    u64 due=(u64)sent*1000000000ull/48000+5000000;
+    ready_at=ready>due ? ready : due;
+}
 
 /* A whole-packet producer with its own 5 ms clock. Vary the gap every
    100 ms, then stop injecting delays for the final three seconds. */
@@ -75,7 +119,7 @@ static void produce(void){
     }
     unsigned tick=next_write/5000000-1, due=(tick*240/packet+1)*packet;
     if(next_write%100000000==5000000) gap=blocked_ticks ? blocked_ticks : rng()%(gap_ticks+1);
-    if((tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
+    if(!render_ns && (tick<(warmup ? warmup : 2)*200 || tick>=(duration-recovery)*200 ||
         (tick%20>=gap && (secondary<2 || tick%200>=19))) && sent<due &&
        sent-stream.consumed+packet<stream.cap && (!stream.data_ev || !sent || events!=previous_event)){
         /* Keep the first forced stall identical while varying the
@@ -200,6 +244,9 @@ void plat_sleep_ns(i64 ns){
         wake+=35000000ull;
         next_stall=wake+100000000ull;
     }
+    if(next_peak<trace_rows && wake>=2000000000ull+next_peak*5000000000ull){
+        wake+=trace[next_peak++].late_us*1000ull;
+    }
     /* The producer and device keep running while the worker is delayed. */
     if(stall_ms && wake>=next_stall && next_stall<(packet ? duration-recovery : 18)*1000000000ull){
         if(packet){
@@ -211,9 +258,18 @@ void plat_sleep_ns(i64 ns){
         }
         ++stalls;
     }
-    while(next_write<=wake || next_drain<=wake){
+    while(next_write<=wake || next_drain<=wake || (ready_at && ready_at<=wake)){
+        if(ready_at && ready_at<=next_write && ready_at<=next_drain){
+            writer_time=ready_at;
+            ready_at=0;
+            publish_packet();
+            if(offer_now) offers+=orbitals_smx_offer((uintptr_t)&data_ready);
+            schedule_writer(writer_time);
+            writer_time=0;
+            continue;
+        }
         if(next_write<next_drain){
-            if(packet) produce();
+            if(packet){ produce(); if(render_ns) schedule_writer(next_write); }
             else {
                 float pcm[480];
                 for(unsigned i=0;i<480;i++) pcm[i]=.25f;
@@ -317,6 +373,26 @@ int main(int argc,char **argv){
         if(orbitals_take_device_short_frames() || orbitals_take_emergency_frames()) return 99;
         swr_aq_free(q);
         return 0;
+    }
+    if(argc==3 && !strcmp(argv[1],"expiry")){
+        /* An active event writer resumes within the observed 130 ms
+           drought. A true pause and an unrelated stream still expire. */
+        stream.cap=513;
+        stream.retry_packet=packet=512;
+        stream.consumed=48000;
+        stream.observed_end=48000;
+        stream.wait_writer=1;
+        float pcm[SMX_PACKET_MAX*2]={0};
+        publish_packet();
+        u64 at=5000000;
+        if(smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536)!=240 ||
+           stream.refill_until!=at+150000000) return 119;
+        stream.late_frames=512;
+        at+=strtoull(argv[2],NULL,10);
+        unsigned got=smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536);
+        if(got!=(at>155000000 ? 240 : 272)) return 120;
+        stream.wait_writer=0;
+        return smx_history(&stream)!=SMX_QUEUE_TICKS;
     }
     if(argc==2 && !strcmp(argv[1],"handoff")){
         SwrAudioQueue *q=&output_queue;
@@ -556,6 +632,64 @@ int main(int argc,char **argv){
         swr_aq_free(&output_queue);
         return 0;
     }
+    if(argc==3 && !strcmp(argv[1],"expiry")){
+        /* An active event writer resumes within the observed 130 ms
+           drought. A true pause and an unrelated stream still expire. */
+        stream.cap=513;
+        stream.retry_packet=packet=512;
+        stream.consumed=48000;
+        stream.observed_end=48000;
+        stream.wait_writer=1;
+        float pcm[SMX_PACKET_MAX*2]={0};
+        publish_packet();
+        u64 at=5000000;
+        if(smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536)!=240 ||
+           stream.refill_until!=at+150000000) return 119;
+        stream.late_frames=512;
+        at+=strtoull(argv[2],NULL,10);
+        unsigned got=smx_refill(&stream,pcm,240,at,at,SMX_BUFFERED,1536);
+        if(got!=(at>155000000 ? 240 : 272)) return 120;
+        stream.wait_writer=0;
+        return smx_history(&stream)!=SMX_QUEUE_TICKS;
+    }
+    if(argc==2 && !strcmp(argv[1],"handoff")){
+        if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 110;
+        uintptr_t token=(uintptr_t)&data_ready;
+        worker_running=1;
+        output_queue.buffer_frames=13920;
+        swr_audio_set_low_latency(1);
+        stream.cap=513;
+        packet=512;
+        stream.data_ev=&data_ready;
+        g_smx=&stream;
+        g_smx_deadline=next_write;
+        stream.refill_until=next_write;
+        stream.late_frames=512;
+        publish_packet();
+        if(orbitals_smx_offer(0) || orbitals_smx_offer(token+1)) return 111;
+        pthread_mutex_lock(&g_smx_lk.l);
+        if(orbitals_smx_offer(token)) return 112;
+        pthread_mutex_unlock(&g_smx_lk.l);
+        stream.opened=0;
+        if(orbitals_smx_offer(token)) return 113;
+        stream.opened=1;
+        stream.refill_until--;
+        if(orbitals_smx_offer(token)) return 114;
+        stream.refill_until++;
+        stream.late_frames--;
+        if(orbitals_smx_offer(token)) return 115;
+        stream.late_frames++;
+        SmxStream other={0};
+        stream.next=&other;
+        if(orbitals_smx_offer(token)) return 116;
+        stream.next=NULL;
+        if(stream.consumed || !orbitals_smx_offer(token) || orbitals_smx_offer(token)) return 117;
+        if(stream.consumed!=512 || output_queue.count!=512 || stream.late_frames ||
+           g_smx_deadline!=next_write || events!=1) return 118;
+        swr_aq_free(&output_queue);
+        pthread_mutex_destroy(&g_smx_lk.l);
+        return 0;
+    }
     if(argc==2){
         u64 late, empty;
         int16_t pcm[512];
@@ -682,7 +816,35 @@ int main(int argc,char **argv){
     if(phase) stall_before_read=atoi(phase);
     const char *resume=getenv("AUDIO_RESUME_SEED");
     if(resume) resume_seed=(unsigned)strtoul(resume,NULL,10);
+    if(getenv("PACKET_US")){
+        if(tone){
+            stream.channels=6;
+            stream.stride=24;
+            stream.dialogue_focus=1;
+            if(stream.data+24ull*stream.cap>sizeof memory) return 121;
+        }
+        render_ns=1000ull*atoi(getenv("PACKET_US"));
+        offer_now=getenv("NO_OFFER")==NULL;
+        if(getenv("TIMING_BINS")){
+            while(trace_rows<1024 && scanf("%u %u",&trace[trace_rows].empty_ticks,
+                                          &trace[trace_rows].late_us)==2) trace_rows++;
+            if(!trace_rows) return 105;
+        }
+        ready_at=5000000;
+        if(pthread_mutex_init(&g_smx_lk.l,NULL)) return 109;
+    }
     audio_output_worker(NULL);
+    if(render_ns){
+        u64 supplied, offered;
+        orbitals_take_delivery_stats(&supplied,&offered);
+        if(supplied!=stream.consumed || (offers && !offered) || offered>smx_retry_frames) return 106;
+        orbitals_take_delivery_stats(&supplied,&offered);
+        if(supplied || offered || next_row!=trace_rows || next_peak!=trace_rows) return 107;
+        u64 wake=orbitals_take_wake_lateness();
+        if(orbitals_take_wake_lateness() || (!trace_rows && !stall_ms && wake)) return 108;
+        printf("%u %llu %llu %llu ",offers,orbitals_take_rebuffers(),smx_empty_ticks,smx_retry_frames);
+        pthread_mutex_destroy(&g_smx_lk.l);
+    }
     if(buffer_mode==BUFFER_SYNC && packet && duration>=10){
         unsigned mixer,device;
         orbitals_audio_depth_ms(&mixer,&device);
@@ -1879,3 +2041,61 @@ def test_auto_deep_stall_preserves_the_next_read_and_limits_refill(
     assert missed == short == onset == 0
     assert breaks <= 1 and step <= 35
     assert zeros <= fades <= limit
+
+
+def test_wait_handoff_obeys_debt_deadline_and_stream_ownership(device_clock):
+    subprocess.run([device_clock, "handoff"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("delay_ns", [130000000, 150000000, 150000001])
+def test_writer_credit_handles_a_long_dry_run_and_expires(device_clock, delay_ns):
+    subprocess.run([device_clock, "expiry", str(delay_ns)], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("cost_us", [9750, 10200, 10500, 10600])
+@pytest.mark.parametrize("drift", [-500, 0, 250])
+def test_event_writer_under_action_load(device_clock, cost_us, drift):
+    # Five-second peaks from the minute with 200 queue restarts. The
+    # producer cost and the phase of the two stalls are simulated.
+    peaks = [
+        (4, 24426), (5, 31139), (5, 29822), (5, 26202),
+        (4, 37595), (4, 46538), (4, 17281), (4, 33389),
+        (4, 25442), (4, 34611), (4, 36951), (4, 35361),
+    ]
+    marker = 32 * 48000
+    args = [0, drift, 512, 1, 7, 0, 64, marker, 0, 2, "auto", 2500, 0, 0, 512, 2, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost_us), TIMING_BINS="1", CHECK_AUDIO_DEADLINES="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=15, env=env,
+        input="".join(f"{dry} {late}\n" for dry, late in peaks),
+    )
+    offered, restarts, empty, retry, length, breaks, step, start, onset, depth, fades, _, _, missed, short, zeros, *_ = map(int, raw.split())
+    assert offered and empty and retry
+    assert restarts == breaks == step == onset == fades == missed == short == zeros == 0
+    assert abs(length - 12000) <= 12
+    assert depth <= 290 * 48
+    assert 0 < start / (1 + drift / 1e6) - marker < 355 * 48
+
+
+@pytest.mark.parametrize("cost_us", [9750, 10200, 10600])
+def test_center_pitch_and_effect_peaks_during_writer_handoffs(device_clock, tmp_path, cost_us):
+    path = tmp_path / "surround.pcm"
+    args = [0, 0, 512, 1, 7, 0, 12, 0, 0, 3, "auto", 2500, 0, 0, 512, 0, 1, 0, "retries"]
+    env = dict(os.environ, PACKET_US=str(cost_us), TIMING_BINS="1", TONE_FILE=str(path),
+               CHECK_AUDIO_DEADLINES="1")
+    raw = subprocess.check_output(
+        [device_clock, *map(str, args)], text=True, timeout=15, env=env,
+        input="5 29822\n4 46538\n",
+    )
+    fields = list(map(int, raw.split()))
+    assert fields[0] > 0 and fields[1] == fields[-5] == fields[-4] == 0
+    pcm = memoryview(path.read_bytes()).cast("h")
+    voice = pcm[::2]
+    crossing = [i for i in range(1, len(voice)) if voice[i-1] <= 0 < voice[i]]
+    assert 799 <= len(crossing) <= 801
+    assert all(239 <= b - a <= 241 for a, b in zip(crossing, crossing[1:]))
+    assert max(abs(a - b) for a, b in zip(voice, voice[1:])) < 300
+    assert 27000 < max(map(abs, pcm)) <= 29491
+    attacks = [i for i in range(1, len(voice)) if pcm[2*i+1] < -25000 <= pcm[2*i-1]]
+    assert 39 <= len(attacks) <= 41
+    assert all(4794 <= b - a <= 4806 for a, b in zip(attacks, attacks[1:]))

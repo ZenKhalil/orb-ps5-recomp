@@ -63,6 +63,12 @@ int32_t scePthreadSetprio(pthread_t target,int prio){
     applied=prio;
     return 0;
 }
+static unsigned offers;
+int orbitals_smx_offer(uintptr_t token){
+    CHECK(!locked && token==(uintptr_t)&audio);
+    ++offers;
+    return 0;
+}
 #include "wait.inc"
 static void set_priority(u64 *x){
     switch(0x0D){
@@ -79,7 +85,15 @@ int main(int argc,char **argv){
     gw32(0,1); gw32(4,2);
     u32 idx=99;
     u64 x[]={3,47};
-    if(mode>=6){
+    if(mode==9){
+        gw32(0,2); gw32(4,1);
+        CHECK(!svc_wait_sync(&thread,0,2,-1,&idx) && idx==1 && offers==0);
+        CHECK(!svc_wait_sync(&thread,0,2,0,&idx) && offers==0);
+        other.signaled=1;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx) && offers==0);
+        CHECK(!svc_wait_sync(&thread,0,2,-1,&idx) && idx==0 && offers==1);
+        CHECK(!svc_wait_sync(&thread,4,1,-1,&idx) && offers==2);
+    }else if(mode>=6){
         thread.host=NULL;
         thread.arg=64;
         thread.entry=mode==8 ? 0x46a00000 : 0x40009000;
@@ -137,9 +151,9 @@ int main(int argc,char **argv){
     return binary
 
 
-@pytest.mark.parametrize("mode", range(9), ids=[
+@pytest.mark.parametrize("mode", range(10), ids=[
     "already-ready", "preserve-on-priority-change", "retry", "second-handle",
-    "poll-other-and-cancel", "exited", "wrapped-audio", "reused-stack", "direct-audio",
+    "poll-other-and-cancel", "exited", "wrapped-audio", "reused-stack", "direct-audio", "writer-handoff",
 ])
 def test_mixer_thread_priority(priority_probe, mode):
     subprocess.run([priority_probe, str(mode)], check=True, timeout=5)

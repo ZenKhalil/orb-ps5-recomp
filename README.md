@@ -35,7 +35,21 @@ Auto and Sync limit playback speed adjustments to 0.1%. To catch up after a back
 
 For a shorter delay from startup, try `audio_buffer_ms=60`. Any whole number from `40` to `300` selects a fixed mixer buffer. Use `0` for the previous low-latency mode. Shorter buffers are more prone to gaps during heavy gameplay.
 
-The local log at `/data/orbitals-ps5/logs/orbitals_ps5.log` includes audio counters alongside FPS. `primary_empty_run` is the longest streak of 5 ms mixer ticks with no new frames from an active primary stream despite space in the output queue. `retry_frames` counts primary frames recovered between ticks. `rebuffers` counts how often the primary queue finished fading out and had to refill. A game pause or a stream ending can also cause these events. `mixer_ms` and `device_ms` show the primary mixer and device queue lengths at a recent worker tick. They exclude time spent generating the sound and any TV or receiver delay. The counters contain no recorded sound.
+For the balance between voices, music and effects, use the game's volume settings. Dialogue focus acts on speaker channels. A speaker channel can contain a mix of several sounds.
+
+#### Checking the running build and audio timing
+
+After updating the Builder, rebuild and install the new package. Open `/data/orbitals-ps5/Orbitals.log` and check the `release ps5-builder-...` line near the top to verify which Builder produced the running executable. Source builds without a preview version report `ps5-source`.
+
+The PS5 writes timing counters alongside FPS in `/data/orbitals-ps5/logs/orbitals_ps5.log`. Use the last boot section. These counters contain no recorded sound.
+
+| Field | What it measures |
+|---|---|
+| `primary_frames`, `interval_ms` | Frames submitted by the primary mixer during the reporting interval. Continuous playback at 48 kHz needs about 48 frames per millisecond on average. A pause or an ending stream also reduces this count. |
+| `retry_frames`, `offer_frames` | Frames recovered between mixer ticks. The second count is the portion picked up when the game waits for its next audio event. |
+| `primary_empty_run`, `rebuffers` | Longest run of empty 5 ms primary mixer ticks with space available, and number of times playback faded out and had to refill. |
+| `worker_late_us`, `wake_late_us` | Peak worker deadline overrun and peak oversleep. The former can include deliberate waits for more samples. |
+| `mixer_ms`, `device_ms` | Recent queue depths. These exclude time spent generating sound and any TV or receiver delay. |
 
 ### Why Locked `30 FPS` + 2× Frame Generation (`60 FG2X`) Is Enforced
 

@@ -25,6 +25,8 @@ extern void orbitals_take_supply_stats(uint64_t *longest, uint64_t *recovered);
 extern uint64_t orbitals_take_rebuffers(void);
 extern void orbitals_audio_depth_ms(unsigned *mixer, unsigned *device);
 extern uint64_t orbitals_take_worker_lateness(void);
+extern uint64_t orbitals_take_wake_lateness(void);
+extern void orbitals_take_delivery_stats(uint64_t *supplied, uint64_t *offered);
 extern uint64_t orbitals_take_device_short_frames(void);
 extern uint64_t orbitals_take_emergency_frames(void);
 
@@ -75,6 +77,7 @@ static void *watchdog_main(void *arg) {
         uint64_t cur_ns = plat_now_ns();
         if (cur_ns >= prev_ns + 5000000000ULL) {
             uint64_t cur_frames = atomic_load_explicit(&g_frame_count, memory_order_relaxed);
+            uint64_t interval_ms = (cur_ns - prev_ns) / 1000000;
             double fps = (double)(cur_frames - prev_frames) * 1e9 / (double)(cur_ns - prev_ns);
             prev_ns = cur_ns;
             prev_frames = cur_frames;
@@ -84,6 +87,8 @@ static void *watchdog_main(void *arg) {
                 uint64_t mixer_late, empty, longest, recovered;
                 orbitals_take_mixer_stats(&mixer_late, &empty);
                 orbitals_take_supply_stats(&longest, &recovered);
+                uint64_t supplied, offered;
+                orbitals_take_delivery_stats(&supplied, &offered);
                 unsigned mixer_ms, device_ms;
                 orbitals_audio_depth_ms(&mixer_ms, &device_ms);
                 char buf[640];
@@ -91,7 +96,8 @@ static void *watchdog_main(void *arg) {
                     buf, sizeof buf,
                     "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
                     " mix_late_us=%llu empty_ticks=%llu worker_late_us=%llu short_frames=%llu"
-                    " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu emergency_frames=%llu mixer_ms=%u device_ms=%u\n",
+                    " primary_empty_run=%llu retry_frames=%llu rebuffers=%llu emergency_frames=%llu mixer_ms=%u device_ms=%u"
+                    " interval_ms=%llu primary_frames=%llu offer_frames=%llu wake_late_us=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -104,7 +110,9 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)longest,
                     (unsigned long long)recovered,
                     (unsigned long long)orbitals_take_rebuffers(),
-                    (unsigned long long)orbitals_take_emergency_frames(), mixer_ms, device_ms
+                    (unsigned long long)orbitals_take_emergency_frames(), mixer_ms, device_ms,
+                    (unsigned long long)interval_ms, (unsigned long long)supplied,
+                    (unsigned long long)offered, (unsigned long long)(orbitals_take_wake_lateness() / 1000)
                 );
                 orbitals_ps5_klog(buf);
             }

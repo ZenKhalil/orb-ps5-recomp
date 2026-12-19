@@ -99,7 +99,10 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     thread_flag = "  int is_main;"
     if rt_h_patched.count(thread_flag) != 1:
         raise ValueError("Expected one main-thread flag")
-    rt_h_patched = rt_h_patched.replace(thread_flag, "  int is_main, ps5_smx_boosted, ps5_wwise;")
+    rt_h_patched = rt_h_patched.replace(
+        thread_flag, "  int is_main, ps5_smx_boosted, ps5_wwise;\n"
+        "  u32 ps5_smx_handle; uintptr_t ps5_smx_event;"
+    )
     rt_h_patched = rt_h_patched.replace(
         "#include <string.h>\n", """#include <string.h>
 static inline int orbitals_audio_trace_enabled(void){
@@ -630,6 +633,8 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_note_backlog(unsigned frames);\n"
         "void orbitals_audio_note_retry_poll(void);\n"
         "void orbitals_audio_note_retry(void);\n"
+        "void orbitals_audio_note_offer(void);\n"
+        "void orbitals_audio_note_writer(void);\n"
         "void orbitals_audio_dialogue_option(const char* value);\n"
         "int orbitals_audio_dialogue_enabled(void);\n"
         "unsigned orbitals_audio_room(const void* owner,unsigned limit);\n" + declaration
@@ -644,7 +649,7 @@ g_logf=fopen(p,"w");
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
-            "  unsigned refills=0, restart_mark=0, padding=0, silent=0;\n"
+            "  unsigned refills=0, restart_mark=0, offer_mark=0, padding=0, silent=0;\n"
             "  int recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
             "  u64 restart_by=0, debt_until=0, handoff_start=0, handoff_until=0;\n"
             "  u64 read_until=0, poll_until=0, busy_until=0, rescue_until=0;",
@@ -777,7 +782,11 @@ static void audio_output_worker(void* unused){""",
       if(deep_stall && output_queue.since_push>=2*output_queue.reserve &&
          output_queue.count>=SWR_AUDIO_FRAMES/2 && now>=debt_until)
         debt_until=now+400000000ull;
-      if((deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
+      /* A regular event writer can finish a short block during the next
+         read. Don't commit a fade while four device reads are ready. */
+      u64 writer=__atomic_load_n(&audio_last_writer,__ATOMIC_RELAXED);
+      if((solo && writer && now<writer+100000000ull && real>=4u*ORB_AUDIO_GRAIN) ||
+         (deep_stall && now<debt_until && real>=(now<late_until ? 6u : 5u)*ORB_AUDIO_GRAIN) ||
          (buffer_mode==BUFFER_SYNC && !primary_only && real>=3u*ORB_AUDIO_GRAIN) ||
          real>=7u*ORB_AUDIO_GRAIN ||
          (solo && now<rescue_until && real>=6u*ORB_AUDIO_GRAIN &&
@@ -838,6 +847,13 @@ static void audio_output_worker(void* unused){""",
     if(buffer_mode==BUFFER_SYNC && !playing && output_queue.start_limit>3*SWR_AUDIO_FRAMES)
       output_queue.start_limit=3*SWR_AUDIO_FRAMES;
     if(primary_only) audio_trim_excess_silence(&output_queue);
+    /* When the writer itself has delivered two packets after a fade,
+       it need not wait through another half startup buffer. Require
+       30 ms of actual samples before resuming the primary stream. */
+    if(!playing && primary_only && buffer_mode==BUFFER_AUTO && output_queue.auto_reserve &&
+       output_queue.start_limit && output_queue.count>=6*SWR_AUDIO_FRAMES &&
+       __atomic_load_n(&audio_writer_returns,__ATOMIC_RELAXED)-offer_mark>=2u)
+      output_queue.start_limit=1;
     /* Small writes need proof of catch-up. A fast clock can lose the
        extra read slots immediately after a successful delivery. */
     if(!playing && primary_only && output_queue.auto_reserve && output_queue.start_limit &&
@@ -920,6 +936,7 @@ static void audio_output_worker(void* unused){""",
       trimmed=0;
       recovery=RECOVERY_RESTART;
       restart_mark=__atomic_load_n(&audio_extra_writes,__ATOMIC_RELAXED);
+      offer_mark=__atomic_load_n(&audio_writer_returns,__ATOMIC_RELAXED);
       __atomic_fetch_add(&audio_rebuffers,1,__ATOMIC_RELAXED);
     }
     /* waiting starts at the first returning frame. Include silence already
@@ -996,7 +1013,14 @@ static int requested_mode=BUFFER_AUTO,buffer_mode=BUFFER_AUTO;
 static int requested_dialogue=1;
 static int audio_fast_poll;
 static unsigned paired_floor;
-static unsigned audio_extra_writes;
+static unsigned audio_extra_writes, audio_writer_returns;
+static u64 audio_last_writer;
+void orbitals_audio_note_writer(void){
+  __atomic_store_n(&audio_last_writer,plat_ns(),__ATOMIC_RELAXED);
+}
+void orbitals_audio_note_offer(void){
+  __atomic_fetch_add(&audio_writer_returns,1,__ATOMIC_RELAXED);
+}
 static unsigned audio_primary_backlog;
 void orbitals_audio_note_backlog(unsigned frames){
   __atomic_store_n(&audio_primary_backlog,frames,__ATOMIC_RELAXED);
@@ -1271,7 +1295,19 @@ static int audio_recovery_mode(const SwrAudioQueue* q,unsigned real,int fast,int
   }
   return RECOVERY_NORMAL;
 }
-static u64 audio_worker_late_ns, audio_rebuffers;
+static u64 audio_worker_late_ns, audio_rebuffers, audio_wake_late_ns;
+u64 orbitals_take_wake_lateness(void){
+  return __atomic_exchange_n(&audio_wake_late_ns,0,__ATOMIC_RELAXED);
+}
+/* Worker deadlines include intentional waits for input. Measure only
+   oversleep here so an empty guest ring isn't mistaken for a CPU stall. */
+static void audio_worker_sleep(i64 ns){
+  u64 deadline=plat_ns()+ns;
+  plat_sleep_ns(ns);
+  u64 now=plat_ns();
+  if(now>deadline && now-deadline>__atomic_load_n(&audio_wake_late_ns,__ATOMIC_RELAXED))
+    __atomic_store_n(&audio_wake_late_ns,now-deadline,__ATOMIC_RELAXED);
+}
 static u64 audio_depth;
 void orbitals_audio_depth_ms(unsigned* mixer,unsigned* device){
   u64 depth=__atomic_load_n(&audio_depth,__ATOMIC_RELAXED);
@@ -1321,6 +1357,9 @@ static void audio_output_worker(void* unused){""",
         if audio_c.count(old) != 1:
             raise ValueError(f"Expected one playback trace anchor: {old}")
         audio_c = audio_c.replace(old, new)
+    first = audio_c.index("static void audio_output_worker(void* unused){")
+    last = audio_c.index("__atomic_store_n(&worker_running,0", first)
+    audio_c = audio_c[:first] + audio_c[first:last].replace("plat_sleep_ns(", "audio_worker_sleep(") + audio_c[last:]
     write_if_changed(staged_dir / "audio.c", audio_c)
 
     # A stick click takes effect immediately. If its partner completes a HUD chord,
@@ -1587,8 +1626,10 @@ static void audio_output_worker(void* unused){""",
         "  return t->ps5_wwise ? 640 : ps5_nx_prio_(requested);\n"
         "}\n"
         "/* Called under g_klock. Retry a failed promotion on the next audio wait. */\n"
-        "static inline void ps5_smx_wait_(KThread* t, const KObj* event){\n"
-        '  if(t->ps5_smx_boosted || !event->name || strcmp(event->name,"sysmix stream data")) return;\n'
+        "static inline void ps5_smx_wait_(KThread* t, const KObj* event, u32 handle){\n"
+        '  if(!event->name || strcmp(event->name,"sysmix stream data")) return;\n'
+        "  t->ps5_smx_event=(uintptr_t)event; t->ps5_smx_handle=handle;\n"
+        "  if(t->ps5_smx_boosted) return;\n"
         "  if(scePthreadSetprio(pthread_self(), 635)==0) t->ps5_smx_boosted=1;\n"
         "}\n"
         + kern_c
@@ -1684,12 +1725,25 @@ static void heal_note(const char* what, u64 addr, u32 v){
     ready = "if(objs[i]->is_signaled(objs[i])){ *out_idx=i;"
     if kern_c.count(ready) != 1:
         raise ValueError("Expected one signaled wait result")
-    kern_c = kern_c.replace(ready, ready + " if(timeout!=0) ps5_smx_wait_(t,objs[i]);")
+    kern_c = kern_c.replace(ready, ready + " if(timeout!=0) ps5_smx_wait_(t,objs[i],hs[i]);")
+    # Never enter the mixer with g_klock held. The saved event is only
+    # an identity token. The live stream owns the reference under g_smx_lk.
+    handles = "  for(u32 i=0;i<n;i++) hs[i]=gr32(hptr+i*4);"
+    if kern_c.count(handles) != 1:
+        raise ValueError("Expected one guest wait handle list")
+    kern_c = kern_c.replace(handles, handles + """
+  if(timeout!=0 && t->ps5_smx_event){
+    extern int orbitals_smx_offer(uintptr_t event);
+    for(u32 i=0;i<n;i++) if(hs[i]==t->ps5_smx_handle){
+      orbitals_smx_offer(t->ps5_smx_event);
+      break;
+    }
+  }""")
     wait_anchor = '    t->woken=0; t->wait_kind=1; t->wait_name= n? objs[0]->name : "sleep"; t->wait_timeout=timeout;'
     assert wait_anchor in kern_c, "kernel.c svc_wait_sync wait_name anchor missing"
     kern_c = kern_c.replace(
         wait_anchor,
-        wait_anchor + "\n    if(n==1) ps5_smx_wait_(t,objs[0]);",
+        wait_anchor + "\n    if(n==1) ps5_smx_wait_(t,objs[0],hs[0]);",
         1,
     )
     kern_c += """
@@ -1871,14 +1925,22 @@ static void smx_release_tail(SmxStream* s){
   s->consumed+=left;
 }
 
+/* The primary event writer can go quiet for 26 ticks in combat.
+   Keep the missed-frame credit for 150 ms on that path. No samples
+   are queued in advance and a longer pause still resets the debt. */
+static u32 smx_history(const SmxStream* s){
+  return s->wait_writer && s->consumed>=48000 && s->retry_packet>2*SWR_AUDIO_FRAMES &&
+         s->retry_packet<=SMX_PACKET_MAX ? 30u : SMX_QUEUE_TICKS;
+}
+
 static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 now,
                       enum SmxMode mode, u32 room){
   /* Consecutive short interruptions can accumulate more missed samples
      than one gap. Count those separately from playback queue space. */
-  u32 history=mode==SMX_BUFFERED ? SMX_QUEUE_TICKS : SMX_SYNC_TICKS;
+  u32 history=mode==SMX_BUFFERED ? smx_history(s) : SMX_SYNC_TICKS;
   /* A series of short writes can leave more than 300 ms outstanding.
      Remember up to half a second without increasing any read or queue
-     limit. The credit still expires after 100 ms without a refill. */
+     limit. Expire the credit when the writer goes idle. */
   u32 max_late=mode==SMX_BUFFERED ? 48000/2 : history*frames;
   if(mode==SMX_SHARED || deadline>s->refill_until){
     s->late_frames=0;
@@ -1929,9 +1991,16 @@ static u32 smx_refill(SmxStream* s, float* mix, u32 frames, u64 deadline, u64 no
   return got;
 }
 
+static u64 primary_frames, offer_frames;
+void orbitals_take_delivery_stats(u64* supplied,u64* offered){
+  *supplied=__atomic_exchange_n(&primary_frames,0,__ATOMIC_RELAXED);
+  *offered=__atomic_exchange_n(&offer_frames,0,__ATOMIC_RELAXED);
+}
+
 /* Split a refill into whole 5 ms packets with a possible shorter first
    packet. The device rejects any single submission larger than 240 frames. */
 static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
+  if(!owner && frames) __atomic_fetch_add(&primary_frames,frames,__ATOMIC_RELAXED);
   while(frames){
     u32 take=(frames-1)%SWR_AUDIO_FRAMES+1;
     frames-=take;
@@ -2018,7 +2087,7 @@ static int smx_drain_late(u64 end,u64 now,int small_only){
     u32 got=smx_pull(s,pcm,n);
     if(!got) continue;
     s->late_frames-=got;
-    s->refill_until=(now>end ? now : end)+SMX_QUEUE_TICKS*5000000ull;
+    s->refill_until=(now>end ? now : end)+smx_history(s)*5000000ull;
     if(!owner){
       /* As on the regular tick, only count a single large-packet writer. */
       u32 owed=s==g_smx && !s->next && smx_write_size(s)>2*SWR_AUDIO_FRAMES ? s->late_frames : 0;
@@ -2047,6 +2116,32 @@ static int smx_retry_small(void){
   int delivered=orbitals_audio_threaded() && now<=g_smx_deadline+100000000ull &&
                 smx_drain_late(g_smx_deadline,now,1);
   pm_unlock(&g_smx_lk);
+  return delivered;
+}
+
+/* A one-packet writer cannot begin its next block until we advance the
+   read cursor. Collect an overdue write at the writer's wait boundary,
+   without advancing the mixer deadline or taking a future tick. */
+int orbitals_smx_offer(uintptr_t event){
+  extern u64 guest_ns(void);
+  if(!event || !orbitals_audio_threaded() || pthread_mutex_trylock(&g_smx_lk.l)) return 0;
+  SmxStream* s=g_smx;
+  int delivered=0;
+  if(s && !s->next && s->opened && !s->separate && (uintptr_t)s->data_ev==event &&
+     s->rate==48000 && orbitals_audio_buffered()){
+    s->wait_writer=1;
+    orbitals_audio_note_writer();
+    u64 now=guest_ns();
+    if(smx_small_debt(s) && now<=s->refill_until && now<=g_smx_deadline+100000000ull){
+      u64 before=s->consumed;
+      delivered=smx_drain_late(g_smx_deadline,now,1);
+      if(delivered){
+        __atomic_fetch_add(&offer_frames,s->consumed-before,__ATOMIC_RELAXED);
+        orbitals_audio_note_offer();
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_smx_lk.l);
   return delivered;
 }
 
@@ -2150,7 +2245,7 @@ static int smx_retry_small(void){
     assert svc_c.count(rate_field) == 1
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
-        "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run;"
+        "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run; int wait_writer;"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -2293,7 +2388,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
         "\n      s->packet_frames=s->sized_frames=s->previous_write=s->retry_packet=0;"
-        "\n      s->observed_end=s->empty_run=0;"
+        "\n      s->observed_end=s->empty_run=0; s->wait_writer=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 
@@ -3062,6 +3157,16 @@ def runtime_source_cflags(
     return flags
 
 
+def runtime_release(root: Path) -> str:
+    version_file = root / "builder" / "preview-version.txt"
+    if not version_file.is_file():
+        return "ps5-source"
+    version = version_file.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version):
+        raise ValueError("Invalid Builder preview version")
+    return f"ps5-builder-{version}"
+
+
 def build_runtime(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> Path:
     kit = sdk_root / "kit"
     tools = sdk_root / "tools" / "bin"
@@ -3091,7 +3196,7 @@ def build_runtime(upstream: Path, out_dir: Path, sdk_root: Path, jobs: int) -> P
         "-fdata-sections",
         "-DSWR_HAVE_NVN=1",
         "-DSWR_NO_H264=1",
-        '-DSWR_RELEASE="0.1.5-ps5"',
+        f'-DSWR_RELEASE="{runtime_release(PROJECT_ROOT)}"',
         f'-DSWR_CODE_CONTRACT="{contract}"',
         f"-I{staged_dir}",
         f"-I{PS5_DIR}",
