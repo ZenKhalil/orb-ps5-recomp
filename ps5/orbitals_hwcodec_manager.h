@@ -235,7 +235,8 @@ static inline HwcCompletion hwcm_decode_one(
 /* The caller owns publication and notifications. A helper may only
    process a disjoint suffix of a previously validated batch. */
 typedef struct {
-    HwcCompletion *(*start)(void *,HwcManager *,const HwcTask *,size_t,HwcClock,void *);
+    HwcCompletion *(*start)(void *,HwcManager *,const HwcTask *,size_t,HwcClock,void *,size_t *);
+    int (*claim)(void *);
     void (*finish)(void *);
     void *state;
 } HwcParallel;
@@ -274,17 +275,22 @@ static inline uint32_t hwcm_run(
         m->seen[t->io]=1;
     }
 
-    HwcCompletion *suffix=parallel ? parallel->start(
-        parallel->state,m,tasks,count,clock_ns,context) : NULL;
-    size_t split=suffix ? count/2 : count;
+    size_t front=count;
+    HwcCompletion *results=parallel ? parallel->start(
+        parallel->state,m,tasks,count,clock_ns,context,&front) : NULL;
+    int running=results!=NULL;
     uint32_t capacity=m->layout.io_count+1;
 
     for(size_t i=0;i<count;i++){
         const HwcTask *t=&tasks[i];
-
-        if(i==split) parallel->finish(parallel->state);
-        HwcCompletion completion=i<split
-            ? hwcm_decode_one(m,t,clock_ns,context) : suffix[i-split];
+        /* The caller can keep publishing from the front until it
+           encounters a slot already claimed from the back. */
+        if(running && i>=front && !parallel->claim(parallel->state)){
+            parallel->finish(parallel->state);
+            running=0;
+        }
+        HwcCompletion completion=results && !running
+            ? results[i] : hwcm_decode_one(m,t,clock_ns,context);
 
         uint32_t current=m->producer;
         uint32_t next=(current+1)%capacity;
@@ -299,7 +305,7 @@ static inline uint32_t hwcm_run(
         if(!__atomic_compare_exchange_n(
             hwcm_producer(m),&expected,next,0,
             __ATOMIC_RELEASE,__ATOMIC_RELAXED)){
-            if(suffix && i<split) parallel->finish(parallel->state);
+            if(running) parallel->finish(parallel->state);
             m->faulted=1;
             if(notify) notify(context);
             return HWC_INVALID_STATE;
@@ -317,6 +323,7 @@ static inline uint32_t hwcm_run(
             notify(context);
     }
 
+    if(running) parallel->finish(parallel->state);
     return 0;
 }
 

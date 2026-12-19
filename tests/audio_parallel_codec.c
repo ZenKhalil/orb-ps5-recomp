@@ -45,6 +45,61 @@ static void setup(unsigned k){
         assert(!hwcm_initialize(m,i,&p,sizeof p));
     }
 }
+/* Keep a reservation open on the first manager through its first
+   notification. A concurrent manager must respect the same cap and
+   still complete in order when no helper is free. */
+typedef struct {
+    HwcParallel *second;
+    HwcTask *tasks;
+    unsigned reserved, entered;
+} Nested;
+
+static void nested_notify(void *context){
+    Nested *test=context;
+    assert(pthread_equal(caller,pthread_self()));
+    if(test->entered++) return;
+    assert(hwcw_busy==test->reserved);
+    HwcManager *m=managers+1;
+    HwcWorker *w=test->second->state;
+    w->tasks=NULL;
+    assert(!hwcm_run(m,test->tasks,N,notify,stamp,m,test->second));
+    assert((w->tasks==NULL)==(test->reserved==HWC_HELPERS));
+    assert(!w->used && hwcw_busy==test->reserved);
+    __atomic_store_n(hwcm_consumer(m),m->producer,__ATOMIC_RELEASE);
+}
+
+static void fault_notify(void *context){
+    HwcManager *m=context;
+    if(!m->faulted)
+        __atomic_store_n(hwcm_producer(m),UINT32_MAX,__ATOMIC_RELEASE);
+}
+
+static void contention_and_faults(HwcParallel *worker,HwcTask *tasks){
+    HwcParallel *second=hwcw_open();
+    assert(second);
+    for(unsigned i=0;i<N;i++){
+        tasks[i].instance=i;
+        tasks[i].notify=1;
+        tasks[i].reset=1;
+        tasks[i].input_bytes=8+256*hwcm_input(managers,i)[2]+hwcm_input(managers,i)[3];
+    }
+    for(unsigned n=32;n<=N;n*=4){
+        Nested test={second,tasks,n==32?2:HWC_HELPERS,0};
+        assert(!hwcm_run(managers,tasks,n,nested_notify,stamp,&test,worker));
+        assert(test.entered==n && !hwcw_busy);
+        __atomic_store_n(hwcm_consumer(managers),managers->producer,__ATOMIC_RELEASE);
+        for(unsigned i=0;i<n;i++)
+            assert(!memcmp(hwcm_input(managers,i)+1536,hwcm_input(managers+1,i)+1536,3840));
+    }
+    /* Force a publication conflict with work in flight. Storage and
+       reservations must be available immediately when the call fails. */
+    assert(hwcm_run(managers,tasks,N,fault_notify,stamp,managers,worker)==HWC_INVALID_STATE);
+    assert(managers->faulted && !hwcw_busy);
+    assert(!hwcm_run(managers+1,tasks,N,NULL,NULL,NULL,second));
+    assert(!hwcw_busy);
+    hwcw_close(second);
+}
+
 int main(int argc,char **argv){
     unsigned rounds=argc==2 ? atoi(argv[1]) : 12;
     caller=pthread_self();
@@ -83,6 +138,8 @@ int main(int argc,char **argv){
             if(r==1) tasks[n-1].instance=0;
             if(r==2 && n>=8) tasks[2].instance=1;
             if(r==3) tasks[n-1].input_bytes=7;
+            if(argc==1 && r==4 && n>=32) tasks[n/2-1].instance=0;
+            ((HwcWorker*)worker->state)->tasks=NULL;
             unsigned start=managers[0].producer;
             assert(start==managers[1].producer);
             unsigned before=notified;
@@ -96,7 +153,8 @@ int main(int argc,char **argv){
                 __atomic_store_n(hwcm_consumer(m),m->producer,__ATOMIC_RELEASE);
             }
             assert(notified-before==2*(n/2));
-            if(n>=8 && r!=1) assert(((HwcWorker*)worker->state)->tasks==tasks+n/2);
+            assert((((HwcWorker*)worker->state)->tasks==tasks)==(n>=8 && r!=1));
+            assert(!hwcw_busy);
             float mix[1920]={0}, out[1920];
             for(unsigned i=0;i<n;i++){
                 HwcCompletion c[2];
@@ -121,7 +179,8 @@ int main(int argc,char **argv){
         }
     }
     fprintf(stderr,"helper packets: %llu\n",(unsigned long long)__atomic_load_n(&hwcw_tasks,__ATOMIC_RELAXED));
+    contention_and_faults(worker,tasks);
     hwcw_close(worker);
     hwcm_close(managers); hwcm_close(managers+1);
-    assert(!hwcw_active);
+    assert(!hwcw_active && !hwcw_busy);
 }
