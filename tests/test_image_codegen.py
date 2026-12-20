@@ -158,3 +158,23 @@ def test_archiver_recompiles_after_deferred_code_changes(tmp_path, monkeypatch):
     image.write_bytes(make_image({"fun.nro": deferred_nro(1, instruction=0xD503201F)}, data_first=True))
     compile_game()
     assert "code_000.c" in archive_inputs
+
+
+@pytest.mark.parametrize("discover", [False, True])
+def test_packed_audio_regenerates_stale_code(tmp_path, discover):
+    game = tmp_path / "game"
+    (game / "exefs").mkdir(parents=True)
+    blob = main_nso()
+    struct.pack_into("<I", blob, 256, 0x4E423820)  # ZIP1 v0.8h, v1.8h, v2.8h
+    (game / "exefs/main").write_bytes(blob)
+    directory = tmp_path / "gen"
+    build = gen.generate_c(gen.DEFAULT_UPSTREAM, game, directory, discover=discover)
+    marker = build / ".ps5_code_base.json"
+    old = json.loads(marker.read_text())
+    del old["packed_code"]
+    marker.write_text(json.dumps(old))
+    gen.generate_c(gen.DEFAULT_UPSTREAM, game, directory, discover=discover)
+    assert json.loads(marker.read_text())["packed_code"] == gen.PACKED_CODE_VERSION
+    assert any("__builtin_shufflevector" in f.read_text() for f in build.glob("code_*.c"))
+    import a64
+    assert "__builtin_shufflevector" not in a64.emit_static(0x4E423820, 0x40000000)

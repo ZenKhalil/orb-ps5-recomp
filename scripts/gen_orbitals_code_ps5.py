@@ -13,6 +13,7 @@ import bisect
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -125,6 +126,55 @@ def write_discovered(path: Path, key: str, entries: list[int]) -> None:
         tmp.replace(path)
 
 
+# Version the generated C as well as object files. An old code directory
+# otherwise survives an update when the game and hint set haven't changed.
+PACKED_CODE_VERSION = 1
+
+
+def _packed_audio_op(w: int) -> str | None:
+    """Emit one whole-register expression for full-width ZIP and immediate shifts.
+
+    Small stores followed by a full register load stall sample interleaving.
+    memcpy avoids imposing a 16-byte alignment requirement on the guest state.
+    """
+    rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+    if w & 0xFF20BC00 == 0x4E003800:  # ZIP1/ZIP2, Q=1
+        bits = 8 << ((w >> 22) & 3)
+        count = 128 // bits
+        base = count // 2 if w & 0x4000 else 0
+        indices = ",".join(str(base + i // 2 + (i % 2) * count) for i in range(count))
+        op = (f"vec_ b_; memcpy(&b_,&c->v[{rm}],16); "
+              f"a_=__builtin_shufflevector(a_,b_,{indices});")
+        lane = f"u{bits}"
+    elif w & 0xFF80FC00 in (0x4F005400, 0x4F000400, 0x6F000400, 0x6F004400, 0x6F005400):
+        imm = (w >> 16) & 127
+        if not 16 <= imm < 64:
+            return None
+        bits = 16 if imm < 32 else 32
+        left = bool(w & 0x1000)
+        insert = (w & 0x20004000) == 0x20004000
+        signed = not (left or w & (1 << 29))
+        lane = f"{'i' if signed else 'u'}{bits}"
+        shift = imm - bits if left else 2 * bits - imm
+        # A C shift by the full width is undefined. ARM replicates the
+        # sign bit for SSHR and clears the result for USHR.
+        if shift == bits and not signed:
+            if insert:  # SRI by the full width leaves every bit in place.
+                return "(void)0;"
+            return f"memset(&c->v[{rd}],0,16);"
+        op = f"a_ {'<<' if left else '>>'}= {min(shift, bits - 1)};"
+        if insert:
+            # SLI/SRI retain the destination bits outside the shifted source.
+            keep = (1 << shift) - 1
+            if not left:
+                keep <<= bits - shift
+            op += f" vec_ old_; memcpy(&old_,&c->v[{rd}],16); a_ |= old_ & ({lane}){keep}u;"
+    else:
+        return None
+    return (f"{{ typedef {lane} vec_ __attribute__((vector_size(16))); "
+            f"vec_ a_; memcpy(&a_,&c->v[{rn}],16); {op} memcpy(&c->v[{rd}],&a_,16); }}")
+
+
 def generate_c(
     upstream: Path,
     game_data: Path,
@@ -159,6 +209,26 @@ def _generate_c(
     game_data: Path, source: Path, exefs: Path | None, fingerprint: str,
     gen_dir: Path, hints_file: Path | None, discover: bool,
 ) -> Path:
+    # Discovery also calls emit_static. Isolate the per-opcode cache across
+    # both passes so a prior translation cannot override or retain this one.
+    import a64  # type: ignore
+
+    fallback, previous_cache = a64.fast_simd, a64._EC
+
+    def packed(g):
+        return _packed_audio_op(g.w) or fallback(g)
+
+    a64.fast_simd, a64._EC = packed, {}
+    try:
+        return _translate_game(game_data, source, exefs, fingerprint, gen_dir, hints_file, discover)
+    finally:
+        a64.fast_simd, a64._EC = fallback, previous_cache
+
+
+def _translate_game(
+    game_data: Path, source: Path, exefs: Path | None, fingerprint: str,
+    gen_dir: Path, hints_file: Path | None, discover: bool,
+) -> Path:
     import nxloader  # type: ignore
 
     build_dir = gen_dir / "Orbitals_build"
@@ -169,7 +239,8 @@ def _generate_c(
         try:
             meta = json.loads(marker.read_text(encoding="utf-8"))
             if (
-                meta.get("code_base") == PS5_CODE_BASE
+                meta.get("packed_code") == PACKED_CODE_VERSION
+                and meta.get("code_base") == PS5_CODE_BASE
                 and meta.get("game_inputs_sha256") == fingerprint
                 and meta.get("hints_sha256", "") == want_hints_sha
                 and bool(meta.get("discover", False)) == bool(discover)
@@ -245,6 +316,7 @@ def _generate_c(
     marker.write_text(
         json.dumps(
             {
+                "packed_code": PACKED_CODE_VERSION,
                 "code_base": PS5_CODE_BASE,
                 "main_build_id": want_bid,
                 "game_inputs_sha256": fingerprint,
@@ -291,6 +363,44 @@ def stage_ps5_cpu_h(upstream: Path, gen_dir: Path) -> Path:
     if not dst.is_file() or dst.read_text(encoding="utf-8") != cpu_h:
         dst.write_text(cpu_h, encoding="utf-8", newline="\n")
     return inc_dir
+
+
+def _estimate_code() -> str:
+    """Precompute the integer estimate formulas in runtime/cpu_helpers.c."""
+    recip = [(((1 << 19) // (2 * a + 1) + 1) >> 1) & 255 for a in range(256, 512)]
+    invsqrt = []
+    for a in range(128, 512):
+        divisor = 2 * a + 1 if a < 256 else 2 * (a | 1)
+        # Largest b satisfying divisor * b**2 < 2**28.
+        b = math.isqrt(((1 << 28) - 1) // divisor)
+        invsqrt.append(((b + 1) >> 1) & 255)
+    return """
+/* Fast normal f32 estimates. The scalar and vector helpers differ for
+   special inputs, so use each original entry point on the slow path. */
+SWR_INLINE f32 ps5_estimate_(f32 x,int root,int vector){
+  static const u8 reciprocal[256]={%s};
+  static const u8 inverse_root[384]={%s};
+  u32 bits;
+  memcpy(&bits,&x,4);
+  u32 e=(bits>>23)&255, f=(bits>>15)&255;
+  if(root && bits>=0x00800000u && bits<0x7f800000u){
+    u32 index=(e&1) ? (f>>1) : 128+f;
+    bits=(((380-e)>>1)<<23) | ((u32)inverse_root[index]<<15);
+  }else if(!root && e>0 && e<253){
+    bits=(bits&0x80000000u) | ((253-e)<<23) | ((u32)reciprocal[f]<<15);
+  }else if(root){
+    return vector ? (swr_frsqrte_32)(x) : (fp_rsqrte32)(x);
+  }else{
+    return vector ? (swr_frecpe_32)(x) : (fp_recpe32)(x);
+  }
+  memcpy(&x,&bits,4);
+  return x;
+}
+#define swr_frecpe_32(x) ps5_estimate_((x),0,1)
+#define swr_frsqrte_32(x) ps5_estimate_((x),1,1)
+#define fp_recpe32(x) ps5_estimate_((x),0,0)
+#define fp_rsqrte32(x) ps5_estimate_((x),1,0)
+""" % (",".join(map(str, recip)), ",".join(map(str, invsqrt)))
 
 
 def stage_ps5_hot_cpu_h(upstream: Path, gen_dir: Path) -> Path:
@@ -434,7 +544,7 @@ SWR_INLINE u32 ps5_sample_int_(f32 x,int rm,int uns){
 #define swr_fcvt_32(x,rm,uns) ps5_sample_int_((x),(rm),(uns))
 """
         end = cpu_h.rindex("\n#endif")
-        cpu_h = cpu_h[:end] + lane_ops + cpu_h[end:]
+        cpu_h = cpu_h[:end] + lane_ops + _estimate_code() + cpu_h[end:]
     # Remove per-lane NaN branch + external swr_fnan* call in hot SIMD chunks so Clang -O3 -mavx2
     # auto-vectorizes NEON 4x32-bit FADD/FSUB/FMUL into single vaddps/vsubps/vmulps (4x-6x faster Wwise FFT/IMDCT).
     fnan_block = (

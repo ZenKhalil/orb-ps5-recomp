@@ -1813,12 +1813,13 @@ extern int orbitals_audio_stack(u64 sp,u64 fp,u64 top);
 static unsigned audio_helpers, audio_promotions;
 /* Split elapsed wall time between two successful waits on the same stream.
    This includes descheduling and guest work, not just CPU execution. */
-static u64 writer_cycles, writer_outside_ns, writer_wait_ns, writer_over_budget;
-void orbitals_take_writer_stats(u64* count,u64* outside,u64* wait,u64* over){
+static u64 writer_cycles, writer_outside_ns, writer_wait_ns, writer_over_budget, writer_marginal;
+void orbitals_take_writer_stats(u64* count,u64* outside,u64* wait,u64* over,u64* over_10050){
   *count=__atomic_exchange_n(&writer_cycles,0,__ATOMIC_RELAXED);
   *outside=__atomic_exchange_n(&writer_outside_ns,0,__ATOMIC_RELAXED);
   *wait=__atomic_exchange_n(&writer_wait_ns,0,__ATOMIC_RELAXED);
   *over=__atomic_exchange_n(&writer_over_budget,0,__ATOMIC_RELAXED);
+  *over_10050=*over+__atomic_exchange_n(&writer_marginal,0,__ATOMIC_RELAXED);
 }
 static void audio_writer_return(KThread* t,const KObj* event,u64 prev,u64 entered){
   if((uintptr_t)event!=t->ps5_smx_event) return;
@@ -1828,7 +1829,9 @@ static void audio_writer_return(KThread* t,const KObj* event,u64 prev,u64 entere
   __atomic_fetch_add(&writer_cycles,1,__ATOMIC_RELAXED);
   __atomic_fetch_add(&writer_outside_ns,entered-prev,__ATOMIC_RELAXED);
   __atomic_fetch_add(&writer_wait_ns,now-entered,__ATOMIC_RELAXED);
+  /* Count disjoint buckets. A late cycle still costs one atomic update. */
   if(entered-prev>10290000ull) __atomic_fetch_add(&writer_over_budget,1,__ATOMIC_RELAXED);
+  else if(entered-prev>10050000ull) __atomic_fetch_add(&writer_marginal,1,__ATOMIC_RELAXED);
 }
 void orbitals_worker_stats(unsigned* active,unsigned* total){
   *active=__atomic_load_n(&audio_helpers,__ATOMIC_RELAXED);

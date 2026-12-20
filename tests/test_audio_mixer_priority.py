@@ -92,11 +92,15 @@ int main(int argc,char **argv){
     u32 idx=99;
     u64 x[]={3,47};
     if(mode==14){
-        u64 count,outside,wait,over;
+        u64 count,outside,wait,over,over_10050;
         tick=1;
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
         tick+=10300000;
         audio.signaled=0;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        tick+=10050000;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        tick+=10050001;
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
         tick+=10290000;
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
@@ -106,10 +110,10 @@ int main(int argc,char **argv){
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
         tick+=1100000000;
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
-        orbitals_take_writer_stats(&count,&outside,&wait,&over);
-        CHECK(count==2 && outside==20590000 && wait==2000000 && over==1);
-        orbitals_take_writer_stats(&count,&outside,&wait,&over);
-        CHECK(!count && !outside && !wait && !over);
+        orbitals_take_writer_stats(&count,&outside,&wait,&over,&over_10050);
+        CHECK(count==4 && outside==40690001 && wait==2000000 && over==1 && over_10050==3);
+        orbitals_take_writer_stats(&count,&outside,&wait,&over,&over_10050);
+        CHECK(!count && !outside && !wait && !over && !over_10050);
     }else if(mode>=10){
         thread.id=19; thread.prio=45;
         thread.cpu.x[30]=0x46a04004;
