@@ -26,6 +26,8 @@ extern uint64_t orbitals_take_rebuffers(void);
 extern void orbitals_audio_depth_ms(unsigned *mixer, unsigned *device);
 extern uint64_t orbitals_take_worker_lateness(void);
 extern uint64_t orbitals_take_wake_lateness(void);
+extern void orbitals_take_writer_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*);
+extern void orbitals_worker_stats(unsigned *active, unsigned *total);
 extern void orbitals_take_mix_stats(uint32_t *channels, uint32_t *gain, uint32_t *debt,
                                     uint64_t *energy, uint64_t *mid, uint64_t *slow, uint32_t *focus);
 extern void orbitals_take_delivery_stats(uint64_t *supplied, uint64_t *offered);
@@ -105,7 +107,11 @@ static void *watchdog_main(void *arg) {
                 uint32_t channels, gain, debt, focus;
                 uint64_t energy, mid, slow;
                 orbitals_take_mix_stats(&channels, &gain, &debt, &energy, &mid, &slow, &focus);
-                char buf[1152];
+                unsigned workers, promotions;
+                orbitals_worker_stats(&workers,&promotions);
+                uint64_t cycles, outside, wait, over;
+                orbitals_take_writer_stats(&cycles,&outside,&wait,&over);
+                char buf[1344];
                 snprintf(
                     buf, sizeof buf,
                     "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
@@ -115,7 +121,8 @@ static void *watchdog_main(void *arg) {
                     " input_gap_us=%llu cursor_updates=%llu busy_offers=%llu packet_frames=%u ring_frames=%u"
                     " codec_tasks=%llu codec_batch_us=%llu helper_tasks=%llu"
                     " primary_channels=%u gain_pct=%u peak_debt_frames=%u slow_512=%llu"
-                    " power_ppm=%llu mid_power_ppm=%llu focus_mode=%u\n",
+                    " power_ppm=%llu mid_power_ppm=%llu focus_mode=%u audio_workers=%u audio_promotions=%u"
+                    " writer_cycles=%llu writer_outside_us=%llu writer_wait_us=%llu writer_over_10290=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -136,7 +143,9 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)tasks, (unsigned long long)(codec_ns / 1000),
                     (unsigned long long)orbitals_take_helper_tasks(), channels, gain, debt,
                     (unsigned long long)slow, (unsigned long long)(supplied ? energy / supplied : 0),
-                    (unsigned long long)(supplied ? mid / supplied : 0), focus
+                    (unsigned long long)(supplied ? mid / supplied : 0), focus, workers, promotions,
+                    (unsigned long long)cycles, (unsigned long long)(outside / 1000),
+                    (unsigned long long)(wait / 1000), (unsigned long long)over
                 );
                 orbitals_ps5_klog(buf);
             }

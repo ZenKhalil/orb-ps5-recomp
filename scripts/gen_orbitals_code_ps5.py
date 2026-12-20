@@ -398,6 +398,40 @@ SWR_INLINE f32 ps5_lane_op32_(int op, f32 a, f32 b){
   return (swr_fop2_32)(op,a,b);
 }
 #define swr_fop2_32(op,a,b) ps5_lane_op32_((op),(a),(b))
+/* Comparisons against zero and sample conversions are emitted once
+   per lane. Preserve unordered comparisons and saturate before casts. */
+SWR_INLINE u32 ps5_cmp_zero_(int op, f32 x){
+  switch(op){
+    case 0: return -(u32)(x==0.f);
+    case 1: return -(u32)(x>=0.f);
+    case 2: return -(u32)(x>0.f);
+    case 5: return -(u32)(x<=0.f);
+    case 6: return -(u32)(x<0.f);
+    default: return (swr_fcmz_32)(op,x);
+  }
+}
+SWR_INLINE u32 ps5_sample_int_(f32 x,int rm,int uns){
+  if(x!=x) return 0;
+  switch(rm){
+#if defined(__clang__) && __has_builtin(__builtin_roundevenf)
+    case 0: x=__builtin_roundevenf(x); break;
+#endif
+    case 1: x=__builtin_ceilf(x); break;
+    case 2: x=__builtin_floorf(x); break;
+    case 3: break;
+    default: return (swr_fcvt_32)(x,rm,uns);
+  }
+  if(uns){
+    if(x<=0.f) return 0;
+    if(x>=0x1p32f) return 0xffffffffu;
+    return (u32)x;
+  }
+  if(x>=0x1p31f) return 0x7fffffffu;
+  if(x<=-0x1p31f) return 0x80000000u;
+  return (u32)(i32)x;
+}
+#define swr_fcmz_32(op,x) ps5_cmp_zero_((op),(x))
+#define swr_fcvt_32(x,rm,uns) ps5_sample_int_((x),(rm),(uns))
 """
         end = cpu_h.rindex("\n#endif")
         cpu_h = cpu_h[:end] + lane_ops + cpu_h[end:]

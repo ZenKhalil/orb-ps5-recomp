@@ -24,6 +24,8 @@ def priority_probe(tmp_path_factory):
     (work / "set.inc").write_text(kernel[priority:kernel.index("  case 0x0E:", priority)])
     start = kernel.index("  { u64 wf_ = ", kernel.index("static void thread_body("))
     (work / "startup.inc").write_text(kernel[start:kernel.index("  swr_fpcr_apply(c);", start)])
+    memory = (staged / "mem.c").read_text()
+    (work / "stack.inc").write_text(memory[memory.index("int orbitals_audio_stack("):])
     source = work / "probe.c"
     source.write_text(r"""
 #include "rt.h"
@@ -38,13 +40,17 @@ static int ready(KObj* event){ return ((KEvent*)event)->signaled; }
 static KObj* h_get_nl(u32 h){ return h==1 ? &audio.o : &other.o; }
 KObj* h_get_type(u32 h,int ty){ return h==3 && ty==KO_THREAD ? &thread.o : NULL; }
 int guest_span_readable(u64 a,u64 n,u64 align){
+    CHECK(!locked);
     return a<sizeof mem && n<=sizeof mem-a && !(a%align);
 }
+static PMutex g_memlock={PTHREAD_MUTEX_INITIALIZER};
+#include "stack.inc"
 void *plat_thread_self(void){ static pthread_t host; host=pthread_self(); return &host; }
 static void start_thread(KThread *t){
     #include "startup.inc"
 }
-u64 plat_ns(void){ return 0; }
+static u64 tick;
+u64 plat_ns(void){ return tick; }
 void logf_(int level,const char *fmt,...){}
 void pm_lock(PMutex *m){ CHECK(m==&g_klock && !locked); locked=1; }
 void pm_unlock(PMutex *m){ CHECK(m==&g_klock && locked); locked=0; }
@@ -52,7 +58,7 @@ void waiter_add(KObj *obj,KThread *t){}
 void waiter_del(KObj *obj,KThread *t){}
 int sleep_nl(KThread *t,i64 rem){
     CHECK(locked && !slept);
-    slept=1;
+    slept=1; tick+=2000000;
     audio.signaled=1;
     return 1;
 }
@@ -85,7 +91,84 @@ int main(int argc,char **argv){
     gw32(0,1); gw32(4,2);
     u32 idx=99;
     u64 x[]={3,47};
-    if(mode==9){
+    if(mode==14){
+        u64 count,outside,wait,over;
+        tick=1;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        tick+=10300000;
+        audio.signaled=0;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        tick+=10290000;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        thread.cancel=1;
+        CHECK(svc_wait_sync(&thread,0,1,-1,&idx)==R_CANCELLED);
+        tick+=12000000;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        tick+=1100000000;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        orbitals_take_writer_stats(&count,&outside,&wait,&over);
+        CHECK(count==2 && outside==20590000 && wait==2000000 && over==1);
+        orbitals_take_writer_stats(&count,&outside,&wait,&over);
+        CHECK(!count && !outside && !wait && !over);
+    }else if(mode>=10){
+        thread.id=19; thread.prio=45;
+        thread.cpu.x[30]=0x46a04004;
+        thread.cpu.x[31]=128; thread.cpu.x[29]=144; thread.stack_top=1024;
+        gw32(0,2); other.signaled=1;
+        if(mode==10){
+            for(int i=0;i<7;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            CHECK(!calls);
+            failures=1;
+            CHECK(!svc_wait_sync(&thread,0,1,-1,&idx) && !thread.audio_helper);
+            CHECK(!svc_wait_sync(&thread,0,1,-1,&idx) && thread.audio_helper && applied==640);
+            set_priority(x);
+            CHECK(applied==640 && thread.prio==47);
+            thread.cpu.x[30]=0;
+            for(int i=0;i<40;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            CHECK(applied==735 && !thread.audio_helper && !audio_helpers);
+        }else if(mode==11){
+            thread.cpu.x[30]=0;
+            gw64(144,176); gw64(184,0x469d3004);
+            CHECK(orbitals_audio_stack(128,144,1024)==1);
+            CHECK(!orbitals_audio_stack(160,144,1024));
+            CHECK(!orbitals_audio_stack(128,144,184));
+            CHECK(!orbitals_audio_stack(128,152,1024));
+            CHECK(!pthread_mutex_lock(&g_memlock.l));
+            CHECK(orbitals_audio_stack(128,144,1024)==-1);
+            pthread_mutex_unlock(&g_memlock.l);
+            for(int i=0;i<23;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            CHECK(applied==640 && calls==1);
+            gw32(0,1);
+            CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            CHECK(applied==635 && !thread.audio_helper && !audio_helpers);
+        }else if(mode==12){
+            KThread pool[4]={0};
+            for(int i=0;i<4;i++){
+                pool[i].prio=44; pool[i].state=1; pool[i].id=10+i;
+                pool[i].cpu.x[30]=0x46a00004;
+                for(int j=0;j<20;j++) CHECK(!svc_wait_sync(&pool[i],0,1,-1,&idx));
+            }
+            unsigned active,total;
+            orbitals_worker_stats(&active,&total);
+            CHECK(active==3 && total==3 && calls==3 && !pool[3].audio_helper);
+            pm_lock(&g_klock); audio_forget_nl(&pool[1]); pm_unlock(&g_klock);
+            CHECK(!svc_wait_sync(&pool[3],0,1,-1,&idx));
+            orbitals_worker_stats(&active,&total);
+            CHECK(active==3 && total==4 && pool[3].audio_helper);
+        }else{
+            for(int i=0;i<40;i++) CHECK(!svc_wait_sync(&thread,0,1,0,&idx));
+            thread.prio=42;
+            for(int i=0;i<40;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            thread.prio=44; thread.is_main=1;
+            for(int i=0;i<40;i++) CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            thread.is_main=0;
+            for(int i=0;i<40;i++){
+                thread.cpu.x[30]=i%2 ? 0x46b60000 : 0x469d0001;
+                CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+            }
+            CHECK(!calls && !audio_helpers);
+        }
+    }else if(mode==9){
         gw32(0,2); gw32(4,1);
         CHECK(!svc_wait_sync(&thread,0,2,-1,&idx) && idx==1 && offers==0);
         CHECK(!svc_wait_sync(&thread,0,2,0,&idx) && offers==0);
@@ -151,9 +234,10 @@ int main(int argc,char **argv){
     return binary
 
 
-@pytest.mark.parametrize("mode", range(10), ids=[
+@pytest.mark.parametrize("mode", range(15), ids=[
     "already-ready", "preserve-on-priority-change", "retry", "second-handle",
     "poll-other-and-cancel", "exited", "wrapped-audio", "reused-stack", "direct-audio", "writer-handoff",
+    "late-worker", "stack-worker", "pool-limit", "exclude-non-workers", "writer-clock",
 ])
 def test_mixer_thread_priority(priority_probe, mode):
     subprocess.run([priority_probe, str(mode)], check=True, timeout=5)

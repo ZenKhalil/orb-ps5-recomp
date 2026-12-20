@@ -38,6 +38,10 @@ void orbitals_take_mixer_stats(uint64_t *late, uint64_t *empty) {
     *empty = 13;
 }
 uint64_t orbitals_take_wake_lateness(void) { return 600999; }
+void orbitals_take_writer_stats(uint64_t *a,uint64_t *b,uint64_t *c,uint64_t *d){
+    *a=3; *b=30001000; *c=5000000; *d=1;
+}
+void orbitals_worker_stats(unsigned *a,unsigned *t){ *a=2; *t=4; }
 void orbitals_take_mix_stats(uint32_t *ch, uint32_t *gain, uint32_t *debt,
                              uint64_t *energy, uint64_t *mid, uint64_t *slow, uint32_t *focus) {
     *focus=2;
@@ -94,7 +98,7 @@ void orbitals_ps5_klog(const char *message) {
                              "input_gap_us=130000 cursor_updates=468 busy_offers=3 packet_frames=512 ring_frames=1536 "
                              "codec_tasks=280 codec_batch_us=10123 helper_tasks=100 "
                              "primary_channels=2 gain_pct=90 peak_debt_frames=1536 slow_512=12 "
-                             "power_ppm=10000 mid_power_ppm=5000 focus_mode=2\n")) abort();
+                             "power_ppm=10000 mid_power_ppm=5000 focus_mode=2 audio_workers=2 audio_promotions=4 writer_cycles=3 writer_outside_us=30001 writer_wait_us=5000 writer_over_10290=1\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }

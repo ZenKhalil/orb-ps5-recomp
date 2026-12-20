@@ -32,6 +32,12 @@ int main(void){
     u32 l=i<256 ? edge[i/16] : next(), r=i<256 ? edge[i%16] : next();
     f32 a,b;
     memcpy(&a,&l,4); memcpy(&b,&r,4);
+    for(int op=0;op<=6;op++){
+      if(swr_fcmz_32(op,a)!=(swr_fcmz_32)(op,a)) return 2;
+    }
+    for(int rm=0;rm<=4;rm++) for(int u=0;u<=1;u++){
+      if(swr_fcvt_32(a,rm,u)!=(swr_fcvt_32)(a,rm,u)) return 3;
+    }
     for(int op=4;op<=11;op++){
       f32 fast=swr_fop2_32(op,a,b), ref=(swr_fop2_32)(op,a,b);
       if(memcmp(&fast,&ref,4)){
@@ -40,6 +46,11 @@ int main(void){
       }
     }
   }
+  const f32 cuts[]={-.5f,.5f,-1.5f,1.5f,2.5f,-2.5f,0x1p31f,-0x1p31f,0x1p32f,
+                    0x1.fffffep30f,-0x1.fffffep30f,0x1.fffffep31f,0x1.000002p31f};
+  for(unsigned i=0;i<sizeof cuts/sizeof cuts[0];++i)
+    for(int mode=0;mode<5;mode++) for(int u=0;u<2;u++)
+      if(swr_fcvt_32(cuts[i],mode,u)!=(swr_fcvt_32)(cuts[i],mode,u)) return 4;
   return 0;
 }
 """)

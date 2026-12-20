@@ -2325,14 +2325,28 @@ def test_writer_tail_completes_read_during_late_wake(device_clock, cost, drift, 
 
 @pytest.fixture(scope="module")
 def quarter_second_clock(device_clock):
-    """Reuse the device harness with interruptions every 250 ms."""
+    return build_quarter_clock(device_clock, multi=False)
+
+
+@pytest.fixture(scope="module")
+def ring_clock(device_clock):
+    return build_quarter_clock(device_clock, multi=True)
+
+
+def build_quarter_clock(device_clock, multi):
+    """Keep the original serialized writer and test a space-driven writer separately."""
     work = device_clock.parent
-    source = work / "quarter.c"
+    binary = work / ("quarter_ring" if multi else "quarter")
+    source = binary.with_suffix(".c")
     code = (work / "clock.c").read_text()
     for cursor in ("next_peak", "next_row"):
         original = f"{cursor}*5000000000ull"
         assert code.count(original) == 1
         code = code.replace(original, f"{cursor}*250000000ull")
+    if multi:
+        original = "sent!=stream.consumed) return;"
+        assert code.count(original) == 1
+        code = code.replace(original, "sent-stream.consumed+packet>=stream.cap) return;")
     # Check every physical read, including priming and all secondary sources.
     source.write_text(code.replace("    unsigned before=ring_avail();", """
     if(!audio_native_rate() || !output_queue.native_rate) exit(150);
@@ -2341,7 +2355,6 @@ def quarter_second_clock(device_clock):
     for(OrbitalsAudioSource *s=audio_sources;s;s=s->next)
         if(!ppm && s->queue.rate!=1.) exit(153);
     unsigned before=ring_avail();"""))
-    binary = work / "quarter"
     strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
     subprocess.run([shutil.which("cc"), "-std=gnu11", "-O2", "-fshort-wchar", "-pthread",
                     "-ffunction-sections", "-fdata-sections", strip, "-I", work / "staged",
@@ -2350,9 +2363,9 @@ def quarter_second_clock(device_clock):
     return binary
 
 
-def native_marker(clock, mode, cost, floor, ppm, wake, offset, packet):
+def native_marker(clock, mode, cost, floor, ppm, wake, offset, packet, ring=None):
     marker = 32 * 48000
-    args = [0, ppm, packet, 1, 7, 0, 64, marker, 0, 4, mode, 2500, 0, 0, packet, 2, 1, 0, "retries"]
+    args = [0, ppm, packet, 1, 7, 0, 64, marker, 0, 4, mode, 2500, 0, 0, ring or packet, 2, 1, 0, "retries"]
     env = dict(os.environ, PACKET_US=str(cost), TIMING_BINS="1", WAKE_OFFSET_US=str(offset),
                REPORT_AUDIO_REPAIR="1")
     raw = subprocess.check_output([clock, *map(str, args)], text=True, timeout=30, env=env,
@@ -2387,3 +2400,21 @@ def test_continuous_repeated_supply_gaps(quarter_second_clock, cost, floor, ppm,
 
 def test_long_backlog_recovery_keeps_quiet_onset(device_clock):
     subprocess.run([device_clock, "deep_trim"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize("ring", [512, 2048])
+def test_direct_partial_read_after_worker_delay(ring_clock, ring):
+    """The next packet completes a partial device read before its deadline."""
+    delay = native_marker(ring_clock, "direct", 10060, 25, 250, 23000, 0, 512, ring)
+    assert 0 < delay <= 46
+
+
+@pytest.mark.parametrize("ring", [512, 2048])
+@pytest.mark.parametrize("floor", [20, 25])
+@pytest.mark.parametrize("ppm", [-500, 0, 250])
+@pytest.mark.parametrize("wake", [0, 23000, 30000])
+@pytest.mark.parametrize("offset", [0, 10000])
+def test_direct_timely_source(ring_clock, ring, floor, ppm, wake, offset):
+    """Producer sensitivity control for the repeated supply gaps matrix."""
+    delay = native_marker(ring_clock, "direct", 10050, floor, ppm, wake, offset, 512, ring)
+    assert 0 < delay <= 46

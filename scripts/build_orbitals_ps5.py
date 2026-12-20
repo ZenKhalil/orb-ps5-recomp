@@ -101,7 +101,8 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
         raise ValueError("Expected one main-thread flag")
     rt_h_patched = rt_h_patched.replace(
         thread_flag, "  int is_main, ps5_smx_boosted, ps5_wwise;\n"
-        "  u32 ps5_smx_handle; uintptr_t ps5_smx_event;"
+        "  unsigned audio_checks, audio_hits, audio_misses; int audio_helper;\n"
+        "  u32 ps5_smx_handle; uintptr_t ps5_smx_event; u64 smx_return_ns;"
     )
     rt_h_patched = rt_h_patched.replace(
         "#include <string.h>\n", """#include <string.h>
@@ -653,7 +654,7 @@ g_logf=fopen(p,"w");
 }
 static void audio_output_worker(void* unused){""",
         "  u64 next=plat_ns();": "  u64 next=plat_ns(),last_render=next,late_until=0,empty_until=0;\n"
-            "  AudioDeviceClock device_clock={0};\n"
+            "  AudioDeviceClock device_clock={0};\n  u64 supply_check=0, supply_frames=0;\n  unsigned reliable=0;\n"
             "  unsigned refills=0, restart_mark=0, offer_mark=0, padding=0, silent=0;\n"
             "  int long_gap=0, recovery=RECOVERY_NEW, short_refill=0, drained_bridge=0, reduced=0, trimmed=0, can_pad=0;\n"
             "  u64 restart_by=0, debt_until=0, handoff_start=0, handoff_until=0;\n"
@@ -728,6 +729,24 @@ static void audio_output_worker(void* unused){""",
             """
     int primary_only=!secondary_active();
     if(audio_native_rate()) output_queue.clock_ratio=audio_clock_ratio(&device_clock,now);
+    /* Never rely on a new packet to complete a grain during a
+       persistent source deficit. Require two full seconds of near
+       real-time production and clear the history after any restart. */
+    if(buffer_mode==BUFFER_DIRECT){
+      if(!primary_only || !output_queue.primed || output_queue.accepted<supply_frames){
+        reliable=0;
+        supply_check=0;
+      }else if(!supply_check || now-supply_check>=1000000000ull){
+        if(supply_check){
+          u64 due=(now-supply_check)*48/1000000;
+          if(output_queue.accepted-supply_frames+SWR_AUDIO_FRAMES>=due){
+            if(reliable<2) reliable++;
+          }else reliable=0;
+        }
+        supply_frames=output_queue.accepted;
+        supply_check=now;
+      }
+    }
     int late_handoff=primary_handoff==HANDOFF_LATE;
     if(primary_handoff==HANDOFF_RESCUE) rescue_until=now+5000000ull;
     primary_handoff=0; safety_polls=0;
@@ -795,6 +814,14 @@ static void audio_output_worker(void* unused){""",
       }
       if(extend && !bridge && real && real<ORB_AUDIO_GRAIN &&
          now+500000ull<handoff_until) minimum=1;
+      /* When the worker wakes late between two reads, count the
+         partial grain only within the ordinary low-latency reserve.
+         A longer debt needs the existing recovery path. */
+      if(buffer_mode==BUFFER_DIRECT && reliable==2 && solo && extend &&
+         real>=ORBITALS_LOOKAHEAD && real<ORB_AUDIO_GRAIN &&
+         real+output_queue.count+__atomic_load_n(&audio_primary_backlog,__ATOMIC_RELAXED)
+            <=output_queue.reserve &&
+         audio_can_finish_read(&device_clock,now)) minimum=1;
       if(extend && recovery==RECOVERY_TIMED && retry){
         /* We saw a full read in the ring. After it drains, use only
            4.5 ms of the 5.33 ms device period, measured from the last
@@ -1094,6 +1121,16 @@ static double audio_clock_ratio(AudioDeviceClock* c,u64 now){
     c->low=phase;
   }else if(phase<c->low) c->low=phase;
   return c->ratio;
+}
+/* An arriving packet can still complete the current grain between two
+   device reads. Require a calibrated clock and leave time for two worker
+   polls. Do not renew a deadline as a result of a late worker wake. */
+static int audio_can_finish_read(const AudioDeviceClock *c,u64 now){
+  if(!c->calibrated || now<c->start || c->samples<c->origin) return 0;
+  double elapsed=(double)(now-c->start)/1e9;
+  double predicted=c->baseline+((double)(c->samples-c->origin)/48000.)*c->ratio;
+  double age=elapsed-predicted;
+  return age>=0. && age<.00375;
 }
 static unsigned audio_device_target(void){
   return (buffer_mode==BUFFER_DIRECT ? 5u : 8u)*SWR_AUDIO_FRAMES;
@@ -1768,15 +1805,80 @@ static void audio_output_worker(void* unused){""",
         "  }\n"
         "  return 0;\n"
         "}\n"
+        r"""
+/* Some audio pool threads enter through a common engine wrapper. Classify
+   repeated waits, never an isolated call. Read only the current thread's
+   saved registers. Do not take the memory lock under the kernel lock. */
+extern int orbitals_audio_stack(u64 sp,u64 fp,u64 top);
+static unsigned audio_helpers, audio_promotions;
+/* Split elapsed wall time between two successful waits on the same stream.
+   This includes descheduling and guest work, not just CPU execution. */
+static u64 writer_cycles, writer_outside_ns, writer_wait_ns, writer_over_budget;
+void orbitals_take_writer_stats(u64* count,u64* outside,u64* wait,u64* over){
+  *count=__atomic_exchange_n(&writer_cycles,0,__ATOMIC_RELAXED);
+  *outside=__atomic_exchange_n(&writer_outside_ns,0,__ATOMIC_RELAXED);
+  *wait=__atomic_exchange_n(&writer_wait_ns,0,__ATOMIC_RELAXED);
+  *over=__atomic_exchange_n(&writer_over_budget,0,__ATOMIC_RELAXED);
+}
+static void audio_writer_return(KThread* t,const KObj* event,u64 prev,u64 entered){
+  if((uintptr_t)event!=t->ps5_smx_event) return;
+  u64 now=plat_ns();
+  t->smx_return_ns=now;
+  if(!prev || entered<prev || now<entered || now-prev>1000000000ull) return;
+  __atomic_fetch_add(&writer_cycles,1,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&writer_outside_ns,entered-prev,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&writer_wait_ns,now-entered,__ATOMIC_RELAXED);
+  if(entered-prev>10290000ull) __atomic_fetch_add(&writer_over_budget,1,__ATOMIC_RELAXED);
+}
+void orbitals_worker_stats(unsigned* active,unsigned* total){
+  *active=__atomic_load_n(&audio_helpers,__ATOMIC_RELAXED);
+  *total=__atomic_load_n(&audio_promotions,__ATOMIC_RELAXED);
+}
+static int audio_wait_site(KThread* t){
+  if(t->is_main || t->id<=2 || t->ps5_wwise || t->ps5_smx_boosted) return -1;
+  u64 lr=t->cpu.x[30];
+  if(!(lr&3) && lr>=0x469D0000ULL && lr<0x46B60000ULL) return 1;
+  if(++t->audio_checks & 15u) return -1;
+  return orbitals_audio_stack(t->cpu.x[31],t->cpu.x[29],t->stack_top);
+}
+/* All transitions below are serialized by g_klock. The stream writer
+   has its own higher priority. Return the slot on exit or a role change. */
+static void audio_forget_nl(KThread* t){
+  if(t->audio_helper){
+    __atomic_fetch_sub(&audio_helpers,1,__ATOMIC_RELAXED);
+    t->audio_helper=0;
+  }
+  t->audio_hits=t->audio_misses=0;
+}
+static void audio_observe_nl(KThread* t,int site){
+  if(site<0 || t->state!=1 || t->ps5_smx_boosted || t->ps5_wwise || t->prio<=42) return;
+  if(!site){
+    t->audio_hits=0;
+    if(t->audio_helper && ++t->audio_misses>=2 &&
+       !scePthreadSetprio(pthread_self(),ps5_nx_prio_(t->prio))) audio_forget_nl(t);
+    return;
+  }
+  t->audio_misses=0;
+  if(t->audio_hits<8) ++t->audio_hits;
+  if(t->audio_hits<8) t->audio_checks=15;
+  if(t->audio_hits<8 || t->audio_helper || __atomic_load_n(&audio_helpers,__ATOMIC_RELAXED)>=3) return;
+  if(!scePthreadSetprio(pthread_self(),640)){
+    t->audio_helper=1;
+    t->audio_hits=0;
+    __atomic_fetch_add(&audio_helpers,1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&audio_promotions,1,__ATOMIC_RELAXED);
+  }
+}
+"""
         "static inline int ps5_thread_prio_(const KThread* t, int requested){\n"
-        "  return t->ps5_wwise ? 640 : ps5_nx_prio_(requested);\n"
+        "  return t->ps5_wwise || t->audio_helper ? 640 : ps5_nx_prio_(requested);\n"
         "}\n"
         "/* Called under g_klock. Retry a failed promotion on the next audio wait. */\n"
         "static inline void ps5_smx_wait_(KThread* t, const KObj* event, u32 handle){\n"
         '  if(!event->name || strcmp(event->name,"sysmix stream data")) return;\n'
         "  t->ps5_smx_event=(uintptr_t)event; t->ps5_smx_handle=handle;\n"
         "  if(t->ps5_smx_boosted) return;\n"
-        "  if(scePthreadSetprio(pthread_self(), 635)==0) t->ps5_smx_boosted=1;\n"
+        "  if(scePthreadSetprio(pthread_self(), 635)==0){ audio_forget_nl(t); t->ps5_smx_boosted=1; }\n"
         "}\n"
         + kern_c
     )
@@ -1809,6 +1911,7 @@ static void audio_output_worker(void* unused){""",
        svc_exit_thread frees the host handle. Keep the guest priority visible. */
     pm_lock(&g_klock);
     n->prio=requested;
+    if(requested<=42) audio_forget_nl(n);
     if(n->state==1 && !n->ps5_smx_boosted){
       void* hp=__atomic_load_n(&n->host,__ATOMIC_ACQUIRE);
       if(hp) (void)scePthreadSetprio(*(pthread_t*)hp,ps5_thread_prio_(n,requested));
@@ -1818,6 +1921,15 @@ static void audio_output_worker(void* unused){""",
   }""",
         1,
     )
+    end_thread = "pm_lock(&g_klock); t->state=2; kobj_signal_nl(&t->o);"
+    cv = "static u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout){\n  pm_lock(&g_klock);"
+    sync = "  if(t->cancel){ t->cancel=0; pm_unlock(&g_klock); return R_CANCELLED; }\n  u64 end="
+    if any(kern_c.count(x)!=1 for x in (end_thread, cv, sync)):
+        raise ValueError("Unexpected kernel wait or exit implementation")
+    kern_c = kern_c.replace(end_thread, end_thread.replace("t->state=2;", "audio_forget_nl(t); t->state=2;"))
+    kern_c = kern_c.replace(cv, cv.replace("  pm_lock", "  int site=timeout ? audio_wait_site(t) : -1;\n  pm_lock")
+                            + "\n  audio_observe_nl(t,site);")
+    kern_c = kern_c.replace(sync, sync.replace("  u64 end=", "  audio_observe_nl(t,site);\n  u64 end="))
     # Repair logging can flush the file and stderr while audio is waiting
     # for g_klock. Capture the sampled details and log from the frontend.
     repair = r'''static void heal_note(const char* what, u64 addr, u32 v){
@@ -1871,16 +1983,27 @@ static void heal_note(const char* what, u64 addr, u32 v){
     ready = "if(objs[i]->is_signaled(objs[i])){ *out_idx=i;"
     if kern_c.count(ready) != 1:
         raise ValueError("Expected one signaled wait result")
-    kern_c = kern_c.replace(ready, ready + " if(timeout!=0) ps5_smx_wait_(t,objs[i],hs[i]);")
+    kern_c = kern_c.replace(ready, ready + """
+      if(timeout!=0){
+        int same=(uintptr_t)objs[i]==writer_event;
+        ps5_smx_wait_(t,objs[i],hs[i]);
+        audio_writer_return(t,objs[i],same ? writer_prev : 0,writer_entry);
+      }""")
     # Never enter the mixer with g_klock held. The saved event is only
     # an identity token. The live stream owns the reference under g_smx_lk.
     handles = "  for(u32 i=0;i<n;i++) hs[i]=gr32(hptr+i*4);"
     if kern_c.count(handles) != 1:
         raise ValueError("Expected one guest wait handle list")
     kern_c = kern_c.replace(handles, handles + """
-  if(timeout!=0 && t->ps5_smx_event){
+  int site=timeout && n ? audio_wait_site(t) : -1;
+  u64 writer_prev=0, writer_entry=0;
+  uintptr_t writer_event=t->ps5_smx_event;
+  if(timeout!=0 && writer_event){
     extern int orbitals_smx_offer(uintptr_t event);
     for(u32 i=0;i<n;i++) if(hs[i]==t->ps5_smx_handle){
+      writer_prev=t->smx_return_ns;
+      t->smx_return_ns=0; /* Ignore cancelled, timed-out or unrelated wakeups. */
+      writer_entry=plat_ns();
       orbitals_smx_offer(t->ps5_smx_event);
       break;
     }
@@ -3393,6 +3516,24 @@ int mem_unmap_with(u64 a,u64 s,void (*before)(void*),void* ctx){
         "}",
         1,
     )
+    # Sample only a live stack. Avoid waiting on a concurrent mapping change.
+    mem_c += r"""
+int orbitals_audio_stack(u64 sp,u64 fp,u64 top){
+  if(!sp || sp>fp || fp>=top || top>AS_SIZE || (fp&15)) return 0;
+  if(pthread_mutex_trylock(&g_memlock.l)) return -1;
+  int hit=0;
+  for(unsigned depth=0;depth<6 && fp<top && top-fp>=16;depth++){
+    if(!guest_span_readable(fp,16,16)) break;
+    u64 lr=gr64(fp+8);
+    if(!(lr&3) && lr>=0x469D0000ULL && lr<0x46B60000ULL){ hit=1; break; }
+    u64 prev=gr64(fp);
+    if(prev<=fp || prev-fp>0x100000 || (prev&15)) break;
+    fp=prev;
+  }
+  pthread_mutex_unlock(&g_memlock.l);
+  return hit;
+}
+"""
     write_if_changed(staged_dir / "mem.c", mem_c)
 
     return staged_dir
