@@ -304,6 +304,23 @@ void plat_sleep_ns(i64 ns){
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"deep_trim")){
+        SwrAudioQueue *q=&output_queue;
+        if(!swr_aq_init(q,48000)) return 95;
+        q->count=450*48; q->head=47000; q->primed=1; q->envelope=1.f;
+        q->buffer_frames=100*48; q->auto_reserve=290*48; q->steady_ticks=1000;
+        q->phase=.75; q->rate=1;
+        unsigned onset=(q->head+255*48)%q->capacity;
+        q->pcm[2*onset+1]=1e-8f;
+        audio_trim_excess_silence(q);
+        if(q->skipped!=40*48) return 96;
+        for(int i=0;i<12;i++) audio_trim_excess_silence(q);
+        if(q->skipped!=155*48 || q->count!=295*48 || (q->head+4800)%q->capacity!=onset ||
+           q->pcm[2*onset+1]!=1e-8f || q->phase!=.75 || q->rate!=1 ||
+           q->buffer_frames!=4800 || q->consumed!=q->skipped) return 97;
+        swr_aq_free(q);
+        return 0;
+    }
     if(argc==2 && !strcmp(argv[1],"trim")){
         SwrAudioQueue *q=&output_queue;
         if(!swr_aq_init(q,12000)) return 95;
@@ -2366,3 +2383,7 @@ def test_direct_marker_at_device(quarter_second_clock, packet, cost, floor, wake
 def test_continuous_repeated_supply_gaps(quarter_second_clock, cost, floor, ppm, wake, offset):
     delay = native_marker(quarter_second_clock, "continuous", cost, floor, ppm, wake, offset, 512)
     assert 0 < delay <= 300
+
+
+def test_long_backlog_recovery_keeps_quiet_onset(device_clock):
+    subprocess.run([device_clock, "deep_trim"], check=True, timeout=5)

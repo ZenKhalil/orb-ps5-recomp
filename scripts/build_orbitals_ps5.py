@@ -714,6 +714,7 @@ static void audio_output_worker(void* unused){""",
             '#include <stddef.h>\n#include "orbitals_audio_limiter.h"\nstatic OrbitalsLimiter live_limiter;\nstatic float host_gain=1.f;',
         "  host_gain=swr_audio_gain(samples,frames,host_gain);": """  float limited[SWR_AUDIO_FRAMES*2];
   if(__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){
+    live_limiter.balance=dialogue_focus==2;
     orbitals_limit(&live_limiter,samples,limited,frames);
     samples=limited;
   } else {
@@ -1155,7 +1156,8 @@ int orbitals_audio_buffered(void){
   return __atomic_load_n(&output_queue.buffer_frames,__ATOMIC_RELAXED)!=0;
 }
 void orbitals_audio_dialogue_option(const char* value){
-  __atomic_store_n(&requested_dialogue,strcmp(value,"0")!=0,__ATOMIC_RELAXED);
+  int mode=!strcmp(value,"2") ? 2 : strcmp(value,"0")!=0;
+  __atomic_store_n(&requested_dialogue,mode,__ATOMIC_RELAXED);
 }
 int orbitals_audio_dialogue_enabled(void){ return dialogue_focus; }
 void orbitals_audio_buffer_option(const char* value){
@@ -1228,13 +1230,25 @@ static void audio_trim_excess_silence(SwrAudioQueue* q){
   int steady=buffer_mode==BUFFER_AUTO && q->steady_ticks>=1000 && !audio_small_writer_active(q) &&
              q->buffer_frames>=quiet+block && q->count+2*block>=q->buffer_frames;
   if(!steady && q->count<q->buffer_frames+3*block) return;
-  unsigned pos=q->head;
-  for(unsigned i=0;i<quiet+block;i++){
-    if(q->pcm[2*pos]!=0.f || q->pcm[2*pos+1]!=0.f) return;
+  /* A 450 ms backlog can survive a whole cutscene. For a single
+     stream over 100 ms above target, reclaim up to 40 ms per tick
+     from exact silence, preserving both the target and a 100 ms
+     silent lead-in. Never scan past the available ring contents. */
+  unsigned limit=block;
+  if(buffer_mode==BUFFER_AUTO && q->count>q->buffer_frames+quiet){
+    limit=8*block;
+    if(limit>q->count-quiet) limit=q->count-quiet;
+    steady=0;
+  }
+  unsigned pos=q->head, zeros=0;
+  while(zeros<quiet+limit && q->pcm[2*pos]==0.f && q->pcm[2*pos+1]==0.f){
+    ++zeros;
     if(++pos==q->capacity) pos=0;
   }
-  for(unsigned i=0;i<block;i++) swr_aq_pop(q);
-  q->skipped+=block;
+  if(zeros<quiet+block) return;
+  unsigned trim=(zeros-quiet)/block*block;
+  for(unsigned i=0;i<trim;i++) swr_aq_pop(q);
+  q->skipped+=trim;
   if(steady){
     unsigned target=q->buffer_frames-block;
     __atomic_store_n(&q->buffer_frames,target,__ATOMIC_RELAXED);
@@ -1527,7 +1541,7 @@ static void audio_output_worker(void* unused){""",
     main_c = main_c.replace(
         '{"audio_slowdown","1",',
         '{"audio_buffer_ms","auto","auto = adaptive, direct = short native-rate queue, continuous = deep native-rate queue, sync = shorter delay, stable = extra reserve, 0 = low latency, 40-300 = fixed buffer in ms. Restart to apply."},\n'
-        '  {"audio_dialogue_focus","1","1 = reduce competing surround channels in the default stereo mix. Restart to apply."},\n'
+        '  {"audio_dialogue_focus","1","0 = original, 1 = surround focus, 2 = also lift quiet dialogue and tame loud stereo effects. Restart to apply."},\n'
         '  {"audio_slowdown","0",', 1,
     )
     main_c = main_c.replace(
@@ -2031,6 +2045,19 @@ enum SmxMode { SMX_SHARED, SMX_SYNC, SMX_BUFFERED };
    observation, so report mixer lateness alongside the longest gap. */
 static u64 smx_input_gap, smx_writes, smx_busy_offers;
 static u32 smx_packet, smx_capacity;
+/* Accumulate energy once per primary submission, before output processing.
+   The watchdog never locks the mixer or records the soundtrack. */
+static u32 smx_channels, smx_gain_pct, smx_max_debt, smx_focus_mode;
+static u64 smx_power, smx_mid_power, smx_slow_writes;
+void orbitals_take_mix_stats(u32* channels,u32* gain,u32* debt,u64* energy,u64* mid,u64* slow,u32* focus){
+  *focus=__atomic_load_n(&smx_focus_mode,__ATOMIC_RELAXED);
+  *channels=__atomic_exchange_n(&smx_channels,0,__ATOMIC_RELAXED);
+  *gain=__atomic_exchange_n(&smx_gain_pct,0,__ATOMIC_RELAXED);
+  *debt=__atomic_exchange_n(&smx_max_debt,0,__ATOMIC_RELAXED);
+  *energy=__atomic_exchange_n(&smx_power,0,__ATOMIC_RELAXED);
+  *mid=__atomic_exchange_n(&smx_mid_power,0,__ATOMIC_RELAXED);
+  *slow=__atomic_exchange_n(&smx_slow_writes,0,__ATOMIC_RELAXED);
+}
 void orbitals_take_input_stats(u64* gap,u64* writes,u64* busy,u32* packet,u32* capacity){
   *gap=__atomic_exchange_n(&smx_input_gap,0,__ATOMIC_RELAXED);
   *writes=__atomic_exchange_n(&smx_writes,0,__ATOMIC_RELAXED);
@@ -2045,6 +2072,13 @@ static u32 smx_pull_timed(SmxStream* s,float* mix,u32 frames,u64 now){
     u64 last=s->last_input_ns;
     if(last && now>last && now-last>__atomic_load_n(&smx_input_gap,__ATOMIC_RELAXED))
       __atomic_store_n(&smx_input_gap,now-last,__ATOMIC_RELAXED);
+    if(last && now>last && s->retry_packet==512 && s->rate==48000 && now-last>12500000ull)
+      __atomic_fetch_add(&smx_slow_writes,1,__ATOMIC_RELAXED);
+    if(s->late_frames>__atomic_load_n(&smx_max_debt,__ATOMIC_RELAXED))
+      __atomic_store_n(&smx_max_debt,s->late_frames,__ATOMIC_RELAXED);
+    __atomic_store_n(&smx_focus_mode,s->dialogue_focus,__ATOMIC_RELAXED);
+    __atomic_store_n(&smx_channels,s->channels,__ATOMIC_RELAXED);
+    __atomic_store_n(&smx_gain_pct,(u32)(s->gain*100.f+.5f),__ATOMIC_RELAXED);
     s->last_input_ns=now;
     __atomic_fetch_add(&smx_writes,1,__ATOMIC_RELAXED);
     __atomic_store_n(&smx_packet,s->retry_packet,__ATOMIC_RELAXED);
@@ -2172,7 +2206,19 @@ void orbitals_take_delivery_stats(u64* supplied,u64* offered){
 /* Split a refill into whole 5 ms packets with a possible shorter first
    packet. The device rejects any single submission larger than 240 frames. */
 static void smx_submit(SmxStream* owner, const float* pcm, u32 frames, u64 end){
-  if(!owner && frames) __atomic_fetch_add(&primary_frames,frames,__ATOMIC_RELAXED);
+  if(!owner && frames){
+    float power=0, mid=0;
+    for(u32 i=0;i<frames;i++){
+      float l=pcm[2*i], r=pcm[2*i+1];
+      power+=.5f*(l*l+r*r);
+      mid+=.25f*(l+r)*(l+r);
+    }
+    if(isfinite(power) && power<1e9f && isfinite(mid) && mid<1e9f){
+      __atomic_fetch_add(&smx_power,(u64)(power*1000000.f+.5f),__ATOMIC_RELAXED);
+      __atomic_fetch_add(&smx_mid_power,(u64)(mid*1000000.f+.5f),__ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&primary_frames,frames,__ATOMIC_RELAXED);
+  }
   while(frames){
     u32 take=(frames-1)%SWR_AUDIO_FRAMES+1;
     frames-=take;

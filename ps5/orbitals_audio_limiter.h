@@ -12,10 +12,49 @@ typedef struct {
     float attack[ORBITALS_LOOKAHEAD];
     double sum;
     float gain;
+    float focus_peak, focus_gain, focus_last;
+    int balance;
     unsigned cursor, filled, lowest, quiet, hold, burst, sustained;
     unsigned peak_age, train_hold;
     int empty_window;
 } OrbitalsLimiter;
+
+/* Optional dialogue mode for an already mixed stereo soundtrack. Keep
+   silence silent and use one envelope for both speakers. A peak resets
+   the detector immediately. A quiet passage returns gradually. The
+   detector and gain are in the limiter snapshot so a rejected device
+   write also rolls back the level changes. No additional sample delay. */
+static inline void orbitals_balance(OrbitalsLimiter *s, float *left, float *right) {
+    float l = *left, r = *right;
+    float peak = fmaxf(fabsf(l), fabsf(r));
+    s->focus_peak = fmaxf(peak, s->focus_peak * (1.f - 1.f/7680.f));
+    // Up to +5 dB for quiet material. A sustained loud mix settles
+    // slightly below unity. Do not lift near-silence or room noise.
+    float quiet = fminf(1.f, fmaxf(0.f, (.34f-s->focus_peak)/.24f));
+    float gate = fminf(1.f, fmaxf(0.f, (s->focus_peak-.002f)/.008f));
+    float target = 1.f + .75f*quiet*gate - .12f*fminf(1.f, fmaxf(0.f, (s->focus_peak-.34f)/.26f));
+    if (!s->focus_gain) s->focus_gain = 1.f;
+    s->focus_gain += (target-s->focus_gain) * (target < s->focus_gain ? 1.f/144.f : 1.f/3840.f);
+    // Keep the first loud effect after a quiet line out of the boost.
+    // Leave the common signal intact and reduce stereo differences.
+    float gain = fminf(s->focus_gain, fmaxf(1.f, .36f/fmaxf(s->focus_peak, .001f)));
+    float mid = .5f*l + .5f*r;
+    float side = .39f*l - .39f*r;
+    // Ramp abrupt cuts across the existing lookahead, including a
+    // transient at a packet boundary. Reductions preserve prior ceilings.
+    if (gain + .01f < s->focus_last) {
+        float step = (1.f - gain / s->focus_last) / ORBITALS_LOOKAHEAD;
+        for (unsigned j = 1; j < s->filled; ++j) {
+            unsigned k = (s->cursor + ORBITALS_LOOKAHEAD - j) % ORBITALS_LOOKAHEAD;
+            float scale = 1.f - step * (ORBITALS_LOOKAHEAD - j);
+            s->pcm[k][0] *= scale;
+            s->pcm[k][1] *= scale;
+        }
+    }
+    s->focus_last = gain;
+    *left = (mid+side)*gain;
+    *right = (mid-side)*gain;
+}
 
 /* The last millisecond of input is still inside the limiter. Preserve that
    prefix unless the entire delay line already held replaceable silence. */
@@ -34,6 +73,7 @@ static inline void orbitals_limit(OrbitalsLimiter *s, const float *in, float *ou
         unsigned at = s->cursor;
         float l = isfinite(in[2*i]) ? in[2*i] : 0.f;
         float r = isfinite(in[2*i+1]) ? in[2*i+1] : 0.f;
+        if (s->balance) orbitals_balance(s, &l, &r);
         if (s->filled < ORBITALS_LOOKAHEAD) {
             ++s->filled;
             s->gain = 1.f;

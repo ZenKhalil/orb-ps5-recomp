@@ -380,6 +380,27 @@ def stage_ps5_hot_cpu_h(upstream: Path, gen_dir: Path) -> Path:
             "#define fp_sqrt64(x)    ps5_fp_sqrt64_((x))\n"
         )
         cpu_h = cpu_h.replace(fp_anchor, ps5_fp_fast, 1)
+    # a64.py emits one external call per lane for these vector operations.
+    # Specialize the constant selector while compiling each hot chunk.
+    # Keep the reference helper for NaN payloads, infinity and zero ties.
+    if "f32 swr_fop2_32(int sel," in cpu_h:
+        lane_ops = """
+SWR_INLINE f32 ps5_lane_op32_(int op, f32 a, f32 b){
+  if(__builtin_expect(__builtin_isfinite(a) & __builtin_isfinite(b), 1)){
+    if(op >= 4 && op <= 7){
+      if((a != 0.f) | (b != 0.f))
+        return (op & 1) ? (a < b ? a : b) : (a > b ? a : b);
+    }else if(op==8) return (f32)__builtin_fabs((f64)a - (f64)b);
+    else if(op==9) return a*b;
+    else if(op==10) return (f32)(2.0 - (f64)a*(f64)b);
+    else if(op==11) return (f32)((3.0 - (f64)a*(f64)b)*0.5);
+  }
+  return (swr_fop2_32)(op,a,b);
+}
+#define swr_fop2_32(op,a,b) ps5_lane_op32_((op),(a),(b))
+"""
+        end = cpu_h.rindex("\n#endif")
+        cpu_h = cpu_h[:end] + lane_ops + cpu_h[end:]
     # Remove per-lane NaN branch + external swr_fnan* call in hot SIMD chunks so Clang -O3 -mavx2
     # auto-vectorizes NEON 4x32-bit FADD/FSUB/FMUL into single vaddps/vsubps/vmulps (4x-6x faster Wwise FFT/IMDCT).
     fnan_block = (

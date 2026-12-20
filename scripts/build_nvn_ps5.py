@@ -1082,6 +1082,39 @@ static int pw_state_byte(const char *text, unsigned *value) {
 """ + reader, 1)
             text = text.replace(scan, "if (!pw_state_byte(f2 + 2 * k, &v)) break;", 1)
     elif name == "vk_replay.c":
+        # Visibility results can outlive a render pass and several submissions.
+        # Reserve more slots on startup. Never reset a pending result or
+        # wait on the current (possibly unsubmitted) command buffer.
+        text = text.replace("NQ = 4096", "NQ = 32768", 1)
+        text = text.replace("static uint32_t g_qnext;", "static uint32_t g_qnext, g_qcount;", 1)
+        start = text.index("static int q_alloc(void) {")
+        end = text.index("\n}", start) + 2
+        text = text[:start] + """static int q_alloc(void) {
+    for (uint32_t k = 0; k < g_qcount; ++k) {
+        uint32_t q = (g_qnext + k) % g_qcount;
+        if (atomic_load(&g_qbusy[q])) continue;
+        g_qnext = q + 1;
+        atomic_store(&g_qbusy[q], 1);
+        vkResetQueryPool(g_vk.dev, R0.qp, q, 1);
+        return (int)q;
+    }
+    RED_ONCE(3, "all %u occlusion queries in flight", g_qcount);
+    return -1;
+}""" + text[end:]
+        start = text.index("    VkQueryPoolCreateInfo qci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION")
+        end = text.index("    vkResetQueryPool(g_vk.dev, R0.qp, 0, NQ);", start)
+        end += len("    vkResetQueryPool(g_vk.dev, R0.qp, 0, NQ);")
+        text = text[:start] + """    VkQueryPoolCreateInfo qci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, NQ, 0};
+    while (vkCreateQueryPool(g_vk.dev, &qci, NULL, &R0.qp) != VK_SUCCESS) {
+        R0.qp = VK_NULL_HANDLE;
+        if (qci.queryCount <= 4096) return -1;
+        qci.queryCount /= 2;
+    }
+    g_qcount = qci.queryCount;
+    g_qnext = 0;
+    for (uint32_t i = 0; i < g_qcount; ++i) atomic_store(&g_qbusy[i], 0);
+    VKLOG("occlusion query capacity %u", g_qcount);
+    vkResetQueryPool(g_vk.dev, R0.qp, 0, g_qcount);""" + text[end:]
         # A strided transfer ends at its last block. Padding after the final
         # row or slice may already belong to a different allocation.
         layout_start = text.index("static int copy_layout(")

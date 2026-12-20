@@ -80,6 +80,18 @@ int main(int argc,char **argv){
         }
     }else if(mode==12){
         for(unsigned i=at;i<6400;i+=160) data[2*i+1]=-1.75f;
+    }else if(mode>=100){
+        dialogue_focus=1+(mode&1);
+        int scene=(mode-100)/2;
+        for(unsigned i=0;i<6400;i++){
+            float v=(scene==2 ? .60f : scene==3 ? 0.f : .06f)*sinf(i*.026179939f);
+            data[2*i]=v;
+            data[2*i+1]=scene==1 ? -v : v;
+            if(scene==4 && i==4800) data[2*i+1]=12.f;
+            if(scene==5 && i==4800) data[2*i+1]=NAN;
+            if(scene==6 && i==4800) data[2*i+1]=.65f;
+            if(scene==7 && i==4800) data[2*i]=.65f;
+        }
     }else if(mode>=13){
         /* An effect repeated every 10-25 ms over a steady reference. */
         for(unsigned i=at;i<at+3601;i+=(mode-11)*240) data[2*i+1]=-2.f;
@@ -237,3 +249,27 @@ def test_spaced_effects_do_not_pump_between_hits(peak_probe, spacing):
     assert max(between) - min(between) <= 2
     assert max(map(abs, pcm)) <= 29491
     assert left[-1] > left[last] + 800
+
+def test_dialogue_balance_levels_and_delay(peak_probe):
+    def measure(mode):
+        pcm = capture(peak_probe, 0, mode=mode)
+        assert next(i for i, x in enumerate(pcm[::2]) if x) == 49
+        return math.sqrt(sum(x*x for x in pcm[-1920:]) / 1920)
+    center, side, loud = (20 * math.log10(measure(i+1) / measure(i)) for i in (100, 102, 104))
+    assert 4 < center < 5
+    assert 2 < center-side < 2.3
+    assert -1.2 < loud < -1
+    assert not any(capture(peak_probe, 0, mode=107))
+
+
+@pytest.mark.parametrize("mode", [101, 103, 105, 109, 111, 113])
+def test_dialogue_balance_packet_invariance(peak_probe, mode):
+    data = capture(peak_probe, 0, mode=mode)
+    for n in (1, 17, 137):
+        assert data == capture(peak_probe, 0, n, mode)
+    assert max(map(abs, data)) <= 29492
+    if mode == 113:
+        swapped = capture(peak_probe, 0, mode=115)
+        assert data[::2] == swapped[1::2]
+        assert data[1::2] == swapped[::2]
+        assert data[2*(4800+48)+1] <= 21300

@@ -127,7 +127,7 @@ def test_playback_recovers_after_port_open_fails(audio_runner, synchronous, stop
                    env=env, check=True, timeout=5)
 
 
-@pytest.mark.parametrize("delay,focus", [(90, 1), (40, 0), (300, 1)])
+@pytest.mark.parametrize("delay,focus", [(90, 1), (40, 0), (300, 1), (90, 2)])
 def test_first_stream_after_idle_gets_its_full_reserve(audio_runner, delay, focus):
     raw = subprocess.check_output([audio_runner, "0", "0", str(delay), str(focus)],
                                   text=True, timeout=5)
