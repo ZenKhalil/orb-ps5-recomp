@@ -718,13 +718,22 @@ int main(int argc,char **argv){
         orbitals_take_input_stats(&gap,&writes,&busy,&size,&capacity);
         return gap || writes || busy || size || capacity;
     }
-    if(argc==2 && !strcmp(argv[1],"stage-packet")){
+    if((argc==2 || argc==3) && !strcmp(argv[1],"stage-packet")){
         if(pthread_mutex_init(&g_smx_lk.l,NULL) || !swr_aq_init(&output_queue,48000)) return 140;
         worker_running=1;
         output_queue.buffer_frames=4800;
         swr_audio_set_low_latency(1);
         output_queue.primed=1;
         stream.cap=513;
+        if(argc==3){
+            buffer_mode=BUFFER_DIRECT;
+            stream.cap=2049;
+            next_write=20000000;
+            stream.drained_ns=next_write-10050000;
+            gw32(stream.buf+68,2000);
+            gw32(stream.buf+4100,2000);
+        }
+
         packet=stream.retry_packet=512;
         stream.data_ev=&data_ready;
         g_smx=&stream;
@@ -732,7 +741,21 @@ int main(int argc,char **argv){
         stream.consumed=stream.observed_end=sent=48000;
         stream.late_frames=32;
         marker=sent+512;
-        publish_packet();
+        if(argc==3){
+            /* Reject extra data, a burst, and a writer with insufficient
+               time left for a poll. None may change the ring cursor. */
+            publish_packet();
+            u32 wp=gr32(stream.buf+4100);
+            gw32(stream.buf+4100,wp+1);
+            orbitals_smx_offer((uintptr_t)&data_ready);
+            gw32(stream.buf+4100,wp);
+            stream.drained_ns=next_write-2000000;
+            orbitals_smx_offer((uintptr_t)&data_ready);
+            stream.drained_ns=next_write-10600000;
+            orbitals_smx_offer((uintptr_t)&data_ready);
+            if(gr32(stream.buf+68)!=2000 || stream.staged || output_queue.count || events) return 147;
+            stream.drained_ns=next_write-10050000;
+        }else publish_packet();
         orbitals_smx_offer((uintptr_t)&data_ready);
         if(stream.staged!=480 || output_queue.count!=32 || stream.late_frames ||
            stream.consumed!=sent || events!=1) return 141;
@@ -2287,8 +2310,9 @@ def test_writer_restart_survives_a_slow_device_clock(device_clock):
 def test_input_stats_count_new_primary_writes_across_reporting_intervals(device_clock):
     subprocess.run([device_clock, "input-stats"], check=True, timeout=5)
 
-def test_writer_reuses_one_packet_without_advancing_playback(device_clock):
-    subprocess.run([device_clock, "stage-packet"], check=True, timeout=5)
+@pytest.mark.parametrize("args", [[], ["four"]])
+def test_writer_reuses_one_packet_without_advancing_playback(device_clock, args):
+    subprocess.run([device_clock, "stage-packet", *args], check=True, timeout=5)
 
 
 @pytest.mark.parametrize("offset_us,late_us", [(160000, 43000), (145000, 39000)])
@@ -2417,4 +2441,14 @@ def test_direct_partial_read_after_worker_delay(ring_clock, ring):
 def test_direct_timely_source(ring_clock, ring, floor, ppm, wake, offset):
     """Producer sensitivity control for the repeated supply gaps matrix."""
     delay = native_marker(ring_clock, "direct", 10050, floor, ppm, wake, offset, 512, ring)
+    assert 0 < delay <= 46
+
+
+@pytest.mark.parametrize("floor", [20, 25])
+@pytest.mark.parametrize("ppm", [-500, 0, 250])
+@pytest.mark.parametrize("wake", [0, 23000, 30000])
+@pytest.mark.parametrize("offset", [0, 10000])
+def test_direct_serial_writer_on_large_ring(quarter_second_clock, floor, ppm, wake, offset):
+    """The game can wait for an empty ring even when four packets would fit."""
+    delay = native_marker(quarter_second_clock, "direct", 10050, floor, ppm, wake, offset, 512, 2048)
     assert 0 < delay <= 46

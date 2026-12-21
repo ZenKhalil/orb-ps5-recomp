@@ -636,7 +636,7 @@ g_logf=fopen(p,"w");
         "void orbitals_audio_flush_source(const void* owner);\n"
         "void orbitals_audio_restart_source(const void* owner);\n"
         "int orbitals_audio_threaded(void);\n"
-        "int orbitals_audio_can_stage(void);\n"
+        "int orbitals_audio_can_stage(int large_ring);\n"
         "int orbitals_audio_buffered(void);\n"
         "void orbitals_audio_buffer_option(const char* value);\n"
         "void orbitals_audio_size_buffer(unsigned packet_frames);\n"
@@ -1188,9 +1188,10 @@ void orbitals_audio_note_poll(u64 now){
   }
   last=now;
 }
-int orbitals_audio_can_stage(void){
+int orbitals_audio_can_stage(int large_ring){
   pm_lock(&queue_lock);
-  int ok=(buffer_mode==BUFFER_AUTO || audio_native_rate()) && output_queue.primed &&
+  int mode_ok=large_ring ? buffer_mode==BUFFER_DIRECT : buffer_mode==BUFFER_AUTO || audio_native_rate();
+  int ok=mode_ok && output_queue.primed &&
          output_queue.buffer_frames && !secondary_active();
   pm_unlock(&queue_lock);
   return ok;
@@ -2261,6 +2262,7 @@ void orbitals_take_input_stats(u64* gap,u64* writes,u64* busy,u32* packet,u32* c
 static u32 smx_pull_timed(SmxStream* s,float* mix,u32 frames,u64 now){
   u64 before=s->observed_end;
   u32 got=smx_pull(s,mix,frames);
+  if(got && s->consumed==s->observed_end) s->drained_ns=now;
   if(!s->separate && s->observed_end>before){
     u64 last=s->last_input_ns;
     if(last && now>last && now-last>__atomic_load_n(&smx_input_gap,__ATOMIC_RELAXED))
@@ -2547,14 +2549,21 @@ int orbitals_smx_offer(uintptr_t event){
     s->wait_writer=1;
     orbitals_audio_note_writer(s->retry_packet);
     u64 now=guest_ns();
-    /* Two 240-frame reads leave a 32-frame tail on a full 512-frame
-       ring. Waiting for the third poll stalls production of the next
-       block. For an established writer, move just this packet out of
-       the guest ring. Only overdue frames may enter playback now. */
-    if(!s->staged && s->retry_packet==512 && s->cap==513 && s->consumed>=48000 &&
+    /* Two 240-frame reads leave a 32-frame tail. A writer can wait
+       for that tail even on a four-packet ring. Only release a single
+       complete packet. Keep its samples on their original mixer ticks.
+       In Direct mode on the large ring, only intervene if production
+       has missed two mixer ticks (480 frames) but can still finish
+       with a half-ms poll to spare before the next packet deadline.
+       Leave burst writes and overloaded producers on normal pacing. */
+    u64 refill_ns=s->drained_ns && now>=s->drained_ns ? now-s->drained_ns : 0;
+    int single=s->cap==513;
+    int four=s->cap==2049 && refill_ns>2*5000000ull &&
+             refill_ns<=512ull*1000000000ull/48000-500000ull;
+    if(!s->staged && s->retry_packet==512 && (single || four) && s->consumed>=48000 &&
        s->late_frames<512 && now<=s->refill_until && now<=g_smx_deadline &&
-       gr32(s->buf+68)==(gr32(s->buf+4100)+1)%s->cap &&
-       orbitals_audio_can_stage() &&
+       (gr32(s->buf+68)+512)%s->cap==gr32(s->buf+4100) &&
+       orbitals_audio_can_stage(four) &&
        orbitals_audio_room(NULL,SMX_QUEUE_TICKS*SWR_AUDIO_FRAMES)>=512){
       memset(s->pending,0,sizeof s->pending);
       u32 got=smx_pull_timed(s,s->pending,512,now);
@@ -2681,7 +2690,7 @@ int orbitals_smx_offer(uintptr_t event){
     svc_c = svc_c.replace(
         rate_field, rate_field + "\n  u32 rate_phase, late_frames; u64 refill_until; int separate, dialogue_focus, late_notify;"
         "\n  u32 packet_frames, sized_frames, previous_write, retry_packet; u64 observed_end, empty_run, last_input_ns; int wait_writer;"
-        "\n  u32 staged, staged_pos; float pending[512*2];"
+        "\n  u64 drained_ns; u32 staged, staged_pos; float pending[512*2];"
         "\n  u32 held; float history[3][2];", 1
     )
     # Assign a bus once. Removing an older stream must not strand queued
@@ -2884,7 +2893,7 @@ static u32 smx_mix_stereo(SmxStream* s,float* mix,const u8* base,u32 cursor,u32 
     svc_c = svc_c.replace(
         reset_anchor, reset_anchor + " s->rate_phase=0; s->held=0; s->late_frames=0; s->refill_until=0;"
         "\n      s->packet_frames=s->sized_frames=s->previous_write=s->retry_packet=0;"
-        "\n      s->observed_end=s->empty_run=s->last_input_ns=0; s->wait_writer=0; s->staged=s->staged_pos=0;"
+        "\n      s->observed_end=s->empty_run=s->last_input_ns=s->drained_ns=0; s->wait_writer=0; s->staged=s->staged_pos=0;"
         "\n      s->dialogue_focus=orbitals_audio_dialogue_enabled();", 1
     )
 

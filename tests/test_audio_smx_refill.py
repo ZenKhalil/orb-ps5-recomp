@@ -51,7 +51,7 @@ void logf_(int level, const char *fmt, ...) {}
 void orbitals_hud_note_audio_underruns(uint64_t count) {}
 /* Synchronous fallback mixes multiple streams before releasing the lock. */
 int orbitals_audio_threaded(void) { return 0; }
-int orbitals_audio_can_stage(void) { return 0; }
+int orbitals_audio_can_stage(int large_ring) { return 0; }
 int orbitals_audio_buffered(void) { abort(); }
 void orbitals_audio_size_buffer(unsigned frames) { abort(); }
 void orbitals_audio_note_poll(u64 now) { abort(); }
