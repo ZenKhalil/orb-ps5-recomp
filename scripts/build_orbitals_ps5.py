@@ -2552,14 +2552,16 @@ int orbitals_smx_offer(uintptr_t event){
     /* Two 240-frame reads leave a 32-frame tail. A writer can wait
        for that tail even on a four-packet ring. Only release a single
        complete packet. Keep its samples on their original mixer ticks.
-       In Direct mode on the large ring, only intervene if production
-       has missed two mixer ticks (480 frames) but can still finish
-       with a half-ms poll to spare before the next packet deadline.
-       Leave burst writes and overloaded producers on normal pacing. */
+       A refill just before the second tick can miss the same
+       handoff as one after it. In Direct mode, open that last poll
+       only if at least half a mixer tick is already owed. Otherwise
+       keep normal pacing. Always leave a poll before the deadline. */
     u64 refill_ns=s->drained_ns && now>=s->drained_ns ? now-s->drained_ns : 0;
     int single=s->cap==513;
-    int four=s->cap==2049 && refill_ns>2*5000000ull &&
-             refill_ns<=512ull*1000000000ull/48000-500000ull;
+    const u64 poll_ns=500000ull, two_ticks_ns=2*5000000ull;
+    int last_poll=refill_ns>=two_ticks_ns-poll_ns && s->late_frames>=SWR_AUDIO_FRAMES/2;
+    int four=s->cap==2049 && (refill_ns>two_ticks_ns || last_poll) &&
+             refill_ns<=512ull*1000000000ull/48000-poll_ns;
     if(!s->staged && s->retry_packet==512 && (single || four) && s->consumed>=48000 &&
        s->late_frames<512 && now<=s->refill_until && now<=g_smx_deadline &&
        (gr32(s->buf+68)+512)%s->cap==gr32(s->buf+4100) &&
