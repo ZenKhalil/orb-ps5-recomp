@@ -128,7 +128,67 @@ def write_discovered(path: Path, key: str, entries: list[int]) -> None:
 
 # Version the generated C as well as object files. An old code directory
 # otherwise survives an update when the game and hint set haven't changed.
-PACKED_CODE_VERSION = 1
+PACKED_CODE_VERSION = 2
+
+
+def _audio_leaf(code: str, start: int) -> str:
+    """Let Clang keep a self-contained audio loop's registers in local storage.
+
+    Only optimize the translator's static, call-free subset. Keep the original
+    entry dispatcher (including interior entries) and merge normal returns to
+    publish the final register file. An unfamiliar operand or exit opts out.
+    """
+    if not 0x46980000 <= start < 0x46B80000 or len(code) > 65536:
+        return code
+    prologue = " u8* const M=c->mem;\n"
+    if prologue not in code or not code.endswith("\n}"):
+        return code
+    head, body = code[:-2].split(prologue, 1)
+    # Limit promotion to packed integer loops. In a mixed loop, changing
+    # FMA register allocation can change a NaN payload later reused as bits.
+    if "vec_ " not in body or body.count("c->v[") < 4:
+        return code
+    if re.search(r"\b(?:f32|f64|float|double|F[A-Z_0-9]+|fp_\w+|swr_f\w+|v_f\w+)\b|\.d?f\[", body):
+        return code
+    # Failed entry lookups dispatch on the original CPU before executing
+    # any instructions. No other dynamic exits can bypass writeback.
+    lines = body.splitlines()
+    labels = set()
+    loop = False
+    exits = 0
+    regs = set()
+    for i, line in enumerate(lines):
+        if i == 0 and line.startswith(" if(UNLIKELY(e!="):
+            continue
+        if line == "  default: CALLDYN(c->pc); return; }":
+            continue
+        if re.fullmatch(r"L_[0-9A-F]+:", line):
+            labels.add(line[:-1])
+        jump = re.search(r"goto (L_[0-9A-F]+);", line)
+        if jump and jump[1] in labels:
+            loop = True
+        if re.fullmatch(r" c->pc=c->x\[\d+\]; return;", line):
+            line = line.replace("return;", "goto ps5_done;")
+            exits += 1
+        if re.search(r"\b(?:return|CALLDYN|UNDEF|RX|SET\w*)\b|c->rt|goto D_", line):
+            return code
+        for bank, n in re.findall(r"c->([xv])\[(\d+)\]", line):
+            regs.add((bank, int(n)))
+        line = re.sub(r"c->([xv])\[(\d+)\]", r"ps5_rf.\1[\2]", line)
+        # Only known flag helpers may receive the original CPU pointer.
+        check = re.sub(r"\b(?:adds|subs|sbcs|logic)(?:32|64)\(c,", "(", line)
+        check = re.sub(r"\b(?:set_nzcv|get_nzcv|fcmp_|cond_ok)\(c\b", "(", check)
+        check = re.sub(r"c->(?:pc|fpcr|fpsr|n|z|cf|vf)\b", "", check)
+        if re.search(r"\bc\b", check):
+            return code
+        lines[i] = line
+    if not loop or not exits or not regs or any(n >= 32 for bank, n in regs):
+        return code
+    names = [f"{bank}[{n}]" for bank, n in sorted(regs)]
+    load = "".join(f"ps5_rf.{r}=c->{r}; " for r in names)
+    store = "".join(f"c->{r}=ps5_rf.{r}; " for r in names)
+    return (head + prologue + " CPU ps5_rf; " + load + "\n" + "\n".join(lines)
+            + "\nps5_done:\n " + store + "return;\n}")
 
 
 def _packed_audio_op(w: int) -> str | None:
@@ -213,15 +273,34 @@ def _generate_c(
     # both passes so a prior translation cannot override or retain this one.
     import a64  # type: ignore
 
+    import codegen  # type: ignore
+
+    emit = codegen.emit_function
+
+    translated = 0
+
+    def audio_loop(prog, f, funcs):
+        nonlocal translated
+        original = emit(prog, f, funcs)
+        result = _audio_leaf(original, f.start)
+        if result != original:
+            translated += 1
+        return result
+
     fallback, previous_cache = a64.fast_simd, a64._EC
 
     def packed(g):
         return _packed_audio_op(g.w) or fallback(g)
 
+    codegen.emit_function = audio_loop
     a64.fast_simd, a64._EC = packed, {}
     try:
-        return _translate_game(game_data, source, exefs, fingerprint, gen_dir, hints_file, discover)
+        build = _translate_game(game_data, source, exefs, fingerprint, gen_dir, hints_file, discover)
+        if translated:
+            print(f"[gen] Kept registers local in {translated} audio loops", flush=True)
+        return build
     finally:
+        codegen.emit_function = emit
         a64.fast_simd, a64._EC = fallback, previous_cache
 
 
