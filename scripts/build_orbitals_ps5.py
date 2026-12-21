@@ -102,7 +102,7 @@ def stage_runtime_sources(upstream: Path, staged_dir: Path) -> Path:
     rt_h_patched = rt_h_patched.replace(
         thread_flag, "  int is_main, ps5_smx_boosted, ps5_wwise;\n"
         "  unsigned audio_checks, audio_hits, audio_misses; int audio_helper;\n"
-        "  u32 ps5_smx_handle; uintptr_t ps5_smx_event; u64 smx_return_ns;"
+        "  u32 ps5_smx_handle; uintptr_t ps5_smx_event; u64 smx_return_ns, smx_block_ns, smx_cpu_ns;"
     )
     rt_h_patched = rt_h_patched.replace(
         "#include <string.h>\n", """#include <string.h>
@@ -176,6 +176,12 @@ static inline int orbitals_audio_trace_enabled(void){
         "u8* plat_vm_reserve(u64 size){ return (u8*)orbitals_vm_reserve_any(size); }",
         1,
     )
+    # A missing per-thread clock must never turn an uninitialized timespec
+    # into apparent guest CPU usage. Zero marks an unavailable reading.
+    cpu_clock = "struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts);"
+    if plat_c.count(cpu_clock) != 1:
+        raise ValueError("Unexpected thread CPU clock")
+    plat_c = plat_c.replace(cpu_clock, "struct timespec ts; if(clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)) return 0;")
     plat_ns_anchor = "u64 plat_ns(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec; }"
     assert plat_ns_anchor in plat_c, "plat.c plat_ns anchor missing"
     plat_c = plat_c.replace(
@@ -1782,6 +1788,39 @@ static void audio_output_worker(void* unused){""",
     # Foreground TaskGraph + Wwise CAkAudioMgr (43..44) -> 700 (fair time-slicing without starvation);
     # Low background / streaming I/O (>=45) -> 735 (never starves 700 workers).
     kern_c = (rt / "kernel.c").read_text(encoding="utf-8")
+    # Address history is diagnostic only. Use the same opt-in as condition
+    # tracing. A signal used to acquire the kernel lock twice just to count
+    # waiters, and every wait took the shared history lock twice.
+    for number, call in (
+        ("34", "svc_wait_addr(t,a,(u32)x[1],(i32)(u32)x[2],(i64)x[3])"),
+        ("35", "svc_signal_addr(a,(u32)x[1],(i32)(u32)x[2],(i32)(u32)x[3])"),
+    ):
+        anchor = f"  case 0x{number}: {{ u64 a=x[0];"
+        if kern_c.count(anchor) != 1 or kern_c.count(f"x[0]={call};") != 1:
+            raise ValueError("Unexpected address arbitration dispatch")
+        kern_c = kern_c.replace(anchor, anchor + f"\n    if(!g_trace_cv){{ x[0]={call}; return; }}\n   ")
+    kern_c = kern_c.replace(
+        '      LOG("  address %llx (now %x), %u arbiter calls (last 8):',
+        '      if(!g_trace_cv) LOG("  address %llx (now %x), history disabled\\n",'
+        '(unsigned long long)a,gr32(a));\n'
+        '      else LOG("  address %llx (now %x), %u arbiter calls (last 8):',
+    )
+    # Time other guest synchronization while the writer is between stream
+    # waits. smx_return_ns is cleared before offering data or sleeping on SMX.
+    sleeper = "static int sleep_nl(KThread* t, i64 timeout){"
+    if kern_c.count(sleeper) != 1:
+        raise ValueError("Unexpected kernel wait helper")
+    kern_c = kern_c.replace(sleeper, """
+static int sleep_raw_nl(KThread* t, i64 timeout);
+static int sleep_nl(KThread* t, i64 timeout){
+  if(!t->smx_return_ns) return sleep_raw_nl(t,timeout);
+  u64 start=plat_ns();
+  int ok=sleep_raw_nl(t,timeout);
+  u64 end=plat_ns();
+  if(end>=start) t->smx_block_ns+=end-start;
+  return ok;
+}
+static int sleep_raw_nl(KThread* t, i64 timeout){""")
     kern_c = (
         "#include <pthread.h>\n"
         "extern int32_t scePthreadSetprio(pthread_t thread, int prio);\n"
@@ -1814,6 +1853,17 @@ static unsigned audio_helpers, audio_promotions;
 /* Split elapsed wall time between two successful waits on the same stream.
    This includes descheduling and guest work, not just CPU execution. */
 static u64 writer_cycles, writer_outside_ns, writer_wait_ns, writer_over_budget, writer_marginal;
+static u64 writer_block_ns, writer_block_late;
+static u64 writer_cpu_cycles, writer_cpu_ns, writer_cpu_late;
+void orbitals_take_writer_cpu(u64* count,u64* cpu,u64* over){
+  *count=__atomic_exchange_n(&writer_cpu_cycles,0,__ATOMIC_RELAXED);
+  *cpu=__atomic_exchange_n(&writer_cpu_ns,0,__ATOMIC_RELAXED);
+  *over=__atomic_exchange_n(&writer_cpu_late,0,__ATOMIC_RELAXED);
+}
+void orbitals_take_writer_blocks(u64* blocked,u64* crossing){
+  *blocked=__atomic_exchange_n(&writer_block_ns,0,__ATOMIC_RELAXED);
+  *crossing=__atomic_exchange_n(&writer_block_late,0,__ATOMIC_RELAXED);
+}
 void orbitals_take_writer_stats(u64* count,u64* outside,u64* wait,u64* over,u64* over_10050){
   *count=__atomic_exchange_n(&writer_cycles,0,__ATOMIC_RELAXED);
   *outside=__atomic_exchange_n(&writer_outside_ns,0,__ATOMIC_RELAXED);
@@ -1821,11 +1871,27 @@ void orbitals_take_writer_stats(u64* count,u64* outside,u64* wait,u64* over,u64*
   *over=__atomic_exchange_n(&writer_over_budget,0,__ATOMIC_RELAXED);
   *over_10050=*over+__atomic_exchange_n(&writer_marginal,0,__ATOMIC_RELAXED);
 }
-static void audio_writer_return(KThread* t,const KObj* event,u64 prev,u64 entered){
+static void audio_writer_return(KThread* t,const KObj* event,u64 prev,u64 entered,u64 cpu_end){
   if((uintptr_t)event!=t->ps5_smx_event) return;
   u64 now=plat_ns();
+  u64 cpu_start=t->smx_cpu_ns;
+  t->smx_cpu_ns=plat_thread_cpu_ns();
+  u64 blocked=t->smx_block_ns;
+  t->smx_block_ns=0;
   t->smx_return_ns=now;
   if(!prev || entered<prev || now<entered || now-prev>1000000000ull) return;
+  /* Count only valid same-thread readings. Include a small tolerance for
+     clock quantization and sampling order at the two wait boundaries. */
+  if(cpu_start && cpu_end>=cpu_start && cpu_end-cpu_start<=entered-prev+100000ull){
+    __atomic_fetch_add(&writer_cpu_cycles,1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&writer_cpu_ns,cpu_end-cpu_start,__ATOMIC_RELAXED);
+    if(cpu_end-cpu_start>10050000ull) __atomic_fetch_add(&writer_cpu_late,1,__ATOMIC_RELAXED);
+  }
+  if(blocked && blocked<=entered-prev){
+    __atomic_fetch_add(&writer_block_ns,blocked,__ATOMIC_RELAXED);
+    if(entered-prev>10050000ull && entered-prev-blocked<=10050000ull)
+      __atomic_fetch_add(&writer_block_late,1,__ATOMIC_RELAXED);
+  }
   __atomic_fetch_add(&writer_cycles,1,__ATOMIC_RELAXED);
   __atomic_fetch_add(&writer_outside_ns,entered-prev,__ATOMIC_RELAXED);
   __atomic_fetch_add(&writer_wait_ns,now-entered,__ATOMIC_RELAXED);
@@ -1990,7 +2056,7 @@ static void heal_note(const char* what, u64 addr, u32 v){
       if(timeout!=0){
         int same=(uintptr_t)objs[i]==writer_event;
         ps5_smx_wait_(t,objs[i],hs[i]);
-        audio_writer_return(t,objs[i],same ? writer_prev : 0,writer_entry);
+        audio_writer_return(t,objs[i],same ? writer_prev : 0,writer_entry,writer_cpu_end);
       }""")
     # Never enter the mixer with g_klock held. The saved event is only
     # an identity token. The live stream owns the reference under g_smx_lk.
@@ -1999,7 +2065,7 @@ static void heal_note(const char* what, u64 addr, u32 v){
         raise ValueError("Expected one guest wait handle list")
     kern_c = kern_c.replace(handles, handles + """
   int site=timeout && n ? audio_wait_site(t) : -1;
-  u64 writer_prev=0, writer_entry=0;
+  u64 writer_prev=0, writer_entry=0, writer_cpu_end=0;
   uintptr_t writer_event=t->ps5_smx_event;
   if(timeout!=0 && writer_event){
     extern int orbitals_smx_offer(uintptr_t event);
@@ -2007,6 +2073,7 @@ static void heal_note(const char* what, u64 addr, u32 v){
       writer_prev=t->smx_return_ns;
       t->smx_return_ns=0; /* Ignore cancelled, timed-out or unrelated wakeups. */
       writer_entry=plat_ns();
+      if(writer_prev) writer_cpu_end=plat_thread_cpu_ns();
       orbitals_smx_offer(t->ps5_smx_event);
       break;
     }
@@ -2722,8 +2789,7 @@ static u32 smx_pull_resampled(SmxStream* s,float* mix,u32 frames,
 """
     pull_anchor = "static u32 smx_pull(SmxStream* s, float* mix, u32 frames){"
     assert svc_c.count(pull_anchor) == 1
-    # Dispatch packed float streams once per pull. Use the same loop for
-    # every format so gain, focus, nonfinite handling and peak stay identical.
+    # Specialize packed streams once per pull. Preserve the general path for padded frames.
     start = svc_c.index("  for(u32 i=0;i<take;i++){", svc_c.index(smx_cursor_after))
     end = svc_c.index("  " + smx_commit_after, start)
     loop = svc_c[start:end].replace("s->bps", "bps").replace("s->format", "format")
@@ -2733,8 +2799,49 @@ static inline __attribute__((always_inline)) u32 smx_mix_frames(SmxStream* s,flo
 """ + loop + """  return cursor;
 }
 
+/* Two packed F32 stereo frames at a time. Never load across a ring wrap.
+   Use unaligned copies, zero non-finite inputs before gain, and keep the
+   same separate multiply/add and the pre-accumulation peak as smx_mix_frames. */
+static u32 smx_mix_stereo(SmxStream* s,float* mix,const u8* base,u32 cursor,u32 take){
+  typedef float F4 __attribute__((vector_size(16)));
+  typedef u32 U4 __attribute__((vector_size(16)));
+  U4 maxima={0};
+  F4 gain={s->gain,s->gain,s->gain,s->gain};
+  while(take){
+    u32 span=s->cap-cursor;
+    if(span>take) span=take;
+    const u8* src=base+(u64)cursor*8;
+    u32 j=0;
+    for(;j+1<span;j+=2){
+      U4 raw; F4 val,acc;
+      memcpy(&raw,src+(u64)j*8,16);
+      raw&=(U4)((raw & 0x7fffffffu)<0x7f800000u);
+      memcpy(&val,&raw,16);
+      val*=gain;
+      memcpy(&acc,mix+(u64)j*2,16);
+      acc+=val;
+      memcpy(mix+(u64)j*2,&acc,16);
+      memcpy(&raw,&val,16);
+      raw&=0x7fffffffu;
+      /* Nonnegative IEEE floats sort by their unsigned bit patterns. */
+      U4 mask=(U4)(raw>maxima);
+      maxima=(mask&raw)|(~mask&maxima);
+    }
+    if(j<span) smx_mix_frames(s,mix+(u64)j*2,base,cursor+j,1,2,4,5);
+    cursor+=span;
+    if(cursor==s->cap) cursor=0;
+    mix+=(u64)span*2;
+    take-=span;
+  }
+  F4 peak; memcpy(&peak,&maxima,16);
+  for(unsigned k=0;k<4;k++) if(peak[k]>s->peak) s->peak=peak[k];
+  return cursor;
+}
+
 """
-    dispatch = """  if(s->format==5 && s->bps==4 && n==2)
+    dispatch = """  if(s->format==5 && s->bps==4 && n==2 && s->stride==8 && isfinite(s->gain) && s->peak>=0)
+    cursor=smx_mix_stereo(s,mix,base,cursor,take);
+  else if(s->format==5 && s->bps==4 && n==2)
     cursor=smx_mix_frames(s,mix,base,cursor,take,2,4,5);
   else if(s->format==5 && s->bps==4 && n==6)
     cursor=smx_mix_frames(s,mix,base,cursor,take,6,4,5);

@@ -26,6 +26,8 @@ extern uint64_t orbitals_take_rebuffers(void);
 extern void orbitals_audio_depth_ms(unsigned *mixer, unsigned *device);
 extern uint64_t orbitals_take_worker_lateness(void);
 extern uint64_t orbitals_take_wake_lateness(void);
+extern void orbitals_take_writer_cpu(uint64_t*,uint64_t*,uint64_t*);
+extern void orbitals_take_writer_blocks(uint64_t*,uint64_t*);
 extern void orbitals_take_writer_stats(uint64_t*,uint64_t*,uint64_t*,uint64_t*,uint64_t*);
 extern void orbitals_worker_stats(unsigned *active, unsigned *total);
 extern void orbitals_take_mix_stats(uint32_t *channels, uint32_t *gain, uint32_t *debt,
@@ -111,7 +113,11 @@ static void *watchdog_main(void *arg) {
                 orbitals_worker_stats(&workers,&promotions);
                 uint64_t cycles, outside, wait, over, over_10050;
                 orbitals_take_writer_stats(&cycles,&outside,&wait,&over,&over_10050);
-                char buf[1344];
+                uint64_t blocked, crossing;
+                orbitals_take_writer_blocks(&blocked,&crossing);
+                uint64_t cpu_cycles, cpu_ns, cpu_over;
+                orbitals_take_writer_cpu(&cpu_cycles,&cpu_ns,&cpu_over);
+                char buf[1664];
                 snprintf(
                     buf, sizeof buf,
                     "[orbitals-ps5] telemetry frames=%llu fps=%.1f dmem_free=%lluMiB fmem_free=%lluMiB floor_ok=%d"
@@ -122,7 +128,9 @@ static void *watchdog_main(void *arg) {
                     " codec_tasks=%llu codec_batch_us=%llu helper_tasks=%llu"
                     " primary_channels=%u gain_pct=%u peak_debt_frames=%u slow_512=%llu"
                     " power_ppm=%llu mid_power_ppm=%llu focus_mode=%u audio_workers=%u audio_promotions=%u"
-                    " writer_cycles=%llu writer_outside_us=%llu writer_wait_us=%llu writer_over_10290=%llu writer_over_10050=%llu\n",
+                    " writer_cycles=%llu writer_outside_us=%llu writer_wait_us=%llu writer_over_10290=%llu writer_over_10050=%llu"
+                    " writer_block_us=%llu writer_block_crossings=%llu"
+                    " writer_cpu_cycles=%llu writer_cpu_us=%llu writer_cpu_over_10050=%llu\n",
                     (unsigned long long)cur_frames,
                     fps,
                     (unsigned long long)(ar.dmem_free_bytes >> 20),
@@ -145,7 +153,9 @@ static void *watchdog_main(void *arg) {
                     (unsigned long long)slow, (unsigned long long)(supplied ? energy / supplied : 0),
                     (unsigned long long)(supplied ? mid / supplied : 0), focus, workers, promotions,
                     (unsigned long long)cycles, (unsigned long long)(outside / 1000),
-                    (unsigned long long)(wait / 1000), (unsigned long long)over, (unsigned long long)over_10050
+                    (unsigned long long)(wait / 1000), (unsigned long long)over, (unsigned long long)over_10050,
+                    (unsigned long long)(blocked / 1000), (unsigned long long)crossing,
+                    (unsigned long long)cpu_cycles, (unsigned long long)(cpu_ns / 1000), (unsigned long long)cpu_over
                 );
                 orbitals_ps5_klog(buf);
             }

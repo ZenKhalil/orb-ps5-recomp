@@ -38,6 +38,8 @@ void orbitals_take_mixer_stats(uint64_t *late, uint64_t *empty) {
     *empty = 13;
 }
 uint64_t orbitals_take_wake_lateness(void) { return 600999; }
+void orbitals_take_writer_cpu(uint64_t *a,uint64_t *b,uint64_t *c){ *a=3; *b=24234567; *c=1; }
+void orbitals_take_writer_blocks(uint64_t *a,uint64_t *b){ *a=1234000; *b=1; }
 void orbitals_take_writer_stats(uint64_t *a,uint64_t *b,uint64_t *c,uint64_t *d,uint64_t *e){
     *e=2; *a=3; *b=30001000; *c=5000000; *d=1;
 }
@@ -98,7 +100,7 @@ void orbitals_ps5_klog(const char *message) {
                              "input_gap_us=130000 cursor_updates=468 busy_offers=3 packet_frames=512 ring_frames=1536 "
                              "codec_tasks=280 codec_batch_us=10123 helper_tasks=100 "
                              "primary_channels=2 gain_pct=90 peak_debt_frames=1536 slow_512=12 "
-                             "power_ppm=10000 mid_power_ppm=5000 focus_mode=2 audio_workers=2 audio_promotions=4 writer_cycles=3 writer_outside_us=30001 writer_wait_us=5000 writer_over_10290=1 writer_over_10050=2\n")) abort();
+                             "power_ppm=10000 mid_power_ppm=5000 focus_mode=2 audio_workers=2 audio_promotions=4 writer_cycles=3 writer_outside_us=30001 writer_wait_us=5000 writer_over_10290=1 writer_over_10050=2 writer_block_us=1234 writer_block_crossings=1 writer_cpu_cycles=3 writer_cpu_us=24234 writer_cpu_over_10050=1\n")) abort();
         printf("%llu %.1f\n", frames, fps);
         if (++reports == 2) longjmp(done, 1);
     }

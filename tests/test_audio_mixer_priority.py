@@ -20,6 +20,10 @@ def priority_probe(tmp_path_factory):
     wait = kernel.index("static u32 svc_wait_sync(")
     priority = kernel.index("  case 0x0D:", kernel.index("  case 0x0C: { KThread*"))
     (work / "priority.inc").write_text(kernel[:kernel.index("typedef struct { u32 imm, res;")])
+    start = kernel.index("static int sleep_raw_nl(")
+    (work / "sleep.inc").write_text(kernel[start:kernel.index("static int sleep_raw_nl(", start + 1)])
+    start = kernel.index("  case 0x34: { u64 a=x[0];")
+    (work / "addr.inc").write_text(kernel[start:kernel.index("  case 0x45:", start)])
     (work / "wait.inc").write_text(kernel[wait:kernel.index("/* ===", wait)])
     (work / "set.inc").write_text(kernel[priority:kernel.index("  case 0x0E:", priority)])
     start = kernel.index("  { u64 wf_ = ", kernel.index("static void thread_body("))
@@ -49,14 +53,16 @@ void *plat_thread_self(void){ static pthread_t host; host=pthread_self(); return
 static void start_thread(KThread *t){
     #include "startup.inc"
 }
-static u64 tick;
+static u64 tick, cpu_time;
+u64 plat_thread_cpu_ns(void){ return cpu_time; }
 u64 plat_ns(void){ return tick; }
 void logf_(int level,const char *fmt,...){}
 void pm_lock(PMutex *m){ CHECK(m==&g_klock && !locked); locked=1; }
 void pm_unlock(PMutex *m){ CHECK(m==&g_klock && locked); locked=0; }
 void waiter_add(KObj *obj,KThread *t){}
 void waiter_del(KObj *obj,KThread *t){}
-int sleep_nl(KThread *t,i64 rem){
+#include "sleep.inc"
+static int sleep_raw_nl(KThread *t,i64 rem){
     CHECK(locked && !slept);
     slept=1; tick+=2000000;
     audio.signaled=1;
@@ -68,6 +74,29 @@ int32_t scePthreadSetprio(pthread_t target,int prio){
     if(failures){ failures--; return -1; }
     applied=prio;
     return 0;
+}
+static int g_trace_cv, records, counts, waits, signals;
+static int wl_count(int kind,u64 a){ CHECK(kind==4 && a==8 && locked); counts++; return 3; }
+static void arb_note(u8 op,KThread *t,u64 a,u32 type,i32 val,i64 arg,u32 res,i32 before,int nw){
+    CHECK(g_trace_cv && !locked && a==8 && before==81 && val==-17);
+    CHECK(op=="wWS"[records] && nw==(op=='S'?3:0));
+    CHECK(res==(op=='w'?0:op=='W'?19:23));
+    records++;
+}
+static u32 svc_wait_addr(KThread *t,u64 a,u32 type,i32 val,i64 timeout){
+    CHECK(!locked && t==&thread && a==8 && type==2 && val==-17 && timeout==-3);
+    waits++;
+    return 19;
+}
+static u32 svc_signal_addr(u64 a,u32 type,i32 val,i32 n){
+    CHECK(!locked && a==8 && type==2 && val==-17 && n==-3);
+    signals++;
+    return 23;
+}
+static void dispatch(KThread *t,u64 *x,int op){
+    switch(op){
+        #include "addr.inc"
+    }
 }
 static unsigned offers;
 int orbitals_smx_offer(uintptr_t token){
@@ -91,7 +120,57 @@ int main(int argc,char **argv){
     gw32(0,1); gw32(4,2);
     u32 idx=99;
     u64 x[]={3,47};
-    if(mode==14){
+    if(mode==17){
+        u64 valid,cpu,late;
+        tick=1;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        const u64 readings[]={1,10050001,20100002,0,30000000,29999999,60000000};
+        for(unsigned j=0;j<sizeof readings/sizeof *readings;j++){
+            tick+=12000000;
+            cpu_time=readings[j];
+            CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        }
+        orbitals_take_writer_cpu(&valid,&cpu,&late);
+        CHECK(valid==2 && cpu==20100001 && late==1);
+        orbitals_take_writer_cpu(&valid,&cpu,&late);
+        CHECK(!valid && !cpu && !late);
+    }else if(mode==16){
+        gw32(8,81);
+        for(int trace=0;trace<2;trace++){
+            g_trace_cv=trace;
+            u64 args[]={8,2,-17,-3};
+            dispatch(&thread,args,0x34);
+            CHECK(args[0]==19 && records==2*trace && !counts);
+            args[0]=8;
+            dispatch(&thread,args,0x35);
+            CHECK(args[0]==23 && records==3*trace && counts==trace);
+            CHECK(signals==trace+1 && waits==trace+1);
+        }
+    }else if(mode==15){
+        u64 blocked,crossing;
+        tick=1;
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        for(int j=0;j<3;j++){
+            slept=0;
+            pm_lock(&g_klock);
+            CHECK(sleep_nl(&thread,-1));
+            pm_unlock(&g_klock);
+            tick+=8050000+j;
+            slept=0;
+            audio.signaled=0;
+            CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        }
+        CHECK(!thread.smx_block_ns);
+        thread.cancel=1;
+        thread.smx_block_ns=12345;
+        CHECK(svc_wait_sync(&thread,0,1,-1,&idx)==R_CANCELLED);
+        CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
+        CHECK(!thread.smx_block_ns);
+        orbitals_take_writer_blocks(&blocked,&crossing);
+        CHECK(blocked==6000000 && crossing==2);
+        orbitals_take_writer_blocks(&blocked,&crossing);
+        CHECK(!blocked && !crossing);
+    }else if(mode==14){
         u64 count,outside,wait,over,over_10050;
         tick=1;
         CHECK(!svc_wait_sync(&thread,0,1,-1,&idx));
@@ -238,10 +317,11 @@ int main(int argc,char **argv){
     return binary
 
 
-@pytest.mark.parametrize("mode", range(15), ids=[
+@pytest.mark.parametrize("mode", range(18), ids=[
     "already-ready", "preserve-on-priority-change", "retry", "second-handle",
     "poll-other-and-cancel", "exited", "wrapped-audio", "reused-stack", "direct-audio", "writer-handoff",
     "late-worker", "stack-worker", "pool-limit", "exclude-non-workers", "writer-clock",
+    "writer-blocking", "address-trace", "writer-cpu-time",
 ])
 def test_mixer_thread_priority(priority_probe, mode):
     subprocess.run([priority_probe, str(mode)], check=True, timeout=5)

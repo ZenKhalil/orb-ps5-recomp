@@ -36,6 +36,33 @@ void logf_(int level, const char* fmt, ...) {}
 void orbitals_hud_note_audio_underruns(uint64_t count) {}
 
 
+static int check_stereo(void) {
+    const u32 patterns[]={0,0x80000000,1,0x80000001,0x7f800000,0xff800000,
+                          0x7f800001,0x7fc12345,0x7f7fffff,0x80800000};
+    const float gains[]={0.f,-0.f,-1.f,0.75f,1.25f};
+    u32 seed=1;
+    for(unsigned offset=0;offset<16;offset++){
+        u8 *src=memory+offset;
+        for(unsigned j=0;j<2*521;j++){
+            seed=1664525u*seed+1013904223u;
+            u32 v=j%3 ? seed : patterns[(j/3)%10];
+            memcpy(src+j*4,&v,4);
+        }
+        for(unsigned g=0;g<5;g++)
+        for(unsigned take=0;take<=512;take+=take<9 || take>=503 ? 1 : 13){
+            unsigned pos=(take*77+offset)%521;
+            float a[1026], b[1026];
+            for(unsigned j=0;j<1026;j++) a[j]=b[j]=((int)(j%11)-5)*0.1f;
+            SmxStream ref={.cap=521,.stride=8,.gain=gains[g],.peak=0.25f,.dialogue_focus=1};
+            SmxStream fast=ref;
+            u32 r=smx_mix_frames(&ref,a+1,src,pos,take,2,4,5);
+            u32 f=smx_mix_stereo(&fast,b+1,src,pos,take);
+            if(r!=f || memcmp(a,b,sizeof a) || memcmp(&ref.peak,&fast.peak,4)) return 50;
+        }
+    }
+    return 0;
+}
+
 static int check_wrap(void) {
     const unsigned capacities[] = {2, 7, 10, 31, 97};
 
@@ -271,6 +298,7 @@ int main(int argc, char** argv) {
         return check_late_write((unsigned)atoi(argv[2]));
     if(argc==3 && !strcmp(argv[1],"rate"))
         return check_rate((unsigned)atoi(argv[2]));
+    if(argc==2 && !strcmp(argv[1],"stereo")) return check_stereo();
     if(argc==2 && !strcmp(argv[1],"wrap")) return check_wrap();
     unsigned channels = atoi(argv[1]);
     SmxStream s = {.opened=1, .buf=64, .data=4352, .cap=10, .format=2,
@@ -299,9 +327,13 @@ int main(int argc, char** argv) {
 """)
     binary = work / "mix"
     root = Path(__file__).resolve().parents[1]
-    subprocess.run([cc, "-std=gnu11", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
+    subprocess.run([cc, "-std=gnu11", "-O2", "-ffp-contract=off", "-I", staged, "-I", DEFAULT_UPSTREAM / "runtime",
                     "-I", root / "ps5", source, "-lm", "-o", binary], check=True)
     return binary
+
+
+def test_packed_stereo_matches_scalar_with_special_values(smx_runner):
+    subprocess.run([smx_runner, "stereo"], check=True, timeout=10)
 
 
 @pytest.mark.parametrize("layout", [
